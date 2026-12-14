@@ -204,7 +204,9 @@ impl ServoCookie {
 
         // Step 13. If the request-uri does not denote a "secure" connection (as defined by the user agent),
         // and the cookie's secure-only-flag is true, then abort these steps and ignore the cookie entirely.
-        if secure_only && !request.is_secure_scheme() {
+        // Per RFC 6265bis §5.4 and W3C Secure Contexts, potentially trustworthy URLs (including
+        // `https:`, `http://localhost`, and `http://127.0.0.1`) satisfy the secure-connection check.
+        if secure_only && !request.is_potentially_trustworthy() {
             return None;
         }
 
@@ -368,7 +370,8 @@ impl ServoCookie {
         }
 
         // If the cookie's secure-only-flag is true, then the retrieval's URI must denote a "secure" connection
-        if self.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+        // (potentially trustworthy origin per RFC 6265bis §5.4, including `http://localhost`).
+        if self.cookie.secure().unwrap_or(false) && !url.is_potentially_trustworthy() {
             return false;
         }
 
