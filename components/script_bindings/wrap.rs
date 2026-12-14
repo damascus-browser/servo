@@ -58,6 +58,27 @@ pub(crate) unsafe fn wrap<T: MutDomObject, D: DomTypes>(
     }
 }
 
+/// Returns a `JSClass` suitable for DOM proxy objects that emulate `undefined`
+/// (ECMA-262 Annex B `[[IsHTMLDDA]]`, used by `HTMLAllCollection` / `document.all`).
+pub(crate) fn emulates_undefined_proxy_class() -> &'static JSClass {
+    use std::sync::OnceLock;
+    // SpiderMonkey `JSCLASS_EMULATES_UNDEFINED = 1 << 6` (`js/public/Class.h`).
+    const JSCLASS_EMULATES_UNDEFINED: u32 = 1 << 6;
+    struct SyncJSClass(JSClass);
+    // SAFETY: `JSClass` is an immutable static descriptor of C function pointers and flags.
+    unsafe impl Send for SyncJSClass {}
+    unsafe impl Sync for SyncJSClass {}
+    static CLASS: OnceLock<SyncJSClass> = OnceLock::new();
+    &CLASS
+        .get_or_init(|| unsafe {
+            let mut base = *js::glue::GetWindowProxyClass();
+            base.name = c"HTMLAllCollection".as_ptr();
+            base.flags |= JSCLASS_EMULATES_UNDEFINED;
+            SyncJSClass(base)
+        })
+        .0
+}
+
 // `wrap` is instantiated many times, so we move most of the code into this non-generic helper.
 unsafe fn wrap_object(
     cx: &mut JSContext,
@@ -94,7 +115,7 @@ unsafe fn wrap_object(
                     handler,
                     Handle::undefined(),
                     canonical_proto.get(),
-                    ptr::null(),
+                    config.class.map_or(ptr::null(), |c| c as *const JSClass),
                     false,
                 ));
             };
