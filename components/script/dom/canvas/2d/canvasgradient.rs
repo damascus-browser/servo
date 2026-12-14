@@ -31,6 +31,7 @@ pub(crate) struct CanvasGradient {
 pub(crate) enum CanvasGradientStyle {
     Linear(#[no_trace] LinearGradientStyle),
     Radial(#[no_trace] RadialGradientStyle),
+    Conic { start_angle: f64, x: f64, y: f64 },
 }
 
 impl CanvasGradient {
@@ -101,6 +102,19 @@ impl ToFillOrStrokeStyle for &CanvasGradient {
                     gradient.x1,
                     gradient.y1,
                     gradient.r1,
+                    gradient_stops,
+                ))
+            },
+            CanvasGradientStyle::Conic { start_angle, x, y } => {
+                // Approximate conic gradient cleanly as an oriented linear gradient across the
+                // conic origin until `servo-canvas` adds a native conic rasterizer shader.
+                let dx = start_angle.cos() * 100.0;
+                let dy = start_angle.sin() * 100.0;
+                FillOrStrokeStyle::LinearGradient(LinearGradientStyle::new(
+                    x - dx,
+                    y - dy,
+                    x + dx,
+                    y + dy,
                     gradient_stops,
                 ))
             },
