@@ -43,6 +43,12 @@ use crate::media_stream::GStreamerMediaStream;
 
 /// How long a recording waits for its encoders and muxer to drain after `stop()`.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// The largest width or height of the frames of a recording: frames of larger
+/// sources are scaled down, which also bounds the memory a recording can hold.
+const MAX_FRAME_DIMENSION: i32 = 4096;
+/// How many bytes of raw data may wait in the branch a recording adds to a stream.
+const MAX_QUEUED_VIDEO_BYTES: u32 = 96 * 1024 * 1024;
+const MAX_QUEUED_AUDIO_BYTES: u32 = 8 * 1024 * 1024;
 /// Granularity of the recording thread loop.
 const TICK: Duration = Duration::from_millis(5);
 /// How often a recording checks that somebody is still listening to it.
@@ -458,6 +464,9 @@ struct Chunk {
 struct Shared {
     /// Whether buffers of the recorded streams are let through to the encoders.
     gate_open: AtomicBool,
+    /// Set once the recording is finishing: from then on nothing but the end-of-stream
+    /// event may enter the encoding branches.
+    draining: AtomicBool,
     /// Incremented each time recording (re)starts, so that each track maps its
     /// timestamps onto the recording timeline again.
     epoch: AtomicU64,
@@ -492,12 +501,17 @@ struct AttachedTrack {
     /// Whether the pipeline of the stream was created for this recording and still has
     /// to be started.
     start_stream_pipeline: bool,
-    /// The sink pad of the first element of the encoding branch.
-    branch_sink: Option<gstreamer::Pad>,
+    /// The first element of the encoding branch and its sink pad.
+    branch_sink: Option<(gstreamer::Element, gstreamer::Pad)>,
+    /// Set once the track has ended, see [`MediaRecorder::end_track`].
+    ended: Arc<AtomicBool>,
     /// Whether the encoding branch has been told that no more data will come.
     finished: bool,
     /// The encoder of the track, if it is a video track.
     video_encoder: Option<gstreamer::Element>,
+    /// The muxer and the pad of it this track is linked to, until the track is taken
+    /// out of the recording (see `Recording::release_tracks_without_data`).
+    mux: Option<(gstreamer::Element, gstreamer::Pad)>,
 }
 
 struct Recording {
@@ -521,6 +535,7 @@ impl Recording {
     ) {
         let shared = Arc::new(Shared {
             gate_open: AtomicBool::new(true),
+            draining: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             clock: Mutex::new(ActiveClock {
                 started: Instant::now(),
@@ -634,6 +649,8 @@ impl Recording {
             let ty = track.ty;
             let ended = track.ended.clone();
             let source = self.attach_stream(track)?;
+            // The source may deliver data from the moment it is linked.
+            let _ = source.sync_state_with_parent();
 
             let (elements, mux_pad_template) = match ty {
                 MediaStreamType::Video => {
@@ -681,7 +698,8 @@ impl Recording {
             let size_filter = (ty == MediaStreamType::Video).then(|| elements[2].clone());
             self.install_probes(&branch_sink, ended, size_filter);
             let track = self.tracks.last_mut().unwrap();
-            track.branch_sink = Some(branch_sink);
+            track.branch_sink = Some((elements[0].clone(), branch_sink));
+            track.mux = Some((muxer.clone(), mux_pad));
             if ty == MediaStreamType::Video {
                 track.video_encoder = elements.last().cloned();
             }
@@ -696,15 +714,13 @@ impl Recording {
         // A recording which cannot keep up must not hold up the other consumers of the
         // stream: it loses data instead.
         queue.set_property_from_str("leaky", "downstream");
-        queue.set_property("max-size-bytes", 0u32);
+        let (max_buffers, max_bytes) = match track.ty {
+            MediaStreamType::Video => (8u32, MAX_QUEUED_VIDEO_BYTES),
+            MediaStreamType::Audio => (500u32, MAX_QUEUED_AUDIO_BYTES),
+        };
+        queue.set_property("max-size-buffers", max_buffers);
+        queue.set_property("max-size-bytes", max_bytes);
         queue.set_property("max-size-time", 0u64);
-        queue.set_property(
-            "max-size-buffers",
-            match track.ty {
-                MediaStreamType::Video => 8u32,
-                MediaStreamType::Audio => 500u32,
-            },
-        );
         let proxysink = make("proxysink")?;
         let proxysrc = gstreamer::ElementFactory::make("proxysrc")
             .property("proxysink", &proxysink)
@@ -730,6 +746,15 @@ impl Recording {
                 .map_err(|error| error.to_string())
                 .and_then(|_| queue.link(&proxysink).map_err(|error| error.to_string()))
                 .and_then(|_| {
+                    // The stream may be running: the branch has to be in the state of
+                    // the pipeline before it is linked, because a buffer pushed into a
+                    // pad which is not active yet would stop the stream for everybody.
+                    proxysink
+                        .sync_state_with_parent()
+                        .and_then(|_| queue.sync_state_with_parent())
+                        .map_err(|error| error.to_string())
+                })
+                .and_then(|_| {
                     // The last element of a stream is a tee: this requests a new pad.
                     stream
                         .src_element()
@@ -740,19 +765,17 @@ impl Recording {
                 remove_stream_branch(stream, &stream_pipeline, &[queue, proxysink]);
                 return Err(error);
             }
-            if !start_stream_pipeline {
-                let _ = proxysink.sync_state_with_parent();
-                let _ = queue.sync_state_with_parent();
-            }
             (stream_pipeline, start_stream_pipeline)
         };
         self.tracks.push(AttachedTrack {
             id: track.id,
+            ended: track.ended,
             stream: track.stream,
             stream_pipeline,
             stream_branch: [queue, proxysink],
             start_stream_pipeline,
             branch_sink: None,
+            mux: None,
             finished: false,
             video_encoder: None,
         });
@@ -783,34 +806,48 @@ impl Recording {
         ended: Arc<AtomicBool>,
         size_filter: Option<gstreamer::Element>,
     ) {
-        if let Some(size_filter) = size_filter {
-            let pinned = AtomicBool::new(false);
-            pad.add_probe(gstreamer::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-                let Some(gstreamer::PadProbeData::Event(ref event)) = info.data else {
-                    return gstreamer::PadProbeReturn::Ok;
-                };
-                let gstreamer::EventView::Caps(caps) = event.view() else {
-                    return gstreamer::PadProbeReturn::Ok;
-                };
-                let size = caps.caps().structure(0).and_then(|structure| {
-                    Some((
-                        structure.get::<i32>("width").ok()?,
-                        structure.get::<i32>("height").ok()?,
-                    ))
-                });
-                if let Some((width, height)) = size {
-                    if !pinned.swap(true, Ordering::AcqRel) {
-                        let caps = gstreamer::Caps::builder("video/x-raw")
-                            .field("width", width)
-                            .field("height", height)
-                            .field("pixel-aspect-ratio", gstreamer::Fraction::new(1, 1))
-                            .build();
-                        size_filter.set_property("caps", &caps);
-                    }
-                }
-                gstreamer::PadProbeReturn::Ok
+        let pinned = AtomicBool::new(false);
+        let shared = self.shared.clone();
+        let ended_for_events = ended.clone();
+        pad.add_probe(gstreamer::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            let Some(gstreamer::PadProbeData::Event(ref event)) = info.data else {
+                return gstreamer::PadProbeReturn::Ok;
+            };
+            // Once a branch is finishing, its end-of-stream event is the last thing
+            // to enter it. In particular a stream-start event of a source which only
+            // starts producing now would make the muxer wait for this track again,
+            // forever, since its buffers are dropped.
+            if (ended_for_events.load(Ordering::Acquire) ||
+                shared.draining.load(Ordering::Acquire)) &&
+                event.is_serialized() &&
+                event.type_() != gstreamer::EventType::Eos
+            {
+                return gstreamer::PadProbeReturn::Drop;
+            }
+            let (Some(size_filter), gstreamer::EventView::Caps(caps)) =
+                (size_filter.as_ref(), event.view())
+            else {
+                return gstreamer::PadProbeReturn::Ok;
+            };
+            let size = caps.caps().structure(0).and_then(|structure| {
+                Some((
+                    structure.get::<i32>("width").ok()?,
+                    structure.get::<i32>("height").ok()?,
+                ))
             });
-        }
+            if let Some((width, height)) = size {
+                if width > 0 && height > 0 && !pinned.swap(true, Ordering::AcqRel) {
+                    let (width, height) = recorded_frame_size(width, height);
+                    let caps = gstreamer::Caps::builder("video/x-raw")
+                        .field("width", width)
+                        .field("height", height)
+                        .field("pixel-aspect-ratio", gstreamer::Fraction::new(1, 1))
+                        .build();
+                    size_filter.set_property("caps", &caps);
+                }
+            }
+            gstreamer::PadProbeReturn::Ok
+        });
 
         let shared = self.shared.clone();
         let timeline = Mutex::new(TrackTimeline {
@@ -887,6 +924,8 @@ impl Recording {
                 // data, or in waiting for the pipeline to drain.
                 return None;
             }
+
+            self.release_tracks_without_data();
 
             while let Some(message) = bus.pop() {
                 match message.view() {
@@ -976,15 +1015,63 @@ impl Recording {
                 continue;
             }
             track.finished = true;
-            if let Some(ref pad) = track.branch_sink {
+            // From now on the probes of the branch only let the end-of-stream through.
+            track.ended.store(true, Ordering::Release);
+            let Some((ref element, ref pad)) = track.branch_sink else {
+                continue;
+            };
+            // Sending a serialized event takes the stream lock of the pad, which the
+            // streaming thread of the branch holds for as long as it is waiting in the
+            // muxer for data of the *other* tracks. That must neither block this thread
+            // (which is the one ending those other tracks) nor the order in which the
+            // branches are finished, so each event is sent from a thread of its own.
+            let pad = pad.clone();
+            element.call_async(move |_| {
                 let _ = pad.send_event(gstreamer::event::Eos::new());
+            });
+        }
+    }
+
+    /// Take the tracks which ended before they delivered anything out of the muxer.
+    ///
+    /// A muxer writes its headers once it knows the format of every track, so a track
+    /// which ends without ever having had a format would keep the data of all the other
+    /// tracks waiting forever (and with it their streaming threads, and the
+    /// end-of-stream events which have to pass behind them).
+    fn release_tracks_without_data(&mut self) {
+        let mut linked = self
+            .tracks
+            .iter()
+            .filter(|track| track.mux.is_some())
+            .count();
+        for track in &mut self.tracks {
+            // The last track stays: a muxer whose only track ended can finish.
+            if !track.finished || linked < 2 {
+                continue;
             }
+            let Some((ref muxer, ref pad)) = track.mux else {
+                continue;
+            };
+            // The end-of-stream event is serialized with the data of the branch: when
+            // it has reached the muxer without a format before it, none will follow.
+            let ended_without_data = pad.current_caps().is_none() &&
+                pad.sticky_event::<gstreamer::event::Eos>(0).is_some();
+            if !ended_without_data {
+                continue;
+            }
+            if let Some(peer) = pad.peer() {
+                let _ = peer.unlink(pad);
+            }
+            muxer.release_request_pad(pad);
+            track.mux = None;
+            linked -= 1;
         }
     }
 
     /// Stop feeding the encoders and ask them, and the muxer, to finish.
     fn begin_drain(&mut self) {
         self.shared.gate_open.store(false, Ordering::Release);
+        self.shared.draining.store(true, Ordering::Release);
         self.finish_tracks(None);
     }
 
@@ -1023,6 +1110,20 @@ fn remove_stream_branch(
         let _ = stream_pipeline.remove(element);
     }
     stream.release_pipeline_if_unused();
+}
+
+/// The size of the frames of a recording whose first frame has the given size.
+fn recorded_frame_size(width: i32, height: i32) -> (i32, i32) {
+    let largest = width.max(height);
+    if largest <= MAX_FRAME_DIMENSION {
+        return (width, height);
+    }
+    // Scale down keeping the aspect ratio; encoders want even dimensions.
+    let scale = |value: i32| {
+        let scaled = i64::from(value) * i64::from(MAX_FRAME_DIMENSION) / i64::from(largest);
+        ((scaled as i32) & !1).max(2)
+    };
+    (scale(width), scale(height))
 }
 
 fn make(name: &str) -> Result<gstreamer::Element, String> {

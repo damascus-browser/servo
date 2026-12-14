@@ -128,7 +128,11 @@ impl GStreamerMediaStream {
         let Some(pipeline) = self.pipeline.take() else {
             return;
         };
-        self.owns_pipeline = false;
+        if std::mem::take(&mut self.owns_pipeline) {
+            // The pipeline was created for this stream alone: stop it, and with it
+            // whatever a former consumer left behind in it.
+            let _ = pipeline.set_state(gstreamer::State::Null);
+        }
         for element in self.elements.iter().rev() {
             let _ = element.set_state(gstreamer::State::Null);
         }
@@ -234,11 +238,16 @@ impl GStreamerMediaStream {
                 let queue2 = gstreamer::ElementFactory::make("queue").build()?;
 
                 pipeline.add_many([&vp8enc, &rtpvp8pay, &queue2, &capsfilter])?;
-                gstreamer::Element::link_many([&src, &vp8enc, &rtpvp8pay, &queue2, &capsfilter])?;
-                vp8enc.sync_state_with_parent()?;
-                rtpvp8pay.sync_state_with_parent()?;
-                queue2.sync_state_with_parent()?;
+                gstreamer::Element::link_many([&vp8enc, &rtpvp8pay, &queue2, &capsfilter])?;
+                // The stream may already be running for another consumer: the adapters
+                // have to be in the state of the pipeline before they are linked to it,
+                // because a buffer pushed into a pad which is not active yet would stop
+                // the stream for everybody.
                 capsfilter.sync_state_with_parent()?;
+                queue2.sync_state_with_parent()?;
+                rtpvp8pay.sync_state_with_parent()?;
+                vp8enc.sync_state_with_parent()?;
+                src.link(&vp8enc)?;
                 Ok(capsfilter)
             },
             MediaStreamType::Audio => {
@@ -248,10 +257,13 @@ impl GStreamerMediaStream {
                     .build()?;
                 let queue3 = gstreamer::ElementFactory::make("queue").build()?;
                 pipeline.add_many([&opusenc, &rtpopuspay, &queue3, &capsfilter])?;
-                gstreamer::Element::link_many([&src, &opusenc, &rtpopuspay, &queue3, &capsfilter])?;
-                opusenc.sync_state_with_parent()?;
-                rtpopuspay.sync_state_with_parent()?;
+                gstreamer::Element::link_many([&opusenc, &rtpopuspay, &queue3, &capsfilter])?;
+                // See the video case above.
+                capsfilter.sync_state_with_parent()?;
                 queue3.sync_state_with_parent()?;
+                rtpopuspay.sync_state_with_parent()?;
+                opusenc.sync_state_with_parent()?;
+                src.link(&opusenc)?;
                 Ok(capsfilter)
             },
         }
@@ -327,28 +339,37 @@ pub struct MediaSink {
 
 impl MediaOutput for MediaSink {
     fn add_stream(&mut self, stream: &MediaStreamId) {
-        let stream = get_stream(stream).expect("Media streams registry does not contain such ID");
-        {
-            let mut stream = stream.lock().unwrap();
+        // The source of the stream may be gone (for example a stopped track).
+        let Some(stream) = get_stream(stream) else {
+            log::warn!("Cannot output a media stream which has no source");
+            return;
+        };
+        let result = (|| -> Result<(), BoolError> {
+            let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
             let stream = stream
                 .as_mut_any()
                 .downcast_mut::<GStreamerMediaStream>()
-                .unwrap();
+                .ok_or_else(|| glib::bool_error!("Not a GStreamer media stream"))?;
             let pipeline = stream.pipeline_or_new();
-            let last_element = stream.elements.last();
-            let last_element = last_element.as_ref().unwrap();
+            let last_element = stream.src_element();
             let sink = match stream.type_ {
                 MediaStreamType::Audio => "autoaudiosink",
                 MediaStreamType::Video => "autovideosink",
             };
-            let sink = gstreamer::ElementFactory::make(sink).build().unwrap();
-            pipeline.add(&sink).unwrap();
-            gstreamer::Element::link_many(&[last_element, &sink][..]).unwrap();
-
-            pipeline.set_state(gstreamer::State::Playing).unwrap();
-            sink.sync_state_with_parent().unwrap();
+            let sink = gstreamer::ElementFactory::make(sink).build()?;
+            pipeline.add(&sink)?;
+            // The sink is brought up before it is linked: the stream may be running.
+            sink.sync_state_with_parent()?;
+            last_element.link(&sink)?;
+            pipeline
+                .set_state(gstreamer::State::Playing)
+                .map_err(|_| glib::bool_error!("Could not start the media stream"))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.streams.push(stream),
+            Err(error) => log::warn!("Could not output a media stream: {error}"),
         }
-        self.streams.push(stream.clone());
     }
 }
 
