@@ -24,16 +24,19 @@ use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsapi::{GCReason, JSGCParamKey, JSTracer};
+use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::{JS_GC, JS_GetGCParameter};
+use js::rust::wrappers2::{JS_ClearPendingException, JS_GC, JS_GetGCParameter};
 use malloc_size_of::malloc_size_of_is_0;
 use net_traits::blob_url_store::{BlobResolver, UrlWithBlobClaim};
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{Destination, Origin, PreloadedResources, RequestClient};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
+use script_bindings::js::JS_IsExceptionPending;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::id::{PipelineId, PipelineNamespace};
+use servo_constellation_traits::StructuredSerializedData;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
 use swapper::{Swapper, swapper};
@@ -47,8 +50,10 @@ use crate::dom::bindings::codegen::Bindings::WorkletBinding::{WorkletMethods, Wo
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::TrustedPromise;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::USVString;
+use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::{JSTraceable, RootedTraceableBox};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
@@ -60,6 +65,7 @@ use crate::messaging::{CommonScriptMsg, MainThreadScriptMsg, ScriptEventLoopSend
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::{IntroductionType, Runtime, ScriptThreadEventCategory};
 use crate::scripting::script_module::fetch_a_module_script_graph;
+use crate::tasks::task::TaskBox;
 use crate::tasks::task_source::TaskSourceName;
 
 // Magic numbers
@@ -1015,6 +1021,7 @@ impl WorkletThread {
                             &pending_tasks_struct,
                             promise_task.safe_borrow_mut(cx.no_gc()),
                             script_thread_sender.clone(),
+                            None,
                         );
                     },
                     Some(script) => {
@@ -1022,15 +1029,24 @@ impl WorkletThread {
                         let cx = &mut realm.current_realm();
 
                         // Step 6.4.2. If script's error to rethrow is not null:
-                        // NOTE: The `AddModule` specification in the Step 6.4.2.1.1.2. requires the promise to be rejected with the script's "rethrow error".
-                        // However, the `JSVal` from `rethrow_error` cannot be used with the `promise_task` here because they are from different runtimes.
-                        // So we throw an AbortError instead.
-                        if script.has_rethrow_error() {
+                        if let Some(error_to_rethrow) = script.rethrow_error() {
+                            // Step 6.4.2.1.1.2. Reject promise with script's error to
+                            // rethrow.
+                            // The error belongs to the runtime of this thread, so that
+                            // it is cloned for the realm of the promise. An error which
+                            // can not be cloned rejects the promise with an AbortError.
+                            let serialized_error =
+                                structuredclone::write(cx, error_to_rethrow.handle(), None).ok();
+                            if serialized_error.is_none() && JS_IsExceptionPending(cx) {
+                                unsafe { JS_ClearPendingException(cx) };
+                            }
+
                             // Step 6.4.2.1. and its substeps are handled by `reject_promise` function
                             reject_promise(
                                 &pending_tasks_struct,
                                 promise_task.safe_borrow_mut(cx.no_gc()),
                                 script_thread_sender.clone(),
+                                serialized_error,
                             );
 
                             // Step 6.4.2.2. Abort these steps.
@@ -1154,27 +1170,51 @@ impl WorkletThread {
     }
 }
 
-/// This function is an abstraction of steps 6.4.1.1 and 6.4.2.1 of the `AddModule` spec
+/// This function is an abstraction of steps 6.4.1.1 and 6.4.2.1 of the `AddModule` spec.
+/// The promise is rejected with `error_to_rethrow` if there is one, and with an
+/// "AbortError" DOMException otherwise.
 /// <https://html.spec.whatwg.org/multipage/#dom-worklet-addmodule>
+#[expect(unsafe_code)]
 pub(crate) fn reject_promise(
     pending_tasks_struct: &PendingTasksStruct,
     mut promise_task: RefMut<'_, Option<TrustedPromise>>,
     script_thread_sender: Sender<MainThreadScriptMsg>,
+    error_to_rethrow: Option<StructuredSerializedData>,
 ) {
     // Step 6.4.1.1.1.1. Set pendingTasks to −1
     let old_counter = pending_tasks_struct.set_counter_to(-1);
 
     // 6.4.1.1.1. If pendingTasks is not −1:
     if old_counter > 0 {
-        // 6.4.1.1.1.2. Reject promise with an "AbortError" DOMException
-        let task = promise_task
+        let promise = promise_task
             .take()
-            .expect("promise_task must be consumed exactly once")
-            .reject_task(Error::Abort(None));
+            .expect("promise_task must be consumed exactly once");
+        let task: Box<dyn TaskBox> = match error_to_rethrow {
+            // 6.4.2.1.1.2. Reject promise with script's error to rethrow.
+            Some(serialized_error) => {
+                Box::new(task!(reject_promise_with_error_to_rethrow: move |cx| {
+                    let promise = promise.root(cx);
+                    let global = promise.global();
+                    rooted!(&in(cx) let mut error = UndefinedValue());
+                    if structuredclone::read(cx, &global, serialized_error, error.handle_mut()).is_ok() {
+                        let mut realm = enter_auto_realm(cx, &*promise);
+                        let cx = &mut realm.current_realm();
+                        promise.reject(cx, error.handle());
+                    } else {
+                        if JS_IsExceptionPending(cx) {
+                            unsafe { JS_ClearPendingException(cx) };
+                        }
+                        promise.reject_error(cx, Error::Abort(None));
+                    }
+                }))
+            },
+            // 6.4.1.1.1.2. Reject promise with an "AbortError" DOMException
+            None => Box::new(promise.reject_task(Error::Abort(None))),
+        };
 
         let msg = CommonScriptMsg::Task(
             ScriptThreadEventCategory::WorkletEvent,
-            Box::new(task),
+            task,
             None,
             TaskSourceName::Networking,
         );
