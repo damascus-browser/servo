@@ -24,6 +24,10 @@ pub struct WebTransportConnectRequest {
     pub url: String,
     /// The URL of the top-level document of the client, if known.
     pub top_level_url: Option<String>,
+    /// The serialized origin of the client (the document or worker that constructed the
+    /// `WebTransport` object), or `None` when that origin is opaque. An embedder can use it,
+    /// with `top_level_url`, to keep public pages from reaching private-network servers.
+    pub origin: Option<String>,
     /// The `WebView` of the client, if it has one.
     pub webview_id: Option<WebViewId>,
     /// SHA-256 digests from `serverCertificateHashes`. When this is not empty the backend
