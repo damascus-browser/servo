@@ -30,6 +30,8 @@ use servo_config::pref;
 use servo_url::ServoUrl;
 
 use crate::ScriptThread;
+use crate::dom::RootedPromise;
+use crate::dom::bindings::codegen::Bindings::MediaKeySystemAccessBinding::MediaKeySystemConfiguration;
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
 #[cfg(feature = "gamepad")]
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
@@ -50,7 +52,10 @@ use crate::dom::gamepad::Gamepad;
 use crate::dom::geolocation::Geolocation;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::mediadevices::MediaDevices;
+use crate::dom::media::clearkey;
+use crate::dom::media::mediakeysystemaccess::MediaKeySystemAccess;
 use crate::dom::mediasession::MediaSession;
+use crate::dom::promise::Promise;
 use crate::dom::mimetypearray::MimeTypeArray;
 use crate::dom::navigatorinfo;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -619,6 +624,32 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
         // Step 7. Set the return value to true, return the sendBeacon() call,
         // and continue to run the following steps in parallel:
         Ok(true)
+    }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-navigator-requestmediakeysystemaccess>
+    fn RequestMediaKeySystemAccess(
+        &self,
+        cx: &mut js::realm::CurrentRealm,
+        key_system: DOMString,
+        supported_configurations: Vec<MediaKeySystemConfiguration>,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let key_system_str = key_system.to_string();
+        match clearkey::select_clearkey_configuration(&key_system_str, &supported_configurations) {
+            Ok(selected) => {
+                let access = MediaKeySystemAccess::new(
+                    cx,
+                    &self.global(),
+                    key_system_str,
+                    selected,
+                );
+                promise.resolve_native(cx, &access);
+            },
+            Err(err) => {
+                promise.reject_error(cx, err);
+            },
+        }
+        promise
     }
 
     /// <https://servo.org/internal-no-spec>

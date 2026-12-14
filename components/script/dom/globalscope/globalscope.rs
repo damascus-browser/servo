@@ -313,6 +313,11 @@ pub(crate) struct GlobalScope {
     /// and WebAssembly shared-memory threads.
     cross_origin_isolated: Cell<bool>,
 
+    /// Per-global object URL registry for `URL.createObjectURL(mediaSource)`.
+    media_source_urls: DomRefCell<
+        HashMapTracedValues<String, Dom<crate::dom::media::mediasource::MediaSource>, FxBuildHasher>,
+    >,
+
     /// Whether or not to unminify all encountered JavaScript source and write the result to disk.
     unminify_javascript: bool,
 
@@ -478,6 +483,7 @@ impl GlobalScope {
             console_count_map: Default::default(),
             inherited_secure_context,
             cross_origin_isolated: Cell::new(false),
+            media_source_urls: DomRefCell::new(HashMapTracedValues::new_fx()),
             unminify_javascript,
             byte_length_queuing_strategy_size_function: OnceCell::new(),
             count_queuing_strategy_size_function: OnceCell::new(),
@@ -3019,6 +3025,33 @@ impl GlobalScope {
 
     pub(crate) fn set_cross_origin_isolated(&self, isolated: bool) {
         self.cross_origin_isolated.set(isolated);
+    }
+
+    pub(crate) fn register_media_source_url(
+        &self,
+        media_source: &crate::dom::media::mediasource::MediaSource,
+    ) -> String {
+        let origin = self.origin();
+        let id = uuid::Uuid::new_v4();
+        let url = format!("blob:{}/{id}", origin.immutable().ascii_serialization());
+        self.media_source_urls
+            .borrow_mut()
+            .insert(url.clone(), Dom::from_ref(media_source));
+        url
+    }
+
+    pub(crate) fn lookup_media_source_url(
+        &self,
+        url: &str,
+    ) -> Option<DomRoot<crate::dom::media::mediasource::MediaSource>> {
+        self.media_source_urls
+            .borrow()
+            .get(url)
+            .map(|ms| DomRoot::from_ref(&**ms))
+    }
+
+    pub(crate) fn revoke_media_source_url(&self, url: &str) -> bool {
+        self.media_source_urls.borrow_mut().remove(url).is_some()
     }
 
     /// <https://www.w3.org/TR/CSP/#get-csp-of-object>

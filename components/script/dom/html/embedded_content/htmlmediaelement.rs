@@ -58,7 +58,7 @@ use crate::dom::bindings::codegen::Bindings::TextTrackCueBinding::TextTrackCueMe
 use crate::dom::bindings::codegen::Bindings::URLBinding::URLMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::{
-    MediaStreamOrBlob, VideoTrackOrAudioTrackOrTextTrack,
+    BlobOrMediaSource, MediaStreamOrMediaSourceOrBlob, VideoTrackOrAudioTrackOrTextTrack,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
@@ -83,6 +83,9 @@ use crate::dom::html::htmlaudioelement::HTMLAudioElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlsourceelement::HTMLSourceElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+use crate::dom::media::mediaencryptedevent::MediaEncryptedEvent;
+use crate::dom::media::mediakeys::MediaKeys;
+use crate::dom::media::mediasource::MediaSource;
 use crate::dom::mediaerror::MediaError;
 use crate::dom::mediafragmentparser::MediaFragmentParser;
 use crate::dom::medialist::MediaList;
@@ -128,14 +131,18 @@ const SEEK_POSITION_THRESHOLD: f64 = 0.5;
 #[derive(JSTraceable, MallocSizeOf)]
 enum SrcObject {
     MediaStream(Dom<MediaStream>),
+    MediaSource(Dom<MediaSource>),
     Blob(Dom<Blob>),
 }
 
-impl From<MediaStreamOrBlob> for SrcObject {
-    fn from(src_object: MediaStreamOrBlob) -> SrcObject {
+impl From<MediaStreamOrMediaSourceOrBlob> for SrcObject {
+    fn from(src_object: MediaStreamOrMediaSourceOrBlob) -> SrcObject {
         match src_object {
-            MediaStreamOrBlob::Blob(blob) => SrcObject::Blob(Dom::from_ref(&*blob)),
-            MediaStreamOrBlob::MediaStream(stream) => {
+            MediaStreamOrMediaSourceOrBlob::Blob(blob) => SrcObject::Blob(Dom::from_ref(&*blob)),
+            MediaStreamOrMediaSourceOrBlob::MediaSource(ms) => {
+                SrcObject::MediaSource(Dom::from_ref(&*ms))
+            },
+            MediaStreamOrMediaSourceOrBlob::MediaStream(stream) => {
                 SrcObject::MediaStream(Dom::from_ref(&*stream))
             },
         }
@@ -287,6 +294,16 @@ pub(crate) struct HTMLMediaElement {
     /// <https://html.spec.whatwg.org/multipage/#list-of-newly-introduced-cues>
     newly_introduced_cues: DomRefCell<Vec<Dom<TextTrackCue>>>,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// Attached W3C MSE `MediaSource` (via `URL.createObjectURL(ms)` or `srcObject = ms`).
+    attached_media_source: MutNullableDom<MediaSource>,
+    /// Queued MSE byte chunks waiting for GStreamer `ServoSrc` `NeedData`.
+    mse_pending_chunks: DomRefCell<VecDeque<Vec<u8>>>,
+    /// True once GStreamer `ServoSrc` has emitted its first `NeedData` callback for MSE.
+    mse_player_ready: Cell<bool>,
+    /// True when `MediaSource.endOfStream()` was called before all queued chunks drained.
+    mse_eos_pending: Cell<bool>,
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
+    media_keys: MutNullableDom<MediaKeys>,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
@@ -451,7 +468,145 @@ impl HTMLMediaElement {
             position_when_time_marches_on_ran: Default::default(),
             newly_introduced_cues: Default::default(),
             shadow_tree: Default::default(),
+            attached_media_source: Default::default(),
+            mse_pending_chunks: DomRefCell::new(VecDeque::new()),
+            mse_player_ready: Cell::new(false),
+            mse_eos_pending: Cell::new(false),
+            media_keys: Default::default(),
         }
+    }
+
+    fn attach_media_source(&self, media_source: &MediaSource) {
+        if let Some(prev) = self.attached_media_source.get() &&
+            &*prev != media_source
+        {
+            prev.detach_from_media_element();
+        }
+        self.mse_pending_chunks.borrow_mut().clear();
+        self.mse_player_ready.set(false);
+        self.mse_eos_pending.set(false);
+        self.attached_media_source.set(Some(media_source));
+        if let Some(ref player) = *self.player.borrow() {
+            let guard = player.lock().unwrap();
+            let _ = guard.set_input_size(0);
+            let _ = guard.set_seekable(false);
+        }
+        media_source.attach_to_media_element(self);
+    }
+
+    pub(crate) fn push_mse_data(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.mse_pending_chunks.borrow_mut().push_back(bytes);
+        self.flush_mse_chunks_to_player();
+    }
+
+    pub(crate) fn end_mse_stream(&self) {
+        self.mse_eos_pending.set(true);
+        self.flush_mse_chunks_to_player();
+    }
+
+    pub(crate) fn player_buffered_time_ranges(&self) -> Option<Vec<(f64, f64)>> {
+        self.player.borrow().as_ref().map(|player| {
+            player
+                .lock()
+                .unwrap()
+                .buffered()
+                .into_iter()
+                .map(|r| (r.start, r.end))
+                .collect()
+        })
+    }
+
+    fn flush_mse_chunks_to_player(&self) {
+        if !self.mse_player_ready.get() {
+            return;
+        }
+        let Some(ref player) = *self.player.borrow() else {
+            return;
+        };
+        let mut queue = self.mse_pending_chunks.borrow_mut();
+        while let Some(chunk) = queue.pop_front() {
+            match player.lock().unwrap().push_data(chunk.clone()) {
+                Ok(()) => {},
+                Err(PlayerError::EnoughData) => {
+                    queue.push_front(chunk);
+                    return;
+                },
+                Err(err) => {
+                    warn!("MSE push_data into GStreamer appsrc failed: {err:?}");
+                    return;
+                },
+            }
+        }
+        let has_pending_encrypted = self
+            .attached_media_source
+            .get()
+            .is_some_and(|ms| ms.has_pending_encrypted());
+        if self.mse_eos_pending.get() && !has_pending_encrypted {
+            self.mse_eos_pending.set(false);
+            if let Err(err) = player.lock().unwrap().end_of_stream() {
+                warn!("MSE end_of_stream on GStreamer appsrc failed: {err:?}");
+            }
+        }
+    }
+
+    pub(crate) fn content_key_for(&self, kid: &[u8; 16]) -> Option<[u8; 16]> {
+        self.media_keys.get().and_then(|mk| mk.key_for(kid))
+    }
+
+    pub(crate) fn attempt_to_resume_encrypted_media(&self) {
+        if let Some(ms) = self.attached_media_source.get() {
+            ms.retry_pending_encrypted();
+            if self.mse_eos_pending.get() && !ms.has_pending_encrypted() {
+                self.flush_mse_chunks_to_player();
+            }
+        }
+    }
+
+    pub(crate) fn queue_encrypted_event(&self, init_data_type: &str, init_data: Vec<u8>) {
+        let this = Trusted::new(self);
+        let generation_id = self.generation_id.get();
+        let init_data_type = init_data_type.to_owned();
+        self.owner_global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(queue_encrypted_event: move |cx| {
+                let this = this.root();
+                if generation_id != this.generation_id.get() {
+                    return;
+                }
+                let event = MediaEncryptedEvent::new(
+                    cx,
+                    &this.global(),
+                    Atom::from("encrypted"),
+                    false,
+                    false,
+                    DOMString::from(init_data_type),
+                    Some(init_data),
+                );
+                event.upcast::<Event>().fire(cx, this.upcast::<EventTarget>());
+            }));
+    }
+
+    pub(crate) fn queue_waitingforkey_event(&self) {
+        self.queue_media_element_task_to_fire_event(Atom::from("waitingforkey"));
+    }
+
+    pub(crate) fn report_encrypted_media_error(&self, reason: String) {
+        let this = Trusted::new(self);
+        let generation_id = self.generation_id.get();
+        self.owner_global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(report_encrypted_media_error: move |cx| {
+                let this = this.root();
+                if generation_id != this.generation_id.get() {
+                    return;
+                }
+                this.playback_error(cx, &reason);
+            }));
     }
 
     pub(crate) fn network_state(&self) -> NetworkState {
@@ -1634,6 +1789,15 @@ impl HTMLMediaElement {
         // Step 5. Run the appropriate steps from the following list:
         match resource {
             Resource::Url(url) => {
+                // W3C MSE §10: If `url` resolves to a registered `MediaSource` object URL,
+                // attach it directly to the GStreamer `ServoSrc` (`appsrc`) player instead of
+                // issuing a network fetch.
+                if let Some(media_source) = self.owner_global().lookup_media_source_url(url.as_str())
+                {
+                    self.attach_media_source(&media_source);
+                    return;
+                }
+
                 // Step 5.remote.1. Optionally, run the following substeps. This is the expected
                 // behavior if the user agent intends to not attempt to fetch the resource until the
                 // user requests it explicitly (e.g. as a way to implement the preload attribute's
@@ -1684,10 +1848,17 @@ impl HTMLMediaElement {
                 if let Some(ref src_object) = *self.src_object.borrow() {
                     match src_object {
                         SrcObject::Blob(blob) => {
-                            let blob_url = URL::CreateObjectURL(&self.global(), blob);
+                            let blob_url = URL::CreateObjectURL(
+                                &self.global(),
+                                BlobOrMediaSource::Blob(DomRoot::from_ref(blob)),
+                            );
                             *self.blob_url.borrow_mut() =
                                 Some(ServoUrl::parse(&blob_url.str()).expect("infallible"));
                             self.fetch_request(cx, None, None);
+                        },
+                        SrcObject::MediaSource(media_source) => {
+                            let ms = DomRoot::from_ref(&**media_source);
+                            self.attach_media_source(&ms);
                         },
                         SrcObject::MediaStream(stream) => {
                             let tracks = &*stream.get_tracks();
@@ -1847,6 +2018,12 @@ impl HTMLMediaElement {
         }
 
         // Reset the media player for any previously playing media resource (see Step 11).
+        if let Some(prev_ms) = self.attached_media_source.take() {
+            prev_ms.detach_from_media_element();
+        }
+        self.mse_pending_chunks.borrow_mut().clear();
+        self.mse_player_ready.set(false);
+        self.mse_eos_pending.set(false);
         self.reset_media_player(cx.no_gc());
 
         // Step 7. If the media element's networkState is not set to NETWORK_EMPTY, then:
@@ -2833,6 +3010,11 @@ impl HTMLMediaElement {
     }
 
     fn playback_need_data(&self) {
+        if self.attached_media_source.get().is_some() {
+            self.mse_player_ready.set(true);
+            self.flush_mse_chunks_to_player();
+            return;
+        }
         // The media engine signals that the source needs more data. If we already have a valid
         // fetch request, we do nothing. Otherwise, if we have no request and the previous request
         // was cancelled because we got an EnoughData event, we restart fetching where we left.
@@ -3354,19 +3536,24 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
-    fn GetSrcObject(&self) -> Option<MediaStreamOrBlob> {
+    fn GetSrcObject(&self) -> Option<MediaStreamOrMediaSourceOrBlob> {
         (*self.src_object.borrow())
             .as_ref()
             .map(|src_object| match src_object {
-                SrcObject::Blob(blob) => MediaStreamOrBlob::Blob(DomRoot::from_ref(blob)),
+                SrcObject::Blob(blob) => {
+                    MediaStreamOrMediaSourceOrBlob::Blob(DomRoot::from_ref(blob))
+                },
+                SrcObject::MediaSource(ms) => {
+                    MediaStreamOrMediaSourceOrBlob::MediaSource(DomRoot::from_ref(ms))
+                },
                 SrcObject::MediaStream(stream) => {
-                    MediaStreamOrBlob::MediaStream(DomRoot::from_ref(stream))
+                    MediaStreamOrMediaSourceOrBlob::MediaStream(DomRoot::from_ref(stream))
                 },
             })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
-    fn SetSrcObject(&self, cx: &mut JSContext, value: Option<MediaStreamOrBlob>) {
+    fn SetSrcObject(&self, cx: &mut JSContext, value: Option<MediaStreamOrMediaSourceOrBlob>) {
         *self.src_object.borrow_mut() = value.map(|value| value.into());
         self.media_element_load_algorithm(cx);
     }
@@ -3533,7 +3720,14 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-duration>
     fn Duration(&self) -> f64 {
-        self.duration.get()
+        let d = self.duration.get();
+        if !d.is_nan() {
+            return d;
+        }
+        if let Some(ms) = self.attached_media_source.get() {
+            return ms.duration_value();
+        }
+        d
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-currenttime>
@@ -3594,6 +3788,11 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
             let ranges = player.lock().unwrap().buffered();
             for range in ranges {
                 let _ = buffered.add(range.start, range.end);
+            }
+        }
+        if let Some(ms) = self.attached_media_source.get() {
+            for (start, end) in ms.combined_buffered().iter() {
+                let _ = buffered.add(start, end);
             }
         }
         TimeRanges::new(cx, self.global().as_window(), buffered)
@@ -3658,6 +3857,39 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         // Step 5. Return the new TextTrack object.
         DomRoot::from_ref(&track)
     }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
+    fn GetMediaKeys(&self) -> Option<DomRoot<MediaKeys>> {
+        self.media_keys.get()
+    }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-setmediakeys>
+    fn SetMediaKeys(
+        &self,
+        cx: &mut CurrentRealm,
+        media_keys: Option<&MediaKeys>,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        if let Some(prev) = self.media_keys.get() {
+            let same = media_keys.is_some_and(|mk| std::ptr::eq(&*prev, mk));
+            if !same {
+                prev.detach_media_element(self);
+            }
+        }
+        self.media_keys.set(media_keys);
+        if let Some(mk) = media_keys {
+            mk.attach_media_element(self);
+        }
+        self.attempt_to_resume_encrypted_media();
+        promise.resolve_native(cx, &());
+        promise
+    }
+
+    // https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onencrypted
+    event_handler!(encrypted, GetOnencrypted, SetOnencrypted);
+
+    // https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onwaitingforkey
+    event_handler!(waitingforkey, GetOnwaitingforkey, SetOnwaitingforkey);
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-volume>
     fn GetVolume(&self) -> Fallible<Finite<f64>> {
