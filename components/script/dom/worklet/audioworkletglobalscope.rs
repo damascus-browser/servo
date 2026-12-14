@@ -8,7 +8,7 @@ use std::ptr::{self, null_mut};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -32,7 +32,7 @@ use servo_constellation_traits::{MessagePortImpl, StructuredSerializedData};
 use servo_media::audio::block::FRAMES_PER_BLOCK_USIZE;
 use servo_media::audio::worklet_node::{
     AudioWorkletParamOptions, AudioWorkletProcessReply, AudioWorkletProcessRequest,
-    AudioWorkletProcessorHandle, OFFLINE_QUANTUM_BUDGET,
+    AudioWorkletProcessTiming, AudioWorkletProcessorHandle, OFFLINE_QUANTUM_BUDGET,
 };
 use servo_url::{MutableOrigin, ServoUrl};
 
@@ -595,6 +595,11 @@ impl AudioWorkletGlobalScope {
         parameter_names: &[String],
         request: &AudioWorkletProcessRequest,
     ) -> Result<AudioWorkletProcessReply, ErrorInfo> {
+        let started = Instant::now();
+        let mut timing = AudioWorkletProcessTiming {
+            queued: started.saturating_duration_since(request.sent_at),
+            ..Default::default()
+        };
         let failed = || Self::error("Failed to create the buffers of the processor");
         rooted!(&in(cx) let processor_object = processor.to_object());
 
@@ -665,6 +670,8 @@ impl AudioWorkletGlobalScope {
         ]));
         let arguments = HandleValueArray::from(&arguments);
         rooted!(&in(cx) let mut result = UndefinedValue());
+        let prepared = Instant::now();
+        timing.prepared = prepared - started;
         let called = unsafe {
             Call(
                 cx,
@@ -674,6 +681,8 @@ impl AudioWorkletGlobalScope {
                 result.handle_mut(),
             )
         };
+        let returned = Instant::now();
+        timing.called = returned - prepared;
         if !called || JS_IsExceptionPending(cx) {
             return Err(self.take_pending_exception(cx));
         }
@@ -695,9 +704,11 @@ impl AudioWorkletGlobalScope {
             return Err(self.take_pending_exception(cx));
         }
 
+        timing.read_back = returned.elapsed();
         Ok(AudioWorkletProcessReply::Rendered {
             outputs: rendered,
             keep_alive,
+            timing,
         })
     }
 }

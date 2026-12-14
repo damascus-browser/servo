@@ -18,7 +18,7 @@
 
 use std::any::Any;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use malloc_size_of_derive::MallocSizeOf;
 
@@ -68,6 +68,23 @@ pub struct AudioWorkletProcessRequest {
     /// For each parameter, either one value per frame, or a single value if the
     /// parameter is k-rate.
     pub params: Vec<Vec<f32>>,
+    /// When the rendering thread handed the request over.
+    pub sent_at: Instant,
+}
+
+/// Where the time went that a processor took to render one quantum, for the
+/// statistics of the node.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioWorkletProcessTiming {
+    /// From the rendering thread handing the request over until the thread of
+    /// the processor started to work on it.
+    pub queued: Duration,
+    /// Creating the arrays and objects that `process()` is called with.
+    pub prepared: Duration,
+    /// The call of `process()` itself.
+    pub called: Duration,
+    /// Copying what `process()` wrote out of the arrays of the outputs.
+    pub read_back: Duration,
 }
 
 /// The result of `AudioWorkletProcessor.process()` for one render quantum.
@@ -78,6 +95,8 @@ pub enum AudioWorkletProcessReply {
         outputs: Vec<Vec<Vec<f32>>>,
         /// The value returned by `process()`.
         keep_alive: bool,
+        /// Where the time went.
+        timing: AudioWorkletProcessTiming,
     },
     /// The processor does not exist, failed to be constructed, or threw. It is
     /// never asked to render again and the node outputs silence from now on.
@@ -114,6 +133,155 @@ pub struct AudioWorkletNodeOptions {
     pub processor: Box<dyn AudioWorkletProcessorHandle>,
 }
 
+/// A histogram of durations with four buckets for each power of two of
+/// microseconds, which bounds the error of a quantile to a quarter of its value
+/// at a fixed size.
+struct DurationHistogram {
+    buckets: [u64; Self::BUCKETS],
+    count: u64,
+    sum: Duration,
+    max: Duration,
+}
+
+impl DurationHistogram {
+    const BUCKETS: usize = 4 * 32;
+
+    fn new() -> Self {
+        Self {
+            buckets: [0; Self::BUCKETS],
+            count: 0,
+            sum: Duration::ZERO,
+            max: Duration::ZERO,
+        }
+    }
+
+    fn bucket(micros: u64) -> usize {
+        if micros < 4 {
+            return micros as usize;
+        }
+        let octave = 63 - micros.leading_zeros() as usize;
+        let quarter = ((micros >> (octave - 2)) & 3) as usize;
+        (octave * 4 + quarter).min(Self::BUCKETS - 1)
+    }
+
+    /// The first value that does not belong to `bucket` anymore, in microseconds.
+    fn bucket_end(bucket: usize) -> u64 {
+        if bucket < 4 {
+            return bucket as u64 + 1;
+        }
+        let octave = bucket / 4;
+        let quarter = (bucket % 4) as u64;
+        (4 + quarter + 1) << (octave - 2)
+    }
+
+    fn record(&mut self, duration: Duration) {
+        self.buckets[Self::bucket(duration.as_micros() as u64)] += 1;
+        self.count += 1;
+        self.sum += duration;
+        self.max = self.max.max(duration);
+    }
+
+    /// An upper bound of the given quantile, in microseconds.
+    fn quantile(&self, quantile: f64) -> u64 {
+        let rank = ((self.count as f64) * quantile).ceil().max(1.) as u64;
+        let mut seen = 0;
+        for (bucket, count) in self.buckets.iter().enumerate() {
+            seen += count;
+            if seen >= rank {
+                return Self::bucket_end(bucket).min(self.max.as_micros() as u64);
+            }
+        }
+        self.max.as_micros() as u64
+    }
+
+    fn mean(&self) -> u64 {
+        if self.count == 0 {
+            return 0;
+        }
+        (self.sum.as_micros() / self.count as u128) as u64
+    }
+}
+
+impl std::fmt::Display for DurationHistogram {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "mean={} p50<={} p90<={} p99<={} p99.9<={} max={}",
+            self.mean(),
+            self.quantile(0.5),
+            self.quantile(0.9),
+            self.quantile(0.99),
+            self.quantile(0.999),
+            self.max.as_micros()
+        )
+    }
+}
+
+/// What it took the processor of a node to render its quanta. The statistics are
+/// only reported in a debug log line when the node is dropped, which is when its
+/// context is closed.
+struct AudioWorkletNodeStatistics {
+    /// The quanta that the processor was asked to render.
+    requested: u64,
+    /// The quanta that the processor rendered within the budget.
+    rendered: u64,
+    /// The quanta of a real-time rendering which the processor did not render
+    /// within the budget, and which were played as silence.
+    late: u64,
+    /// The quanta of a real-time rendering which the processor was not asked to
+    /// render, because it was still busy with a late one. They are silent too.
+    skipped: u64,
+    /// The quanta which were rendered within the budget, but took longer than a
+    /// quantum lasts, which a real-time rendering can not afford for long.
+    over_quantum: u64,
+    /// From handing a request over until its reply arrived.
+    round_trip: DurationHistogram,
+    /// The parts of a round trip that the processor reported.
+    queued: DurationHistogram,
+    prepared: DurationHistogram,
+    called: DurationHistogram,
+    read_back: DurationHistogram,
+    /// The rest of a round trip: the reply getting back to the rendering thread.
+    returned: DurationHistogram,
+}
+
+impl AudioWorkletNodeStatistics {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            requested: 0,
+            rendered: 0,
+            late: 0,
+            skipped: 0,
+            over_quantum: 0,
+            round_trip: DurationHistogram::new(),
+            queued: DurationHistogram::new(),
+            prepared: DurationHistogram::new(),
+            called: DurationHistogram::new(),
+            read_back: DurationHistogram::new(),
+            returned: DurationHistogram::new(),
+        })
+    }
+
+    fn record_rendered(
+        &mut self,
+        round_trip: Duration,
+        timing: &AudioWorkletProcessTiming,
+        quantum: Duration,
+    ) {
+        self.rendered += 1;
+        if round_trip > quantum {
+            self.over_quantum += 1;
+        }
+        self.round_trip.record(round_trip);
+        self.queued.record(timing.queued);
+        self.prepared.record(timing.prepared);
+        self.called.record(timing.called);
+        self.read_back.record(timing.read_back);
+        let reported = timing.queued + timing.prepared + timing.called + timing.read_back;
+        self.returned.record(round_trip.saturating_sub(reported));
+    }
+}
+
 #[derive(AudioNodeCommon)]
 pub(crate) struct AudioWorkletNode {
     channel_info: ChannelInfo,
@@ -139,6 +307,37 @@ pub(crate) struct AudioWorkletNode {
     late_reply: Option<Receiver<AudioWorkletProcessReply>>,
     /// Whether the processor is gone or threw.
     failed: bool,
+    statistics: Box<AudioWorkletNodeStatistics>,
+}
+
+impl Drop for AudioWorkletNode {
+    fn drop(&mut self) {
+        let statistics = &self.statistics;
+        if statistics.requested == 0 || !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        log::debug!(
+            "AudioWorkletNode statistics ({}, durations in microseconds): requested={} \
+             rendered={} late={} skipped={} over_quantum={} | round_trip: {} | queued: {} | \
+             prepared: {} | called: {} | read_back: {} | returned: {}",
+            if self.fail_on_timeout {
+                "offline"
+            } else {
+                "real-time"
+            },
+            statistics.requested,
+            statistics.rendered,
+            statistics.late,
+            statistics.skipped,
+            statistics.over_quantum,
+            statistics.round_trip,
+            statistics.queued,
+            statistics.prepared,
+            statistics.called,
+            statistics.read_back,
+            statistics.returned,
+        );
+    }
 }
 
 impl AudioWorkletNode {
@@ -175,6 +374,7 @@ impl AudioWorkletNode {
             active_source: true,
             late_reply: None,
             failed: false,
+            statistics: AudioWorkletNodeStatistics::new(),
         }
     }
 
@@ -252,7 +452,10 @@ impl AudioWorkletNode {
                 false
             },
             // The processor is still busy with an earlier quantum.
-            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Empty) => {
+                self.statistics.skipped += 1;
+                false
+            },
         }
     }
 }
@@ -297,6 +500,8 @@ impl AudioNodeEngine for AudioWorkletNode {
         }
 
         let (sender, receiver) = mpsc::channel();
+        let sent_at = Instant::now();
+        self.statistics.requested += 1;
         self.processor.process(
             AudioWorkletProcessRequest {
                 frame: info.frame.0,
@@ -304,6 +509,7 @@ impl AudioNodeEngine for AudioWorkletNode {
                 inputs,
                 output_channel_counts: output_channel_counts.clone(),
                 params,
+                sent_at,
             },
             sender,
         );
@@ -312,7 +518,15 @@ impl AudioNodeEngine for AudioWorkletNode {
             Ok(AudioWorkletProcessReply::Rendered {
                 outputs,
                 keep_alive,
+                timing,
             }) => {
+                self.statistics.record_rendered(
+                    sent_at.elapsed(),
+                    &timing,
+                    Duration::from_secs_f64(
+                        FRAMES_PER_BLOCK_USIZE as f64 / info.sample_rate as f64,
+                    ),
+                );
                 // Set processor's active source flag to ToBoolean(callResult).
                 self.active_source = keep_alive;
                 outputs
@@ -331,6 +545,7 @@ impl AudioNodeEngine for AudioWorkletNode {
                 return Self::silence(&output_channel_counts);
             },
             Err(RecvTimeoutError::Timeout) => {
+                self.statistics.late += 1;
                 self.late_reply = Some(receiver);
                 return Self::silence(&output_channel_counts);
             },
