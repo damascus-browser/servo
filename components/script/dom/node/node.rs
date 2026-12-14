@@ -3177,11 +3177,18 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#concept-node-replace-all>
     pub(crate) fn replace_all(cx: &mut JSContext, node: Option<&Node>, parent: &Node) {
+        if node.is_none() && parent.GetFirstChild().is_none() {
+            return;
+        }
         let document = parent.owner_document();
         document.add_script_and_layout_blocker();
 
-        // Step 1. Let removedNodes be parent’s children.
-        rooted_vec!(let removed_nodes <- parent.children().map(|child| DomRoot::as_traced(&child)));
+        // Step 1. Let removedNodes be parent’s children (skip Vec iteration when empty).
+        let has_existing_children = parent.GetFirstChild().is_some();
+        rooted_vec!(let mut removed_nodes);
+        if has_existing_children {
+            removed_nodes.extend(parent.children().map(|child| DomRoot::as_traced(&child)));
+        }
 
         // Step 2. Let addedNodes be the empty set.
         // Step 3. If node is a DocumentFragment node, then set addedNodes to node’s children.
@@ -3608,6 +3615,9 @@ impl Node {
             NodeTypeId::DocumentFragment(_) | NodeTypeId::Element(..)
         ));
         let value = value.unwrap_or_default();
+        if value.is_empty() && self.GetFirstChild().is_none() {
+            return;
+        }
         let node = if value.is_empty() {
             // Step 1. Let node be null.
             None

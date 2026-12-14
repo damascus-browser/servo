@@ -5173,6 +5173,72 @@ impl Document {
         }
     }
 
+    /// Streamlined `element_attr_will_change` for in-place `style` attribute mutations.
+    pub(crate) fn element_style_attr_will_change(&self, el: &Element) {
+        if !el.upcast::<Node>().is_connected() {
+            return;
+        }
+        let mut entry = self.ensure_pending_restyle(el);
+        entry.hint.insert(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+        let style_local = local_name!("style");
+        let style_name = style::LocalName::cast(&style_local);
+        if let Some(snapshot) = entry.snapshot.as_mut() {
+            snapshot
+                .flags
+                .insert(SnapshotFlags::OTHER_ATTRIBUTES_CHANGED);
+            if !snapshot.changed_attrs.contains(style_name) {
+                snapshot.changed_attrs.push(style_name.clone());
+            }
+            return;
+        }
+        let mut snapshot = Snapshot::new();
+        snapshot
+            .flags
+            .insert(SnapshotFlags::OTHER_ATTRIBUTES_CHANGED);
+        snapshot.changed_attrs.push(style_name.clone());
+        let attrs = el
+            .attrs()
+            .borrow()
+            .iter()
+            .map(|attr| (attr.as_identifier(), attr.value().clone()))
+            .collect();
+        snapshot.attrs = Some(attrs);
+        entry.snapshot = Some(snapshot);
+    }
+
+    /// Returns `true` when `element`'s non-layout-dependent computed style can be resolved directly
+    /// without flushing unrelated pending restyles elsewhere in the document.
+    pub(crate) fn can_run_targeted_style_query(&self, no_gc: &NoGC, element: &Element) -> bool {
+        if !self.is_fully_active() ||
+            self.shadow_roots_styles_changed.get() ||
+            self.dirty_root.get().is_some()
+        {
+            return false;
+        }
+        if self.restyle_reason(no_gc) != RestyleReason::PendingRestyles {
+            return false;
+        }
+        if !self.animation_manager.sets().sets.read().is_empty() {
+            return false;
+        }
+        let pending = self.pending_restyles.borrow();
+        let mut ancestor = element.upcast::<Node>().parent_in_flat_tree(no_gc);
+        loop {
+            match ancestor {
+                FlatTreeParent::Parent(parent_node) => {
+                    if let Some(parent_el) = parent_node.downcast::<Element>() &&
+                        pending.contains_key(&Dom::from_ref(parent_el))
+                    {
+                        return false;
+                    }
+                    ancestor = parent_node.parent_in_flat_tree(no_gc);
+                },
+                FlatTreeParent::RootNode | FlatTreeParent::NotInFlatTree => break,
+            }
+        }
+        true
+    }
+
     pub(crate) fn set_referrer_policy(&self, policy: ReferrerPolicy) {
         StdArc::make_mut(&mut *self.policy_container.borrow_mut()).set_referrer_policy(policy);
     }

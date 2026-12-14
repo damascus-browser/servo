@@ -113,7 +113,7 @@ use crate::query::{
     process_current_css_zoom_query, process_effective_overflow_query,
     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
     process_resolved_font_style_query, process_resolved_style_request,
-    process_scroll_container_query,
+    process_scroll_container_query, process_targeted_computed_style_request,
 };
 use crate::selection::PositionInInlineFormattingContext;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
@@ -566,6 +566,24 @@ impl Layout for LayoutThread {
                 &animations,
                 TraversalFlags::empty(),
             );
+
+            if script::targeted_style_query_active() &&
+                !document.has_query_containers() &&
+                pseudo.is_none() &&
+                self.have_added_user_agent_stylesheets &&
+                !self.device_has_changed &&
+                self.fragment_tree.borrow().is_some()
+            {
+                if let Some(resolved) = process_targeted_computed_style_request(
+                    &shared_style_context,
+                    node,
+                    &property_id,
+                ) {
+                    script::mark_targeted_style_query_handled();
+                    return resolved;
+                }
+                return String::new();
+            }
 
             let fragment_tree = self.fragment_tree.borrow();
             let initial_containing_block = fragment_tree
@@ -2132,12 +2150,17 @@ impl LayoutThread {
                 ScrollType::Script,
             )
         {
-            self.paint_api.scroll_node_by_delta(
-                self.webview_id,
-                self.id.into(),
-                offset,
-                external_scroll_id,
-            );
+            // When a fresh display list is already pending (e.g. DOM mutated in the same JS turn
+            // before `UpdateTheRendering`), avoid pushing an out-of-sync scroll delta to WebRender:
+            // the upcoming display list will include the updated `scroll_tree` offset directly.
+            if !self.need_new_display_list.get() {
+                self.paint_api.scroll_node_by_delta(
+                    self.webview_id,
+                    self.id.into(),
+                    offset,
+                    external_scroll_id,
+                );
+            }
 
             if self.accessibility_active() &&
                 let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
@@ -2575,7 +2598,12 @@ impl ReflowPhases {
                 QueryMsg::ScrollParentQuery |
                 QueryMsg::StyleQuery => Self::empty(),
             },
-            ReflowGoal::UpdateScrollNode(..) | ReflowGoal::UpdateTheRendering => {
+            // `UpdateScrollNode` (`scrollTop = ...` / `window.scrollTo`) only needs an up-to-date
+            // `StackingContextTree` (which owns `scroll_tree`). Defer WebRender display list
+            // construction to `UpdateTheRendering` so script loops that alternate DOM writes with
+            // `scrollTop` updates do not synchronously build & ship redundant display lists.
+            ReflowGoal::UpdateScrollNode(..) => Self::StackingContextTreeConstruction,
+            ReflowGoal::UpdateTheRendering => {
                 Self::StackingContextTreeConstruction | Self::DisplayListConstruction
             },
         }

@@ -622,6 +622,61 @@ impl AttributeStorage {
         slot.write(entry);
     }
 
+    /// Returns the materialized `DomRoot<Attr>` at `index`, if already a DOM `Attr` node.
+    #[expect(unsafe_code)]
+    pub(crate) fn get_dom_if_materialized(&self, index: usize) -> Option<DomRoot<Attr>> {
+        let attributes = self.0.borrow();
+        let attributes = attributes.as_ref()?;
+        assert_valid_index(index, attributes.header.length);
+        match unsafe { attributes.slice()[index].assume_init_ref() } {
+            AttributeEntry::Dom(attr) => Some(DomRoot::from_ref(&**attr)),
+            AttributeEntry::Raw(_) => None,
+        }
+    }
+
+    /// Replaces the value of a raw attribute entry in place, returning its previous value and
+    /// optionally a stack-local clone of the updated [`ContentAttributeData`] for mutation hooks.
+    #[expect(unsafe_code)]
+    pub(crate) fn swap_raw_value(
+        &self,
+        index: usize,
+        mut new_value: AttrValue,
+        need_snapshot: bool,
+    ) -> (AttrValue, Option<ContentAttributeData>) {
+        let mut attributes = self.0.borrow_mut();
+        let attributes = attributes
+            .as_mut()
+            .expect("swap_raw_value called on empty ContentAttributeList");
+        assert_valid_index(index, attributes.header.length);
+        let entry = unsafe { attributes.slice_mut()[index].assume_init_mut() };
+        match entry {
+            AttributeEntry::Raw(data) => {
+                std::mem::swap(&mut data.value, &mut new_value);
+                let snapshot = need_snapshot.then(|| ContentAttributeData {
+                    identifier: data.identifier.clone(),
+                    value: data.value.clone(),
+                });
+                (new_value, snapshot)
+            },
+            AttributeEntry::Dom(_) => {
+                unreachable!("swap_raw_value called on materialized Dom Attr")
+            },
+        }
+    }
+
+    /// Returns `true` if this list already has a `style` attribute backed by the exact same
+    /// `PropertyDeclarationBlock` `Arc` pointer.
+    pub(crate) fn has_matching_style_declaration(
+        &self,
+        target: &Arc<Locked<PropertyDeclarationBlock>>,
+    ) -> bool {
+        self.borrow().iter().any(|attr| {
+            attr.local_name() == &html5ever::local_name!("style") &&
+                *attr.namespace() == ns!() &&
+                matches!(&*attr.value(), AttrValue::Declaration { block, .. } if Arc::ptr_eq(block, target))
+        })
+    }
+
     /// Ensure entry at index is a Dom Attr node, materializing if needed.
     /// Returns a `DomRoot<Attr>`.
     ///

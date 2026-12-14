@@ -2496,9 +2496,32 @@ impl Element {
         // First check if a matching attribute exists (works for both Raw and Dom).
         let found_idx = self.attrs.borrow().iter().position(find);
         if let Some(idx) = found_idx {
-            let attr = self.attrs.ensure_dom(cx, idx, self);
-            // Step 3. Change attribute to value.
-            self.change_attribute(cx, &attr, value);
+            if let Some(attr) = self.attrs.get_dom_if_materialized(idx) {
+                // Step 3. Change attribute to value (note: `change_attribute` calls `will_mutate_attr`).
+                self.change_attribute(cx, &attr, value);
+            } else {
+                // Keep raw attributes in lightweight storage instead of materializing a GC `Attr`
+                // reflector on every `setAttribute` / inline style mutation.
+                {
+                    let attrs = self.attrs.borrow();
+                    let attr_ref = attrs.get(idx).expect("attribute index valid");
+                    self.will_mutate_attr(cx, attr_ref);
+                }
+                let relevant = is_relevant_attribute(&namespace, &local_name);
+                let need_callbacks = relevant ||
+                    self.is_custom() ||
+                    self.owner_window_unrooted(cx.no_gc()).get_exists_mut_observer();
+                let (old_value, snapshot) = self.attrs.swap_raw_value(idx, value, need_callbacks);
+                if let Some(data) = snapshot {
+                    let attr_ref = AttrRef::Raw(&data);
+                    self.handle_attribute_changes(
+                        cx,
+                        attr_ref,
+                        Some(&old_value),
+                        Some(&data.value),
+                    );
+                }
+            }
         } else {
             // Step 2. If attribute is null, create an attribute whose namespace is namespace,
             // namespace prefix is prefix, local name is localName, value is value,
@@ -2588,6 +2611,42 @@ impl Element {
         self.upcast::<Node>()
             .owner_doc()
             .element_attr_will_change(cx, self, attr);
+    }
+
+    /// Fast path for `CSSStyleDeclaration` mutations (`el.style.<prop> = ...`) when the element
+    /// already owns a `style` attribute backed by the same `PropertyDeclarationBlock` and no
+    /// mutation observer, custom element callback, `attr()` content reference, or live DevTools
+    /// watcher requires full attribute-change dispatch.
+    pub(crate) fn finish_in_place_style_mutation(
+        &self,
+        no_gc: &NoGC,
+        block: ServoArc<Locked<PropertyDeclarationBlock>>,
+    ) -> Result<(), ServoArc<Locked<PropertyDeclarationBlock>>> {
+        let node = self.upcast::<Node>();
+        let live_devtools = {
+            #[cfg(feature = "devtools")]
+            {
+                self.owner_window_unrooted(no_gc).live_devtools_updates()
+            }
+            #[cfg(not(feature = "devtools"))]
+            {
+                false
+            }
+        };
+        if live_devtools ||
+            self.needs_preserved_style_attribute_after_change() ||
+            self.is_custom() ||
+            node.get_flag(NodeFlags::USES_ATTR_IN_CONTENT_ATTRIBUTE) ||
+            !self.attrs.has_matching_style_declaration(&block)
+        {
+            return Err(block);
+        }
+
+        *self.style_attribute.safe_borrow_mut(no_gc) = Some(block);
+        node.owner_doc_unrooted(no_gc)
+            .element_style_attr_will_change(self);
+        node.rev_version(no_gc);
+        Ok(())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
