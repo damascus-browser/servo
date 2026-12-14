@@ -5,7 +5,6 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_canvas_traits::webgl::WebGLVersion;
 
 use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -33,11 +32,11 @@ impl WebGLExtension for EXTColorBufferHalfFloat {
     }
 
     fn spec() -> WebGLExtensionSpec {
-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
+        WebGLExtensionSpec::All
     }
 
     fn is_supported(ext: &WebGLExtensions) -> bool {
-        OESTextureHalfFloat::is_supported(ext)
+        !ext.is_gles() || OESTextureHalfFloat::is_supported(ext)
     }
 
     fn enable(_ext: &WebGLExtensions) {}

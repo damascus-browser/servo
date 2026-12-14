@@ -426,6 +426,7 @@ impl WebGLExtensions {
         self.register::<ext::extblendminmax::EXTBlendMinmax>();
         self.register::<ext::extcolorbufferfloat::EXTColorBufferFloat>();
         self.register::<ext::extcolorbufferhalffloat::EXTColorBufferHalfFloat>();
+        self.register::<ext::extfloatblend::EXTFloatBlend>();
         self.register::<ext::extfragdepth::EXTFragDepth>();
         self.register::<ext::extshadertexturelod::EXTShaderTextureLod>();
         self.register::<ext::exttexturefilteranisotropic::EXTTextureFilterAnisotropic>();
@@ -440,6 +441,7 @@ impl WebGLExtensions {
         self.register::<ext::webglcompressedtextureetc1::WEBGLCompressedTextureETC1>();
         self.register::<ext::webglcompressedtextures3tc::WEBGLCompressedTextureS3TC>();
         self.register::<ext::webgldebugrendererinfo::WEBGLDebugRendererInfo>();
+        self.register::<ext::webgllosecontext::WEBGLLoseContext>();
     }
 
     pub(crate) fn enable_element_index_uint(&self) {
