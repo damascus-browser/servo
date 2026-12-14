@@ -47,6 +47,7 @@ use crate::dom::audio::audiobuffersourcenode::AudioBufferSourceNode;
 use crate::dom::audio::audiodestinationnode::AudioDestinationNode;
 use crate::dom::audio::audiolistener::AudioListener;
 use crate::dom::audio::audionode::MAX_CHANNEL_COUNT;
+use crate::dom::audio::audioworklet::AudioWorklet;
 use crate::dom::audio::biquadfilternode::BiquadFilterNode;
 use crate::dom::audio::channelmergernode::ChannelMergerNode;
 use crate::dom::audio::channelsplitternode::ChannelSplitterNode;
@@ -118,6 +119,8 @@ pub(crate) struct BaseAudioContext {
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-destination>
     destination: MutNullableDom<AudioDestinationNode>,
     listener: MutNullableDom<AudioListener>,
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet>
+    audio_worklet: MutNullableDom<AudioWorklet>,
     /// Resume promises which are soon to be fulfilled by a queued task.
     in_flight_resume_promises_queue: DomRefCell<VecDeque<(BoxedSliceOfPromises, ErrorResult)>>,
     /// <https://webaudio.github.io/web-audio-api/#pendingresumepromises>
@@ -157,6 +160,7 @@ impl BaseAudioContext {
             audio_context_impl,
             destination: Default::default(),
             listener: Default::default(),
+            audio_worklet: Default::default(),
             in_flight_resume_promises_queue: Default::default(),
             pending_resume_promises: Default::default(),
             decode_resolvers: Default::default(),
@@ -348,6 +352,14 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-samplerate>
     fn SampleRate(&self) -> Finite<f32> {
         Finite::wrap(self.sample_rate)
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet>
+    fn AudioWorklet(&self, cx: &mut JSContext) -> DomRoot<AudioWorklet> {
+        let global = self.global();
+        let window = global.as_window();
+        self.audio_worklet
+            .or_init(|| AudioWorklet::new(cx, window, self.sample_rate))
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-currenttime>

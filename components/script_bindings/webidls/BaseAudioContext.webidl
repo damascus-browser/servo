@@ -22,6 +22,7 @@ interface BaseAudioContext : EventTarget {
   readonly attribute double currentTime;
   readonly attribute AudioListener listener;
   readonly attribute AudioContextState  state;
+  [SameObject, Pref="dom_audioworklet_enabled"] readonly attribute AudioWorklet audioWorklet;
   Promise<undefined> resume();
   attribute EventHandler onstatechange;
   [Throws] AudioBuffer createBuffer(unsigned long numberOfChannels,

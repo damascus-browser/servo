@@ -17,7 +17,7 @@ use embedder_traits::ScriptToEmbedderChan;
 use js::context::JSContext;
 use net_traits::ResourceThreads;
 use net_traits::image_cache::ImageCache;
-use net_traits::request::UpgradeInsecureNavigations;
+use net_traits::request::{Destination, UpgradeInsecureNavigations};
 use profile_traits::{mem, time};
 use script_bindings::cell::DomRefCell;
 use script_traits::Painter;
@@ -30,6 +30,7 @@ use storage_traits::StorageThreads;
 use stylo_atoms::Atom;
 
 use crate::dom::Window;
+use crate::dom::audioworkletglobalscope::{AudioWorkletGlobalScope, AudioWorkletShared};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues};
@@ -41,12 +42,14 @@ use crate::dom::testworkletglobalscope::TestWorkletGlobalScope;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::worklet::WorkletExecutor;
-use crate::messaging::MainThreadScriptMsg;
+use crate::messaging::{CommonScriptMsg, MainThreadScriptMsg};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::job_queue_microtask_checkpoint;
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
-use crate::tasks::task::TaskCanceller;
+use crate::runtime::script_runtime::ScriptThreadEventCategory;
+use crate::tasks::task::{TaskBox, TaskCanceller};
 use crate::tasks::task_manager::TaskManager;
+use crate::tasks::task_source::TaskSourceName;
 
 #[dom_struct]
 /// <https://drafts.css-houdini.org/worklets/#workletglobalscope>
@@ -103,6 +106,15 @@ impl WorkletGlobalScope {
                 executor,
                 init,
                 cx,
+                closing,
+            )),
+            WorkletGlobalScopeType::Audio => DomRoot::upcast(AudioWorkletGlobalScope::new(
+                cx,
+                pipeline_id,
+                base_url,
+                inherited_secure_context,
+                executor,
+                init,
                 closing,
             )),
             WorkletGlobalScopeType::Paint => DomRoot::upcast(PaintWorkletGlobalScope::new(
@@ -200,6 +212,18 @@ impl WorkletGlobalScope {
             .expect("Worklet thread outlived script thread.");
     }
 
+    /// Queue a task on the event loop of the script thread that owns this worklet.
+    pub(crate) fn queue_a_script_thread_task(&self, task: Box<dyn TaskBox>) {
+        let _ = self
+            .to_script_thread_sender
+            .send(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+                ScriptThreadEventCategory::WorkletEvent,
+                task,
+                None,
+                TaskSourceName::DOMManipulation,
+            )));
+    }
+
     /// The base URL of this global.
     pub(crate) fn base_url(&self) -> ServoUrl {
         self.base_url.clone()
@@ -242,6 +266,7 @@ impl From<&Window> for WorkletGlobalScopeInit {
                 .as_global_scope()
                 .upgrade_insecure_navigations_set()
                 .clone(),
+            audio_worklet: None,
         }
     }
 }
@@ -272,6 +297,9 @@ pub(crate) struct WorkletGlobalScopeInit {
     pub(crate) script_to_constellation_sender: ScriptToConstellationSender,
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
     pub(crate) inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
+    /// The state that the global scope of an audio worklet shares with its
+    /// `BaseAudioContext`.
+    pub(crate) audio_worklet: Option<Arc<AudioWorkletShared>>,
 }
 
 /// <https://drafts.css-houdini.org/worklets/#worklet-global-scope-type>
@@ -282,4 +310,18 @@ pub(crate) enum WorkletGlobalScopeType {
     Test,
     /// A paint worklet
     Paint,
+    /// An audio worklet
+    Audio,
+}
+
+impl WorkletGlobalScopeType {
+    /// <https://html.spec.whatwg.org/multipage/#worklet-destination-type>
+    pub(crate) fn destination(&self) -> Destination {
+        match self {
+            #[cfg(feature = "testbinding")]
+            WorkletGlobalScopeType::Test => Destination::PaintWorklet,
+            WorkletGlobalScopeType::Paint => Destination::PaintWorklet,
+            WorkletGlobalScopeType::Audio => Destination::AudioWorklet,
+        }
+    }
 }

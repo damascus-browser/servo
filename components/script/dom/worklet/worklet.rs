@@ -27,12 +27,13 @@ use js::jsapi::{GCReason, JSGCParamKey, JSTracer};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{JS_GC, JS_GetGCParameter};
 use malloc_size_of::malloc_size_of_is_0;
+use net_traits::blob_url_store::{BlobResolver, UrlWithBlobClaim};
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{Destination, Origin, PreloadedResources, RequestClient};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::id::PipelineId;
+use servo_base::id::{PipelineId, PipelineNamespace};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
 use swapper::{Swapper, swapper};
@@ -60,7 +61,6 @@ use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::{IntroductionType, Runtime, ScriptThreadEventCategory};
 use crate::scripting::script_module::fetch_a_module_script_graph;
 use crate::tasks::task_source::TaskSourceName;
-use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 // Magic numbers
 const WORKLET_THREAD_POOL_SIZE: u32 = 3;
@@ -103,7 +103,7 @@ pub(crate) struct Worklet {
 }
 
 impl Worklet {
-    fn new_inherited(
+    pub(crate) fn new_inherited(
         window: &Window,
         global_type: WorkletGlobalScopeType,
         thread_pool_constructor: Box<dyn FnOnce() -> Rc<dyn WorkletThreadPool>>,
@@ -143,7 +143,6 @@ impl Worklet {
         self.droppable_field.thread_pool.clone()
     }
 
-    #[cfg(feature = "testbinding")]
     pub(crate) fn worklet_id(&self) -> WorkletId {
         self.droppable_field.worklet_id
     }
@@ -279,6 +278,9 @@ pub trait WorkletThreadPool: JSTraceable {
     /// The task will be executed in the context of the [`WorkletGlobalScope`]
     /// represented by the [`WorketId`].
     fn perform_a_worklet_task(&self, worklet_id: WorkletId, worklet_task: WorkletTask);
+    /// A handle for scheduling [`WorkletTask`]s for the [`WorkletGlobalScope`]
+    /// represented by the [`WorkletId`], which can be used from other threads.
+    fn executor(&self, worklet_id: WorkletId) -> WorkletExecutor;
 }
 
 /// The `StatelessWorkletThreadPool` executes the associated
@@ -448,6 +450,127 @@ impl WorkletThreadPool for StatelessWorkletThreadPool {
         let msg = WorkletData::Task(worklet_id, worklet_task);
         let _ = self.primary_sender.send(msg);
     }
+
+    fn executor(&self, worklet_id: WorkletId) -> WorkletExecutor {
+        WorkletExecutor {
+            worklet_id,
+            primary_sender: self.primary_sender.clone(),
+            hot_backup_sender: self.hot_backup_sender.clone(),
+            cold_backup_sender: self.cold_backup_sender.clone(),
+            control_sender: self.control_sender_0.clone(),
+        }
+    }
+}
+
+/// The `SingleThreadWorkletThreadPool` executes the associated [`WorkletTask`]s,
+/// and loads the worklet's modules, on one dedicated thread. This is what a
+/// worklet whose global scope has state needs: the tasks of an audio worklet have
+/// to be run in order, by the one global scope that holds its processors.
+///
+/// <https://webaudio.github.io/web-audio-api/#AudioWorklet-concepts>
+///
+/// The thread plays all three roles of the [`StatelessWorkletThreadPool`] at once,
+/// so it does not have another thread to hand garbage collection or script
+/// loading over to.
+#[derive(Clone, JSTraceable)]
+pub(crate) struct SingleThreadWorkletThreadPool {
+    /// The channel to send data messages to the thread.
+    #[no_trace]
+    data_sender: Sender<WorkletData>,
+    /// The channel to send control messages to the thread.
+    #[no_trace]
+    control_sender: Sender<WorkletControl>,
+}
+
+impl Drop for SingleThreadWorkletThreadPool {
+    fn drop(&mut self) {
+        let _ = self.data_sender.send(WorkletData::Quit);
+    }
+}
+
+impl SingleThreadWorkletThreadPool {
+    /// Create a new thread pool and spawn its thread.
+    /// When the thread pool is dropped, the thread will be asked to quit.
+    pub(crate) fn spawn(global_init: WorkletGlobalScopeInit) -> SingleThreadWorkletThreadPool {
+        // The cold backup is the role which processes control messages.
+        let mut role = WorkletThreadRole::new(false, true);
+        role.is_single_thread = true;
+        let data_sender = role.sender.clone();
+        let init = WorkletThreadInit {
+            primary_sender: data_sender.clone(),
+            hot_backup_sender: data_sender.clone(),
+            cold_backup_sender: data_sender.clone(),
+            global_init,
+        };
+        SingleThreadWorkletThreadPool {
+            data_sender,
+            control_sender: WorkletThread::spawn(role, init, 0),
+        }
+    }
+}
+
+impl WorkletThreadPool for SingleThreadWorkletThreadPool {
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_and_invoke_a_worklet_script(
+        &self,
+        pipeline_id: PipelineId,
+        worklet_id: WorkletId,
+        global_type: WorkletGlobalScopeType,
+        origin: ImmutableOrigin,
+        base_url: ServoUrl,
+        script_url: ServoUrl,
+        policy_container: Arc<PolicyContainer>,
+        credentials: RequestCredentials,
+        pending_tasks_struct: PendingTasksStruct,
+        promise: &RootedPromise,
+        inherited_secure_context: Option<bool>,
+    ) {
+        // There is a single global scope which has to load the module.
+        pending_tasks_struct.set_counter_to(1);
+        let _ = self
+            .control_sender
+            .send(WorkletControl::FetchAndInvokeAWorkletScript {
+                pipeline_id,
+                worklet_id,
+                global_type,
+                origin,
+                base_url,
+                script_url,
+                policy_container,
+                credentials,
+                pending_tasks_struct,
+                promise: TrustedPromise::from(promise),
+                inherited_secure_context,
+            });
+        self.wake_threads();
+    }
+
+    fn exit_worklet(&self, worklet_id: WorkletId) {
+        let _ = self
+            .control_sender
+            .send(WorkletControl::ExitWorklet(worklet_id));
+        self.wake_threads();
+    }
+
+    fn wake_threads(&self) {
+        let _ = self.data_sender.send(WorkletData::WakeUp);
+    }
+
+    fn perform_a_worklet_task(&self, worklet_id: WorkletId, worklet_task: WorkletTask) {
+        let _ = self
+            .data_sender
+            .send(WorkletData::Task(worklet_id, worklet_task));
+    }
+
+    fn executor(&self, worklet_id: WorkletId) -> WorkletExecutor {
+        WorkletExecutor {
+            worklet_id,
+            primary_sender: self.data_sender.clone(),
+            hot_backup_sender: self.data_sender.clone(),
+            cold_backup_sender: self.data_sender.clone(),
+            control_sender: self.control_sender.clone(),
+        }
+    }
 }
 
 /// A task which can be performed in the context of a [`WorkletGlobalScope`].
@@ -492,6 +615,9 @@ struct WorkletThreadRole {
     sender: Sender<WorkletData>,
     is_hot_backup: bool,
     is_cold_backup: bool,
+    /// Whether this is the role of the thread of a [`SingleThreadWorkletThreadPool`],
+    /// which never swaps roles.
+    is_single_thread: bool,
 }
 
 impl WorkletThreadRole {
@@ -502,6 +628,7 @@ impl WorkletThreadRole {
             receiver,
             is_hot_backup,
             is_cold_backup,
+            is_single_thread: false,
         }
     }
 }
@@ -578,6 +705,11 @@ impl WorkletThread {
                 // TODO: configure the JS runtime (e.g. discourage GC, encourage agressive JIT)
                 debug!("Initializing worklet thread.");
                 thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
+                if role.is_single_thread {
+                    // The global scope of this thread creates message ports,
+                    // whose ids are namespaced.
+                    PipelineNamespace::auto_install();
+                }
                 let runtime = Runtime::new(None);
                 let mut cx = unsafe { runtime.cx() };
                 let mut thread = RootedTraceableBox::new(WorkletThread {
@@ -657,7 +789,11 @@ impl WorkletThread {
                     worklet_global_scope.perform_a_microtask_checkpoint(cx);
                 }
 
-                self.gc(cx);
+                // A single thread performs worklet tasks as well, and so it
+                // only collects garbage when it is tight on memory.
+                if !self.role.is_single_thread {
+                    self.gc(cx);
+                }
             } else if self.control_buffer.is_none() &&
                 let Ok(control) = self.control_receiver.try_recv()
             {
@@ -756,6 +892,7 @@ impl WorkletThread {
         pipeline_id: PipelineId,
         origin: ImmutableOrigin,
         script_url: ServoUrl,
+        destination: Destination,
         policy_container: Arc<PolicyContainer>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
@@ -768,6 +905,21 @@ impl WorkletThread {
         // TODO: Fetch the script asynchronously?
         // TODO: Caching.
         let global = global_scope.upcast::<GlobalScope>();
+
+        // A blob URL is resolved for the document which added the module. The
+        // origin of the worklet global scope is opaque, and a blob URL which
+        // belongs to another origin than the one of the request can not be fetched.
+        let script_url = match UrlWithBlobClaim::for_url(script_url) {
+            Ok(url_with_blob_claim) => url_with_blob_claim,
+            Err(script_url) => {
+                let token = BlobResolver {
+                    origin: origin.clone(),
+                    resource_threads: global.resource_threads(),
+                }
+                .acquire_blob_token_for(&script_url);
+                UrlWithBlobClaim::new(script_url, token)
+            },
+        };
 
         // Step 1. Let requestURL be request's URL.
         let request_client = RequestClient {
@@ -790,7 +942,6 @@ impl WorkletThread {
         let promise_task = Rc::new(DomRefCell::new(Some(promise)));
         let script_thread_sender = self.global_init.to_script_thread_sender.clone();
         let rooted_global = DomRoot::from_ref(global);
-        let script_url = ensure_blob_referenced_by_url_is_kept_alive(global, script_url);
 
         // NOTE: We implement the rest of the steps in AddModule here
         // <https://html.spec.whatwg.org/multipage/#dom-worklet-addmodule>
@@ -803,7 +954,7 @@ impl WorkletThread {
             global,
             script_url,
             request_client,
-            Destination::PaintWorklet,
+            destination,
             global.get_referrer(),
             credentials.convert(),
             Some(IntroductionType::WORKLET),
@@ -935,6 +1086,7 @@ impl WorkletThread {
                     pipeline_id,
                     origin,
                     script_url,
+                    global_type.destination(),
                     policy_container,
                     credentials,
                     pending_tasks_struct,
