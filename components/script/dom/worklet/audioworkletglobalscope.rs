@@ -8,13 +8,15 @@ use std::ptr::{self, null_mut};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use js::gc::ValueArray;
 use js::jsapi::{HandleValueArray, Heap, IsCallable, IsConstructor, JSObject, JSPROP_ENUMERATE};
 use js::jsval::{JSVal, ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{
-    Call, Construct1, JS_ClearPendingException, JS_DefineElement2, JS_DefineProperty,
+    Call, Construct1, JS_ClearPendingException, JS_DefineElement2, JS_DefineUCProperty2,
     JS_FreezeObject, JS_GetElement, JS_GetPendingException, JS_NewPlainObject, NewArrayObject1,
 };
 use js::rust::{HandleObject, HandleValue, MutableHandleObject, ToBoolean};
@@ -55,7 +57,7 @@ use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::bindings::transferable::Transferable;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageport::MessagePort;
-use crate::dom::worklet::WorkletExecutor;
+use crate::dom::worklet::{WorkletExecutor, WorkletInterrupter};
 use crate::dom::workletglobalscope::{WorkletGlobalScope, WorkletGlobalScopeInit};
 use crate::messaging::{CommonScriptMsg, MainThreadScriptMsg};
 use crate::realms::enter_auto_realm;
@@ -119,9 +121,31 @@ pub(crate) struct AudioWorkletProcessorConnection {
     /// The script thread of the `AudioWorkletNode`. A processor which hangs can
     /// not report its own failure, so that the rendering thread does.
     pub(crate) to_script_thread_sender: crossbeam_channel::Sender<MainThreadScriptMsg>,
+    /// The means to abort a script of the worklet thread which does not return.
+    pub(crate) interrupter: Option<WorkletInterrupter>,
 }
 
+/// How long the rendering thread waits for the worklet thread to abort a script
+/// which it gave up on.
+const HUNG_SCRIPT_GRACE: Duration = Duration::from_millis(500);
+
 impl AudioWorkletProcessorConnection {
+    /// Fire a `processorerror` event at the node, from a thread which is not
+    /// the worklet thread.
+    fn fire_processor_error(&self, message: String) {
+        let id = self.id;
+        let _ = self
+            .to_script_thread_sender
+            .send(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+                ScriptThreadEventCategory::WorkletEvent,
+                Box::new(task!(fire_processor_error: move |cx| {
+                    AudioWorkletNode::fire_processor_error(cx, id, message, String::new(), 0, 0);
+                })),
+                None,
+                TaskSourceName::DOMManipulation,
+            )));
+    }
+
     /// Have the global scope forget the processor, which is never called again.
     fn forget_processor(&self) {
         let id = self.id;
@@ -141,6 +165,18 @@ impl AudioWorkletProcessorHandle for AudioWorkletProcessorConnection {
         reply: Sender<AudioWorkletProcessReply>,
     ) {
         let id = self.id;
+        if self
+            .interrupter
+            .as_ref()
+            .is_some_and(|interrupter| interrupter.is_hung())
+        {
+            // A script of the worklet did not return and could not be aborted.
+            // Waiting for this processor would only stall the rendering again.
+            let _ = reply.send(AudioWorkletProcessReply::Failed);
+            self.forget_processor();
+            self.fire_processor_error("The AudioWorklet does not respond".into());
+            return;
+        }
         // If the worklet is gone, the task is dropped without being run, and
         // `reply` with it, which the rendering thread notices.
         self.executor
@@ -154,24 +190,22 @@ impl AudioWorkletProcessorHandle for AudioWorkletProcessorConnection {
     }
 
     fn timed_out(&self) {
-        // The worklet thread is busy, possibly forever. Whenever it is done, it
-        // drops the processor instead of calling it again.
-        self.forget_processor();
-        let id = self.id;
-        let message = format!(
+        // Report the failure before the call is aborted, which the worklet
+        // thread reports as a failure as well, but can not tell the reason of.
+        // The node only gets the first of the two events.
+        self.fire_processor_error(format!(
             "The AudioWorkletProcessor did not render a quantum within {} seconds",
             OFFLINE_QUANTUM_BUDGET.as_secs()
-        );
-        let _ = self
-            .to_script_thread_sender
-            .send(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
-                ScriptThreadEventCategory::WorkletEvent,
-                Box::new(task!(fire_processor_timeout_error: move |cx| {
-                    AudioWorkletNode::fire_processor_error(cx, id, message, String::new(), 0, 0);
-                })),
-                None,
-                TaskSourceName::DOMManipulation,
-            )));
+        ));
+        // Abort the call, so that the worklet thread gets to render for the
+        // other nodes and to read its messages. If that does not work, the
+        // worklet is hung, and the processors of all of its nodes fail as soon
+        // as they are asked to render, rather than after a timeout of their own.
+        if let Some(interrupter) = self.interrupter.as_ref() {
+            interrupter.abort_hung_script(HUNG_SCRIPT_GRACE);
+        }
+        // The processor is dropped instead of being called again.
+        self.forget_processor();
     }
 }
 
@@ -375,8 +409,7 @@ impl AudioWorkletGlobalScope {
         // and clear the data: a constructor which does not reach the constructor of
         // AudioWorkletProcessor leaves it behind.
         self.pending_processor_port.set(Some(&port));
-        rooted_vec!(let mut arguments);
-        arguments.push(options.get());
+        rooted!(&in(cx) let arguments = ValueArray::new([options.get()]));
         let arguments = HandleValueArray::from(&arguments);
         rooted!(&in(cx) let mut processor = null_mut::<JSObject>());
         let constructed =
@@ -460,9 +493,15 @@ impl AudioWorkletGlobalScope {
     ///
     /// Creating an array or freezing one can collect garbage, which moves the
     /// objects that were created so far. Every object is therefore held by a
-    /// `Rooted` until it is an element of a rooted array. A `rooted_vec!` would
-    /// not do: the roots of the embedding are not traced by a minor collection,
-    /// which leaves the pointers to moved objects in such a vector dangling.
+    /// `Rooted` until it is an element of a rooted array.
+    ///
+    /// A `rooted_vec!` of values would not do. It is traced by a tracer for extra
+    /// roots that the embedding registers with `JS_AddExtraGCRootsTracer`, and
+    /// SpiderMonkey does not call those tracers during a minor collection
+    /// (`GCRuntime::traceRuntimeCommon` in `js/src/gc/RootMarking.cpp`), because
+    /// it expects every pointer into the nursery from outside of the stack roots
+    /// to be in the store buffer, where a bare `JSVal` in a vector is not. The
+    /// minor collection moves the object and the value in the vector dangles.
     fn new_port_arrays(
         cx: &mut JSContext,
         ports: &[Vec<Vec<f32>>],
@@ -580,14 +619,14 @@ impl AudioWorkletGlobalScope {
             create_buffer_source::<Float32>(cx, values, array.handle_mut())
                 .map_err(|_| failed())?;
             rooted!(&in(cx) let value = ObjectValue(array.get()));
-            let Ok(name) = std::ffi::CString::new(name.as_str()) else {
-                continue;
-            };
+            // The name is any string, which only UTF-16 holds faithfully.
+            let name: Vec<u16> = name.encode_utf16().collect();
             if !unsafe {
-                JS_DefineProperty(
+                JS_DefineUCProperty2(
                     cx,
                     parameters.handle(),
                     name.as_ptr(),
+                    name.len(),
                     value.handle(),
                     JSPROP_ENUMERATE as u32,
                 )
@@ -618,13 +657,11 @@ impl AudioWorkletGlobalScope {
             ));
         }
 
-        // Nothing collects garbage between the arguments being put in the vector
-        // and them being handed to the callee, which is all that the vector, whose
-        // values a minor collection does not update, can be relied on for.
-        rooted_vec!(let mut arguments);
-        arguments.push(ObjectValue(inputs.get()));
-        arguments.push(ObjectValue(outputs.get()));
-        arguments.push(ObjectValue(parameters.get()));
+        rooted!(&in(cx) let arguments = ValueArray::new([
+            ObjectValue(inputs.get()),
+            ObjectValue(outputs.get()),
+            ObjectValue(parameters.get()),
+        ]));
         let arguments = HandleValueArray::from(&arguments);
         rooted!(&in(cx) let mut result = UndefinedValue());
         let called = unsafe {

@@ -12,21 +12,25 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
-use std::cell::{self, Cell, RefMut};
+use std::cell::{self, Cell, RefCell, RefMut};
 use std::cmp::max;
 use std::collections::hash_map;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{GCReason, JSGCParamKey, JSTracer};
+use js::jsapi::{GCReason, JSContext as RawJSContext, JSGCParamKey, JSTracer};
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::{JS_ClearPendingException, JS_GC, JS_GetGCParameter};
+use js::rust::ThreadSafeJSContext;
+use js::rust::wrappers2::{
+    JS_AddInterruptCallback, JS_ClearPendingException, JS_GC, JS_GetGCParameter,
+};
 use malloc_size_of::malloc_size_of_is_0;
 use net_traits::blob_url_store::{BlobResolver, UrlWithBlobClaim};
 use net_traits::policy_container::PolicyContainer;
@@ -324,6 +328,115 @@ pub trait WorkletThreadPool: JSTraceable {
     /// does: the threads of a pool which is shared between worklets live as long
     /// as the pool.
     fn quit(&self) {}
+    /// The means to abort a script which runs for this pool, if it has any.
+    fn interrupter(&self) -> Option<WorkletInterrupter> {
+        None
+    }
+}
+
+/// The means to abort the script which runs on the thread of a
+/// [`SingleThreadWorkletThreadPool`], from any other thread.
+///
+/// A script which does not return keeps the thread from reading its messages,
+/// the one that asks it to quit included. The thread has an interrupt callback
+/// which aborts the script that is running if the worklet is terminating, or if
+/// whoever waits for the script gave up on it.
+#[derive(Clone)]
+pub(crate) struct WorkletInterrupter(Arc<WorkletInterrupterState>);
+
+struct WorkletInterrupterState {
+    /// The worklet was terminated: every script is aborted from now on.
+    terminating: AtomicBool,
+    /// Somebody gave up waiting for the script that is running. The thread
+    /// clears the flag when it aborts that script, and whenever it is done with
+    /// a message, which both show that it is not hung.
+    hung: AtomicBool,
+    /// The context of the thread, once the thread has a runtime.
+    context: Mutex<Option<ThreadSafeJSContext>>,
+}
+
+thread_local! {
+    /// The interrupter of this thread, if it is the thread of a
+    /// [`SingleThreadWorkletThreadPool`].
+    static INTERRUPTER: RefCell<Option<WorkletInterrupter>> = const { RefCell::new(None) };
+}
+
+impl WorkletInterrupter {
+    fn new() -> WorkletInterrupter {
+        WorkletInterrupter(Arc::new(WorkletInterrupterState {
+            terminating: AtomicBool::new(false),
+            hung: AtomicBool::new(false),
+            context: Mutex::new(None),
+        }))
+    }
+
+    /// Have the interrupt callback of the thread called as soon as possible.
+    fn request_interrupt(&self) {
+        if let Some(context) = self.0.context.lock().unwrap().as_ref() {
+            context.request_interrupt_callback();
+        }
+    }
+
+    /// Abort the script which is running, and every script after it.
+    fn terminate(&self) {
+        self.0.terminating.store(true, Ordering::SeqCst);
+        self.request_interrupt();
+    }
+
+    /// Abort the script which is running, because whoever waits for it gave up,
+    /// and wait up to `grace` for the thread to do so.
+    ///
+    /// Returns whether the thread is responsive again. If it is not, it is
+    /// [hung](Self::is_hung) until it shows up.
+    pub(crate) fn abort_hung_script(&self, grace: Duration) -> bool {
+        self.0.hung.store(true, Ordering::SeqCst);
+        self.request_interrupt();
+        let deadline = Instant::now() + grace;
+        while self.is_hung() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Whether a script was given up on and the thread did not show up since.
+    pub(crate) fn is_hung(&self) -> bool {
+        self.0.hung.load(Ordering::SeqCst)
+    }
+
+    /// Called by the thread when it is done with a message.
+    fn thread_is_responsive(&self) {
+        self.0.hung.store(false, Ordering::SeqCst);
+    }
+
+    /// Called by the interrupt callback of the thread: whether to abort the
+    /// script that is running.
+    fn should_abort_script(&self) -> bool {
+        self.0.terminating.load(Ordering::SeqCst) || self.0.hung.swap(false, Ordering::SeqCst)
+    }
+
+    /// Make this the interrupter of the current thread, whose runtime has the
+    /// given context.
+    #[expect(unsafe_code)]
+    fn install(&self, cx: &JSContext, context: ThreadSafeJSContext) {
+        *self.0.context.lock().unwrap() = Some(context);
+        INTERRUPTER.with(|interrupter| *interrupter.borrow_mut() = Some(self.clone()));
+        unsafe { JS_AddInterruptCallback(cx, Some(worklet_interrupt_callback)) };
+    }
+}
+
+/// The interrupt callback of the thread of a [`SingleThreadWorkletThreadPool`].
+/// Returning false aborts the script which is running.
+#[expect(unsafe_code)]
+unsafe extern "C" fn worklet_interrupt_callback(_cx: *mut RawJSContext) -> bool {
+    INTERRUPTER.with(|interrupter| {
+        interrupter
+            .borrow()
+            .as_ref()
+            .is_none_or(|interrupter| !interrupter.should_abort_script())
+    })
 }
 
 /// The `StatelessWorkletThreadPool` executes the associated
@@ -419,6 +532,7 @@ impl StatelessWorkletThreadPool {
             hot_backup_sender: hot_backup_sender.clone(),
             cold_backup_sender: cold_backup_sender.clone(),
             global_init,
+            interrupter: None,
         };
         StatelessWorkletThreadPool {
             primary_sender,
@@ -525,11 +639,14 @@ pub(crate) struct SingleThreadWorkletThreadPool {
     /// The channel to send control messages to the thread.
     #[no_trace]
     control_sender: Sender<WorkletControl>,
+    /// The means to abort the script which runs on the thread.
+    #[no_trace]
+    interrupter: WorkletInterrupter,
 }
 
 impl Drop for SingleThreadWorkletThreadPool {
     fn drop(&mut self) {
-        let _ = self.data_sender.send(WorkletData::Quit);
+        self.quit();
     }
 }
 
@@ -541,15 +658,18 @@ impl SingleThreadWorkletThreadPool {
         let mut role = WorkletThreadRole::new(false, true);
         role.is_single_thread = true;
         let data_sender = role.sender.clone();
+        let interrupter = WorkletInterrupter::new();
         let init = WorkletThreadInit {
             primary_sender: data_sender.clone(),
             hot_backup_sender: data_sender.clone(),
             cold_backup_sender: data_sender.clone(),
             global_init,
+            interrupter: Some(interrupter.clone()),
         };
         SingleThreadWorkletThreadPool {
             data_sender,
             control_sender: WorkletThread::spawn(role, init, 0),
+            interrupter,
         }
     }
 }
@@ -617,7 +737,14 @@ impl WorkletThreadPool for SingleThreadWorkletThreadPool {
         }
     }
 
+    fn interrupter(&self) -> Option<WorkletInterrupter> {
+        Some(self.interrupter.clone())
+    }
+
     fn quit(&self) {
+        // A script which is running, and may never return, is aborted, so that
+        // the thread gets to read the message.
+        self.interrupter.terminate();
         // The message is queued behind the tasks which were scheduled so far.
         // Everything behind it is dropped along with the receiver of the
         // thread, and whoever waits for a reply of such a task is woken up.
@@ -695,6 +822,10 @@ struct WorkletThreadInit {
 
     /// Data for initializing new worklet global scopes
     global_init: WorkletGlobalScopeInit,
+
+    /// The means to abort the scripts of the thread, if it is the thread of a
+    /// [`SingleThreadWorkletThreadPool`].
+    interrupter: Option<WorkletInterrupter>,
 }
 
 /// A thread for executing worklets.
@@ -753,7 +884,6 @@ impl WorkletThread {
             .name(format!("Worklet#{thread_index}"))
             .spawn(move || {
                 // TODO: add a new IN_WORKLET thread state?
-                // TODO: set interrupt handler?
                 // TODO: configure the JS runtime (e.g. discourage GC, encourage agressive JIT)
                 debug!("Initializing worklet thread.");
                 thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
@@ -764,6 +894,9 @@ impl WorkletThread {
                 }
                 let runtime = Runtime::new(None);
                 let mut cx = unsafe { runtime.cx() };
+                if let Some(interrupter) = init.interrupter.as_ref() {
+                    interrupter.install(&cx, runtime.thread_safe_js_context());
+                }
                 let mut thread = RootedTraceableBox::new(WorkletThread {
                     role,
                     control_receiver,
@@ -825,6 +958,14 @@ impl WorkletThread {
                     return;
                 },
             }
+
+            // Whoever gave up on the script of this message can see that the
+            // thread is not hung.
+            INTERRUPTER.with(|interrupter| {
+                if let Some(interrupter) = interrupter.borrow().as_ref() {
+                    interrupter.thread_is_responsive();
+                }
+            });
 
             // Only process control messages if we're the cold backup,
             // otherwise if there are outstanding control messages,

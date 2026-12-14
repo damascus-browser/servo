@@ -91,6 +91,7 @@ impl AudioWorklet {
                 .worklet_thread_pool()
                 .executor(self.worklet.worklet_id()),
             to_script_thread_sender: self.to_script_thread_sender.clone(),
+            interrupter: self.worklet.worklet_thread_pool().interrupter(),
         }
     }
 

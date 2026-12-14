@@ -96,7 +96,8 @@ pub trait AudioWorkletProcessorHandle: Send {
     /// [`OFFLINE_QUANTUM_BUDGET`]. It is never asked to render again, and the
     /// node outputs silence from now on.
     ///
-    /// This is called on the rendering thread and must not block.
+    /// This is called on the rendering thread, which it may only hold up for a
+    /// moment, to have the processor interrupted.
     fn timed_out(&self);
 }
 
