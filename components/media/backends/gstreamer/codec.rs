@@ -1342,7 +1342,9 @@ fn video_encoder_elements(
             set_property(&encoder, "bitrate", &kilobits)?;
             // With its default rate control the encoder goes by its quality setting alone,
             // whatever the bitrate is. The constant bitrate mode is the one that uses the
-            // bitrate that is asked for.
+            // bitrate that is asked for, so it is also used when a variable bitrate is asked
+            // for: an encoder that stays close to the bitrate at all times is within what
+            // that mode allows, and one that ignores the bitrate is not.
             set_property(&encoder, "rate-control", "cbr")?;
             set_property(&encoder, "max-keyframe-interval", KEY_FRAME_INTERVAL)?;
         },
