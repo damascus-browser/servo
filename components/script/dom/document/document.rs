@@ -501,6 +501,7 @@ pub(crate) struct Document {
     anchors: MutNullableDom<HTMLCollection>,
     applets: MutNullableDom<HTMLCollection>,
     children: MutNullableDom<HTMLCollection>,
+    all: MutNullableDom<crate::dom::html::htmlallcollection::HTMLAllCollection>,
     picture_in_picture_element: MutNullableDom<crate::dom::html::htmlvideoelement::HTMLVideoElement>,
     picture_in_picture_window:
         MutNullableDom<crate::dom::media::pictureinpicturewindow::PictureInPictureWindow>,
@@ -4543,6 +4544,7 @@ impl Document {
             anchors: Default::default(),
             applets: Default::default(),
             children: Default::default(),
+            all: Default::default(),
             picture_in_picture_element: Default::default(),
             picture_in_picture_window: Default::default(),
             iframes: IFrameCollection::new(),
@@ -7149,6 +7151,16 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn Applets(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         self.applets
             .or_init(|| HTMLCollection::always_empty(cx, &self.window, self.upcast()))
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-all>
+    fn All(
+        &self,
+        cx: &mut JSContext,
+    ) -> DomRoot<crate::dom::html::htmlallcollection::HTMLAllCollection> {
+        self.all.or_init(|| {
+            crate::dom::html::htmlallcollection::HTMLAllCollection::new(cx, &self.window, self)
+        })
     }
 
     /// <https://w3c.github.io/picture-in-picture/#dom-document-pictureinpictureenabled>
