@@ -93,6 +93,17 @@ use crate::dom::svg::svgcircleelement::SVGCircleElement;
 use crate::dom::svg::svgdefselement::SVGDefsElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
+use crate::dom::svg::svgfeblendelement::SVGFEBlendElement;
+use crate::dom::svg::svgfecolormatrixelement::SVGFEColorMatrixElement;
+use crate::dom::svg::svgfegaussianblurelement::SVGFEGaussianBlurElement;
+use crate::dom::svg::svganimateelement::SVGAnimateElement;
+use crate::dom::svg::svganimatemotionelement::SVGAnimateMotionElement;
+use crate::dom::svg::svganimatetransformelement::SVGAnimateTransformElement;
+use crate::dom::svg::svgfemergeelement::SVGFEMergeElement;
+use crate::dom::svg::svgsetelement::SVGSetElement;
+use crate::dom::svg::svgfemergenodeelement::SVGFEMergeNodeElement;
+use crate::dom::svg::svgfeoffsetelement::SVGFEOffsetElement;
+use crate::dom::svg::svgfilterelement::SVGFilterElement;
 use crate::dom::svg::svggelement::SVGGElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svglineargradientelement::SVGLinearGradientElement;
@@ -149,7 +160,20 @@ fn create_svg_element(
         local_name!("text") => make!(SVGTextElement),
         local_name!("tspan") => make!(SVGTSpanElement),
         local_name!("use") => make!(SVGUseElement),
-        _ => make!(SVGElement),
+        _ => match name.local.as_ref() {
+            "filter" => make!(SVGFilterElement),
+            "feGaussianBlur" => make!(SVGFEGaussianBlurElement),
+            "feColorMatrix" => make!(SVGFEColorMatrixElement),
+            "feOffset" => make!(SVGFEOffsetElement),
+            "feBlend" => make!(SVGFEBlendElement),
+            "feMerge" => make!(SVGFEMergeElement),
+            "feMergeNode" => make!(SVGFEMergeNodeElement),
+            "animate" => make!(SVGAnimateElement),
+            "animateTransform" => make!(SVGAnimateTransformElement),
+            "animateMotion" => make!(SVGAnimateMotionElement),
+            "set" => make!(SVGSetElement),
+            _ => make!(SVGElement),
+        },
     }
 }
 
