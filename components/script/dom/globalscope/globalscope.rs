@@ -3335,8 +3335,11 @@ impl GlobalScope {
 #[expect(unsafe_code)]
 unsafe fn global_scope_from_global(
     cx: &mut JSContext,
-    global: *mut JSObject,
+    mut global: *mut JSObject,
 ) -> DomRoot<GlobalScope> {
+    if let Some(owner) = crate::dom::userscripts::owner_global_for_isolated(global) {
+        global = owner;
+    }
     unsafe {
         assert!(!global.is_null());
         let clasp = get_object_class(global);
@@ -3350,7 +3353,10 @@ unsafe fn global_scope_from_global(
 
 /// Returns the Rust global scope from a JS global object.
 #[expect(unsafe_code)]
-unsafe fn global_scope_from_global_static(global: *mut JSObject) -> DomRoot<GlobalScope> {
+unsafe fn global_scope_from_global_static(mut global: *mut JSObject) -> DomRoot<GlobalScope> {
+    if let Some(owner) = crate::dom::userscripts::owner_global_for_isolated(global) {
+        global = owner;
+    }
     assert!(!global.is_null());
     let clasp = unsafe { get_object_class(global) };
 

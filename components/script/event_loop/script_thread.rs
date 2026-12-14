@@ -4657,6 +4657,34 @@ impl ScriptThread {
             return;
         };
 
+        // Engine-internal wake-up: drains Rust-queued live injections and GM replies. It carries
+        // no data, so it grants nothing even if an embedder or page manages to send it.
+        if script == crate::dom::userscripts::ENGINE_WAKE_SENTINEL {
+            crate::dom::userscripts::service_engine_wake(cx, &window);
+            let _ = self.senders.pipeline_to_constellation_sender.send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::FinishJavaScriptEvaluation(
+                    evaluation_id,
+                    Ok(embedder_traits::JSValue::Undefined),
+                ),
+            ));
+            return;
+        }
+        // Embedder evaluation always runs in the main world; reserved sentinels never route code
+        // anywhere else and are refused outright.
+        if crate::dom::userscripts::is_reserved_engine_sentinel(&script) {
+            let _ = self.senders.pipeline_to_constellation_sender.send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::FinishJavaScriptEvaluation(
+                    evaluation_id,
+                    Err(JavaScriptEvaluationError::CompilationFailure),
+                ),
+            ));
+            return;
+        }
+
         let global_scope = window.as_global_scope();
         let mut realm = enter_auto_realm(cx, global_scope);
         let cx = &mut realm.current_realm();

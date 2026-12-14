@@ -454,6 +454,15 @@ pub(crate) struct Window {
     #[conditional_malloc_size_of]
     user_scripts: Rc<Vec<UserScript>>,
 
+    /// Plane A isolated userscript worlds (one SpiderMonkey compartment per userscript, capped
+    /// at `MAX_ISOLATED_WORLDS_PER_WINDOW`). Page-equivalent trust; see `dom/userscripts.rs`.
+    #[ignore_malloc_size_of = "mozjs"]
+    isolated_worlds: DomRefCell<Vec<crate::dom::userscripts::IsolatedWorld>>,
+
+    /// Page Web API values snapshotted once per document for forwarding into isolated worlds.
+    #[ignore_malloc_size_of = "mozjs"]
+    isolated_api_snapshot: DomRefCell<Vec<crate::dom::userscripts::ApiSnapshotEntry>>,
+
     /// Window's GL context from application
     #[no_trace]
     player_context: WindowGLContext,
@@ -891,6 +900,18 @@ impl Window {
 
     pub(crate) fn userscripts(&self) -> &[UserScript] {
         &self.user_scripts
+    }
+
+    pub(crate) fn isolated_worlds(
+        &self,
+    ) -> &DomRefCell<Vec<crate::dom::userscripts::IsolatedWorld>> {
+        &self.isolated_worlds
+    }
+
+    pub(crate) fn isolated_api_snapshot(
+        &self,
+    ) -> &DomRefCell<Vec<crate::dom::userscripts::ApiSnapshotEntry>> {
+        &self.isolated_api_snapshot
     }
 
     pub(crate) fn get_player_context(&self) -> WindowGLContext {
@@ -4339,6 +4360,8 @@ impl Window {
             exists_mut_observer: Cell::new(false),
             paint_api,
             user_scripts,
+            isolated_worlds: DomRefCell::new(Vec::new()),
+            isolated_api_snapshot: DomRefCell::new(Vec::new()),
             player_context,
             throttled: Cell::new(false),
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
