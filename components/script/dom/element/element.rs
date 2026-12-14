@@ -5261,6 +5261,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         //
         // If the above procedure causes an exception to be thrown, propagate the exception and
         // abort this procedure.
+        let anim_id = match &options {
+            UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(opts) => {
+                Some(opts.id.clone())
+            },
+            _ => None,
+        };
         let parent_options = match options {
             UnrestrictedDoubleOrKeyframeAnimationOptions::UnrestrictedDouble(value) => {
                 UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(value)
@@ -5285,10 +5291,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             Some(Some(&timeline)),
         );
 
-        // TODO: Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
+        // Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
         // to animation’s id attribute.
+        if let Some(id) = anim_id {
+            animation.SetId(id);
+        }
 
-        // TODO: Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
+        // Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
+        animation.play_auto_rewind(cx);
 
         // Step 7. Return animation.
         animation
