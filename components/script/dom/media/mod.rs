@@ -23,6 +23,8 @@ pub(crate) mod mediasession;
 pub(crate) mod mediasource;
 pub(crate) mod mediastream;
 pub(crate) mod mediastreamtrack;
+pub(crate) mod pictureinpictureevent;
+pub(crate) mod pictureinpicturewindow;
 pub(crate) mod sourcebuffer;
 pub(crate) mod sourcebufferlist;
 pub(crate) mod videotrack;

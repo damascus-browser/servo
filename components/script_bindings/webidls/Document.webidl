@@ -200,6 +200,13 @@ partial interface Document {
   // readonly attribute HTMLAllCollection all;
 };
 
+// https://w3c.github.io/picture-in-picture/#document-extensions
+partial interface Document {
+  readonly attribute boolean pictureInPictureEnabled;
+  Promise<undefined> exitPictureInPicture();
+  readonly attribute Element? pictureInPictureElement;
+};
+
 // https://fullscreen.spec.whatwg.org/#api
 partial interface Document {
   [LegacyLenientSetter] readonly attribute boolean fullscreenEnabled;

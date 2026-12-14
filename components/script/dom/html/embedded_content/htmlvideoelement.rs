@@ -12,6 +12,7 @@ use dom_struct::dom_struct;
 use euclid::default::Size2D;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
+use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use layout_api::{HTMLMediaData, MediaMetadata};
 use net_traits::blob_url_store::UrlWithBlobClaim;
@@ -421,6 +422,62 @@ impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
     // For testing purposes only. This is not an event from
     // https://html.spec.whatwg.org/multipage/#dom-video-poster
     event_handler!(postershown, GetOnpostershown, SetOnpostershown);
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-requestpictureinpicture>
+    fn RequestPictureInPicture(
+        &self,
+        cx: &mut CurrentRealm,
+    ) -> crate::dom::promise::RootedPromise {
+        let p = crate::dom::promise::Promise::new_in_realm(cx);
+        if self.DisablePictureInPicture() {
+            p.reject_error(
+                cx,
+                crate::dom::bindings::error::Error::InvalidState(Some(
+                    "Picture-in-Picture is disabled for this video element".into(),
+                )),
+            );
+            return p;
+        }
+        if self.htmlmediaelement.get_ready_state() == ReadyState::HaveNothing {
+            p.reject_error(
+                cx,
+                crate::dom::bindings::error::Error::InvalidState(Some(
+                    "Metadata for the video element are not loaded yet".into(),
+                )),
+            );
+            return p;
+        }
+        let doc = self.owner_document();
+        let pip_window = doc.enter_picture_in_picture(cx, self);
+        p.resolve_native(cx, &pip_window);
+        p
+    }
+
+    event_handler!(
+        enterpictureinpicture,
+        GetOnenterpictureinpicture,
+        SetOnenterpictureinpicture
+    );
+    event_handler!(
+        leavepictureinpicture,
+        GetOnleavepictureinpicture,
+        SetOnleavepictureinpicture
+    );
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-disablepictureinpicture>
+    fn DisablePictureInPicture(&self) -> bool {
+        self.upcast::<Element>()
+            .has_attribute(&LocalName::from("disablepictureinpicture"))
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-disablepictureinpicture>
+    fn SetDisablePictureInPicture(&self, cx: &mut JSContext, value: bool) {
+        self.upcast::<Element>().set_bool_attribute(
+            cx,
+            &LocalName::from("disablepictureinpicture"),
+            value,
+        );
+    }
 }
 
 impl VirtualMethods for HTMLVideoElement {
