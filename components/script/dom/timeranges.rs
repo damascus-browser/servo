@@ -124,6 +124,36 @@ impl TimeRangesContainer {
 
         Ok(())
     }
+
+    pub(crate) fn remove(&mut self, start: f64, end: f64) {
+        if start >= end || self.ranges.is_empty() {
+            return;
+        }
+        let mut updated = Vec::with_capacity(self.ranges.len());
+        for range in self.ranges.drain(..) {
+            if range.end <= start || range.start >= end {
+                updated.push(range);
+            } else {
+                if range.start < start {
+                    updated.push(TimeRange {
+                        start: range.start,
+                        end: start,
+                    });
+                }
+                if range.end > end {
+                    updated.push(TimeRange {
+                        start: end,
+                        end: range.end,
+                    });
+                }
+            }
+        }
+        self.ranges = updated;
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.ranges.iter().map(|r| (r.start, r.end))
+    }
 }
 
 #[dom_struct]

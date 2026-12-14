@@ -120,3 +120,7 @@ pub(crate) fn run_with_targeted_style_query<R>(f: impl FnOnce() -> R) -> Option<
         .then_some(result)
 }
 
+/// Pure-Rust W3C ClearKey FIPS-197 AES-128-CTR CENC sample decryption helper.
+pub fn clearkey_decrypt_cenc_sample(key: &[u8; 16], iv: &[u8], data: &[u8]) -> Vec<u8> {
+    dom::media::clearkey::decrypt_cenc_sample(key, iv, data)
+}
