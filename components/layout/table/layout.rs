@@ -9,7 +9,9 @@ use std::ops::Range;
 use app_units::Au;
 use atomic_refcell::AtomicRef;
 use log::warn;
-use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
+};
 use servo_arc::Arc;
 use strum::{EnumIter, IntoEnumIterator};
 use style::Zero;
@@ -272,16 +274,13 @@ impl<'a> TableLayout<'a> {
         layout_context: &LayoutContext,
         writing_mode: WritingMode,
     ) {
-        let row_measures = vec![LogicalVec2::zero(); self.table.size.width];
-        self.cell_measures = vec![row_measures; self.table.size.height];
-
-        for row_index in 0..self.table.size.height {
-            for column_index in 0..self.table.size.width {
-                let cell = match self.table.slots[row_index][column_index] {
-                    TableSlot::Cell(ref cell) => cell,
-                    _ => continue,
-                }
-                .borrow();
+        let compute_row_measures = |row_index: usize| {
+            let mut row_measures = vec![LogicalVec2::zero(); self.table.size.width];
+            for (column_index, slot) in self.table.slots[row_index].iter().enumerate() {
+                let TableSlot::Cell(ref cell) = *slot else {
+                    continue;
+                };
+                let cell = cell.borrow();
 
                 let layout_style = cell.context.layout_style();
                 let padding = layout_style
@@ -376,12 +375,27 @@ impl<'a> TableLayout<'a> {
                     percentage: percentage_size.block,
                 };
 
-                self.cell_measures[row_index][column_index] = LogicalVec2 {
+                row_measures[column_index] = LogicalVec2 {
                     inline: inline_measure,
                     block: block_measure,
                 };
             }
-        }
+            row_measures
+        };
+
+        self.cell_measures = if layout_context.allow_parallel_layout &&
+            !self.is_in_fixed_mode &&
+            self.table.size.height >= 16
+        {
+            (0..self.table.size.height)
+                .into_par_iter()
+                .map(compute_row_measures)
+                .collect()
+        } else {
+            (0..self.table.size.height)
+                .map(compute_row_measures)
+                .collect()
+        };
     }
 
     /// Compute the constrainedness of every column in the table.
@@ -1149,16 +1163,29 @@ impl<'a> TableLayout<'a> {
                 .par_iter()
                 .enumerate()
                 .map(|(row_index, row_slots)| {
-                    row_slots
-                        .par_iter()
-                        .enumerate()
-                        .map(|(column_index, slot)| {
-                            layout_table_slot(
-                                TableSlotCoordinates::new(column_index, row_index),
-                                slot,
-                            )
-                        })
-                        .collect()
+                    if row_slots.len() >= 32 {
+                        row_slots
+                            .par_iter()
+                            .enumerate()
+                            .map(|(column_index, slot)| {
+                                layout_table_slot(
+                                    TableSlotCoordinates::new(column_index, row_index),
+                                    slot,
+                                )
+                            })
+                            .collect()
+                    } else {
+                        row_slots
+                            .iter()
+                            .enumerate()
+                            .map(|(column_index, slot)| {
+                                layout_table_slot(
+                                    TableSlotCoordinates::new(column_index, row_index),
+                                    slot,
+                                )
+                            })
+                            .collect()
+                    }
                 })
                 .collect()
         } else {

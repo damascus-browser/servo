@@ -80,3 +80,36 @@ pub(crate) fn js_debugger_attached() -> bool {
     JS_DEBUGGER_ATTACHED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+thread_local! {
+    static TARGETED_STYLE_QUERY_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TARGETED_STYLE_QUERY_HANDLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns `true` when `Window::resolved_style_query` has verified that a non-layout-dependent
+/// `getComputedStyle` property can be resolved directly for the queried element without flushing
+/// unrelated dirty siblings.
+pub fn targeted_style_query_active() -> bool {
+    TARGETED_STYLE_QUERY_ACTIVE.with(std::cell::Cell::get)
+}
+
+/// Marks the active targeted style query as satisfied by `servo-layout`.
+pub fn mark_targeted_style_query_handled() {
+    TARGETED_STYLE_QUERY_HANDLED.with(|cell| cell.set(true));
+}
+
+pub(crate) fn run_with_targeted_style_query<R>(f: impl FnOnce() -> R) -> Option<R> {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TARGETED_STYLE_QUERY_ACTIVE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TARGETED_STYLE_QUERY_ACTIVE.with(|cell| cell.replace(true));
+    TARGETED_STYLE_QUERY_HANDLED.with(|cell| cell.set(false));
+    let _guard = Guard(prev);
+    let result = f();
+    TARGETED_STYLE_QUERY_HANDLED
+        .with(|cell| cell.replace(false))
+        .then_some(result)
+}
+

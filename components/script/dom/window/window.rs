@@ -2718,7 +2718,7 @@ impl Window {
             cx,
             ReflowGoal::UpdateScrollNode(scroll_id, Vector2D::new(x, y)),
         );
-        if reflow_phases_run.needs_frame() {
+        if reflow_phases_run.needs_frame() && !self.layout().needs_new_display_list() {
             self.paint_api()
                 .generate_frame(vec![self.webview_id().into()]);
         }
@@ -3318,20 +3318,41 @@ impl Window {
 
     pub(crate) fn resolved_style_query(
         &self,
-        element: TrustedNodeAddress,
+        no_gc: &NoGC,
+        element: &Element,
         pseudo: Option<PseudoElement>,
         property: PropertyId,
     ) -> DOMString {
-        self.layout_reflow_deprecated(QueryMsg::ResolvedStyleQuery(property.clone()));
-
+        let addr = element.upcast::<Node>().to_trusted_node_address();
         let document = self.Document();
         let animations = document.animation_manager().sets();
+        let timeline_value = document.current_animation_timeline_value();
+
+        if pseudo.is_none() &&
+            !is_layout_dependent_resolved_property(&property) &&
+            document.can_run_targeted_style_query(no_gc, element)
+        {
+            if let Some(resolved) = crate::run_with_targeted_style_query(|| {
+                self.layout.borrow().query_resolved_style(
+                    addr,
+                    None,
+                    property.clone(),
+                    animations.clone(),
+                    timeline_value,
+                )
+            }) {
+                return DOMString::from(resolved);
+            }
+        }
+
+        self.layout_reflow_deprecated(QueryMsg::ResolvedStyleQuery(property.clone()));
+
         DOMString::from(self.layout.borrow().query_resolved_style(
-            element,
+            addr,
             pseudo,
             property,
             animations,
-            document.current_animation_timeline_value(),
+            timeline_value,
         ))
     }
 
@@ -4575,6 +4596,60 @@ fn is_named_element_with_name_attribute(elem: &Element) -> bool {
             HTMLElementTypeId::HTMLImageElement |
             HTMLElementTypeId::HTMLObjectElement
     )
+}
+
+/// Returns `true` when `getComputedStyle` for `property` may resolve to a layout-dependent
+/// used value (size, margins, padding, insets, transform, or grid track list) per CSSOM.
+fn is_layout_dependent_resolved_property(property: &PropertyId) -> bool {
+    let is_layout_longhand = |longhand: style::properties::LonghandId| {
+        use style::properties::LonghandId;
+        matches!(
+            longhand,
+            LonghandId::Width |
+                LonghandId::Height |
+                LonghandId::MinWidth |
+                LonghandId::MinHeight |
+                LonghandId::InlineSize |
+                LonghandId::BlockSize |
+                LonghandId::MinInlineSize |
+                LonghandId::MinBlockSize |
+                LonghandId::MarginTop |
+                LonghandId::MarginRight |
+                LonghandId::MarginBottom |
+                LonghandId::MarginLeft |
+                LonghandId::MarginInlineStart |
+                LonghandId::MarginInlineEnd |
+                LonghandId::MarginBlockStart |
+                LonghandId::MarginBlockEnd |
+                LonghandId::PaddingTop |
+                LonghandId::PaddingRight |
+                LonghandId::PaddingBottom |
+                LonghandId::PaddingLeft |
+                LonghandId::PaddingInlineStart |
+                LonghandId::PaddingInlineEnd |
+                LonghandId::PaddingBlockStart |
+                LonghandId::PaddingBlockEnd |
+                LonghandId::Top |
+                LonghandId::Right |
+                LonghandId::Bottom |
+                LonghandId::Left |
+                LonghandId::InsetInlineStart |
+                LonghandId::InsetInlineEnd |
+                LonghandId::InsetBlockStart |
+                LonghandId::InsetBlockEnd |
+                LonghandId::Transform |
+                LonghandId::GridTemplateRows |
+                LonghandId::GridTemplateColumns
+        )
+    };
+    match *property {
+        PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
+            Ok(longhand) => is_layout_longhand(longhand),
+            Err(style::properties::ShorthandId::All) => true,
+            Err(shorthand) => shorthand.longhands().any(is_layout_longhand),
+        },
+        PropertyId::Custom(_) => false,
+    }
 }
 
 fn is_named_element_with_id_attribute(elem: &Element) -> bool {

@@ -123,11 +123,16 @@ impl CSSStyleOwner {
                     return result;
                 }
 
-                element.set_attribute(
-                    cx,
-                    &local_name!("style"),
-                    AttrValue::from_declaration(attribute_pdb, shared_lock.clone()),
-                );
+                match element.finish_in_place_style_mutation(cx.no_gc(), attribute_pdb) {
+                    Ok(()) => return result,
+                    Err(attribute_pdb) => {
+                        element.set_attribute(
+                            cx,
+                            &local_name!("style"),
+                            AttrValue::from_declaration(attribute_pdb, shared_lock.clone()),
+                        );
+                    },
+                }
                 result
             },
             CSSStyleOwner::CSSRule(ref rule, ref pdb) => {
@@ -319,9 +324,8 @@ impl CSSStyleDeclaration {
                     return DOMString::new();
                 }
                 let node = element.upcast::<Node>();
-                let addr = node.to_trusted_node_address();
                 node.owner_window()
-                    .resolved_style_query(addr, self.pseudo, property)
+                    .resolved_style_query(no_gc, element, self.pseudo, property)
             },
             CSSStyleOwner::Null => DOMString::new(),
         }

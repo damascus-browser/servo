@@ -30,7 +30,7 @@ use style::computed_values::position::T as Position;
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapseValue;
 use style::context::{QuirksMode, SharedStyleContext, StyleContext, ThreadLocalStyleContext};
-use style::dom::{NodeInfo, OpaqueNode};
+use style::dom::{NodeInfo, OpaqueNode, TElement};
 use style::logical_geometry::WritingMode;
 use style::properties::style_structs::Font;
 use style::properties::{
@@ -39,6 +39,7 @@ use style::properties::{
 };
 use style::selector_parser::PseudoElement;
 use style::shared_lock::SharedRwLock;
+use style::style_resolver::{PseudoElementResolution, StyleResolverForElement};
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::stylist::RuleInclusion;
 use style::traversal::resolve_style;
@@ -505,6 +506,109 @@ fn resolve_grid_template(
         // TODO: implement subgrid
         GenericGridTemplateComponent::Subgrid(_) => None,
     }
+}
+
+/// Resolves a single element's non-layout-dependent computed style directly against the live DOM
+/// and its already-clean parent style, avoiding a full-document restyle when unrelated siblings
+/// are dirty. Returns `None` whenever any precondition (styled parent, no size-container ancestor,
+/// no CSS animations/transitions on the element, no layout-dependent property) is not met so the
+/// caller falls back to a full reflow.
+#[expect(unsafe_code)]
+pub(crate) fn process_targeted_computed_style_request(
+    context: &SharedStyleContext,
+    node: ServoLayoutNode<'_>,
+    property: &PropertyId,
+) -> Option<String> {
+    let layout_element = node.as_element()?;
+    let element = unsafe { layout_element.dangerous_style_element() };
+
+    // Bail out if the element previously had CSS transitions or animations, so we never skip
+    // transition/animation state updates.
+    if let Some(data) = element.borrow_data() &&
+        let Some(existing) = data.styles.get_primary()
+    {
+        let ui = existing.get_ui();
+        if ui.specifies_transitions() || ui.specifies_animations() {
+            return None;
+        }
+    }
+
+    // Walk up the flat-tree ancestor chain to confirm all ancestors are styled and none is a
+    // size container (whose size might affect `@container` queries).
+    let parent = element.traversal_parent()?;
+    let parent_style = parent.borrow_data()?.styles.get_primary()?.clone();
+    if parent_style.get_box().container_type.is_size_container_type() {
+        return None;
+    }
+
+    let mut layout_parent_style = Some(parent_style.clone());
+    let mut anc = parent.traversal_parent();
+    while let Some(cur) = anc {
+        let data = cur.borrow_data()?;
+        let cur_style = data.styles.get_primary()?;
+        if cur_style.get_box().container_type.is_size_container_type() {
+            return None;
+        }
+        if layout_parent_style
+            .as_ref()
+            .is_some_and(|s| s.is_display_contents())
+        {
+            layout_parent_style = Some(cur_style.clone());
+        }
+        anc = cur.traversal_parent();
+    }
+    if layout_parent_style
+        .as_ref()
+        .is_some_and(|s| s.is_display_contents())
+    {
+        layout_parent_style = None;
+    }
+
+    let mut tlc = ThreadLocalStyleContext::new();
+    tlc.bloom_filter.rebuild(parent);
+    tlc.bloom_filter.push(parent);
+    tlc.current_dom_depth = tlc.bloom_filter.matching_depth();
+    let mut style_context = StyleContext {
+        shared: context,
+        thread_local: &mut tlc,
+    };
+
+    let primary = StyleResolverForElement::new(
+        element,
+        &mut style_context,
+        RuleInclusion::All,
+        PseudoElementResolution::IfApplicable,
+    )
+    .resolve_primary_style(Some(&parent_style), layout_parent_style.as_deref());
+    let style = primary.style();
+    if style.get_ui().specifies_transitions() || style.get_ui().specifies_animations() {
+        return None;
+    }
+
+    let longhand_id = match *property {
+        PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
+            Ok(longhand_id) => longhand_id,
+            Err(shorthand_id) => return Some(shorthand_to_css_string(shorthand_id, style)),
+        },
+        PropertyId::Custom(ref name) => {
+            return Some(style.computed_value_to_string(PropertyDeclarationId::Custom(name)));
+        },
+    }
+    .to_physical(style.writing_mode);
+
+    if longhand_id == LonghandId::LineHeight {
+        let font = style.get_font();
+        let font_size = font.font_size.computed_size();
+        return Some(match font.line_height {
+            LineHeight::Normal => {
+                style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand_id))
+            },
+            LineHeight::Number(value) => (font_size * value.0).to_css_string(),
+            LineHeight::Length(value) => value.0.to_css_string(),
+        });
+    }
+
+    Some(style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand_id)))
 }
 
 #[expect(unsafe_code)]
