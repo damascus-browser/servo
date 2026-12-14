@@ -318,6 +318,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
         // Step 2.2: Let cacheJobPromise be a new promise.
         let global = self.global();
         let promise = Promise::new(cx, &global);
+        global.cache_entries_mut().remove(&cache_name.to_string());
 
         // Step 3: Run the following substeps in parallel:
         let callback = self.get_or_setup_callback();
