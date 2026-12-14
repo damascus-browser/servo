@@ -8,10 +8,16 @@
 //! The tracks of the recorded stream are attached to a dedicated pipeline:
 //!
 //! ```text
-//! video stream -> videoconvert -> vp8enc/vp9enc --\
+//! video stream -> videoconvert -> videoscale -> vp8enc/vp9enc --\
 //!                                                  webmmux/matroskamux/oggmux -> appsink
 //! audio stream -> audioconvert -> audioresample -> opusenc/vorbisenc --/
 //! ```
+//!
+//! A recording does not take its streams over: each stream keeps running in its own
+//! pipeline (or in the pipeline of the consumer which owns it) and gets one more
+//! branch, `queue -> proxysink`, whose data a `proxysrc` brings into the recording
+//! pipeline. The same stream can therefore be played, or recorded several times,
+//! while it is being recorded.
 //!
 //! Each recording owns a thread which builds the pipeline, watches its bus, slices
 //! the muxed output into chunks and tears everything down, so that none of the
@@ -19,7 +25,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,9 +41,6 @@ use servo_media_streams::{MediaStream, MediaStreamType};
 use crate::BACKEND_BASE_TIME;
 use crate::media_stream::GStreamerMediaStream;
 
-/// How long a new recording waits for a stream which is still owned by another
-/// consumer (typically the previous recording of the same stream finishing).
-const STREAM_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a recording waits for its encoders and muxer to drain after `stop()`.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Granularity of the recording thread loop.
@@ -280,9 +283,7 @@ fn has_element(name: &str) -> bool {
 pub fn is_type_supported(mime_type: &str) -> bool {
     // "If type is an empty string, then return true".
     if mime_type.is_empty() {
-        return has_element(Container::WebM.muxer()) &&
-            has_element(VideoCodec::Vp8.encoder()) &&
-            has_element(AudioCodec::Opus.encoder());
+        return true;
     }
     RecordingFormat::parse(mime_type).is_some_and(RecordingFormat::elements_available)
 }
@@ -306,14 +307,36 @@ enum Command {
     Pause,
     Resume,
     RequestData,
+    EndTrack(MediaStreamId),
     Stop,
 }
 
 pub struct GStreamerMediaRecorder {
     commands: Sender<Command>,
+    /// For each recorded stream, the flag which keeps its data out of the recording
+    /// once its track has ended.
+    track_gates: Vec<(MediaStreamId, Arc<AtomicBool>)>,
+}
+
+/// Locks a mutex whose content stays consistent even if a thread panicked while
+/// holding it.
+fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 impl MediaRecorder for GStreamerMediaRecorder {
+    fn end_track(&self, stream: &MediaStreamId) {
+        // The gate is closed right away, on the thread of the caller: no buffer of the
+        // track is let through from now on. The recording thread then finishes the
+        // branch of the track so that the muxer does not wait for it.
+        for (id, ended) in &self.track_gates {
+            if id == stream {
+                ended.store(true, Ordering::Release);
+            }
+        }
+        let _ = self.commands.send(Command::EndTrack(*stream));
+    }
+
     fn pause(&self) {
         let _ = self.commands.send(Command::Pause);
     }
@@ -350,6 +373,7 @@ pub fn create(
     // Validate the tracks up front so that unsupported configurations are reported
     // synchronously; the pipeline itself is built on the recording thread.
     let mut tracks: Vec<(MediaStreamId, RegisteredStream, MediaStreamType)> = vec![];
+    let mut track_gates = vec![];
     for id in streams {
         if tracks.iter().any(|(other, ..)| other == id) {
             continue;
@@ -358,7 +382,7 @@ pub fn create(
             MediaRecorderError::NotSupported("The track has no media source".to_owned())
         })?;
         let ty = {
-            let stream = stream.lock().unwrap();
+            let stream = lock(&stream);
             if stream
                 .as_any()
                 .downcast_ref::<GStreamerMediaStream>()
@@ -376,6 +400,7 @@ pub fn create(
         };
         if recordable {
             tracks.push((*id, stream, ty));
+            track_gates.push((*id, Arc::new(AtomicBool::new(false))));
         }
     }
     if tracks.is_empty() {
@@ -386,17 +411,24 @@ pub fn create(
     }
 
     let (commands, receiver) = mpsc::channel();
+    let tracks: Vec<RecordedTrack> = tracks
+        .into_iter()
+        .zip(&track_gates)
+        .map(|((id, stream, ty), (_, ended))| RecordedTrack {
+            id,
+            stream,
+            ty,
+            ended: ended.clone(),
+        })
+        .collect();
     thread::Builder::new()
         .name("MediaRecorder".to_owned())
-        .spawn(move || {
-            let tracks = tracks
-                .into_iter()
-                .map(|(_, stream, ty)| (stream, ty))
-                .collect();
-            Recording::run(format, options, tracks, sink, receiver);
-        })
+        .spawn(move || Recording::run(format, options, tracks, sink, receiver))
         .map_err(|error| MediaRecorderError::Backend(error.to_string()))?;
-    Ok(Box::new(GStreamerMediaRecorder { commands }))
+    Ok(Box::new(GStreamerMediaRecorder {
+        commands,
+        track_gates,
+    }))
 }
 
 /// Tracks how much time has been spent actually recording (i.e. not paused).
@@ -433,6 +465,15 @@ struct Shared {
     chunk: Mutex<Chunk>,
 }
 
+/// A track to record, as handed to the recording thread.
+struct RecordedTrack {
+    id: MediaStreamId,
+    stream: RegisteredStream,
+    ty: MediaStreamType,
+    /// Set once the track has ended, see [`MediaRecorder::end_track`].
+    ended: Arc<AtomicBool>,
+}
+
 /// Per-track state of the timestamp rewriting probe.
 struct TrackTimeline {
     epoch: u64,
@@ -442,11 +483,19 @@ struct TrackTimeline {
 }
 
 struct AttachedTrack {
+    id: MediaStreamId,
     stream: RegisteredStream,
-    /// The source pad of the stream and the probe installed on it.
-    probe: Option<(gstreamer::Pad, gstreamer::PadProbeId)>,
+    /// The pipeline the stream runs in, and the `queue -> proxysink` branch which was
+    /// added to it for this recording.
+    stream_pipeline: gstreamer::Pipeline,
+    stream_branch: [gstreamer::Element; 2],
+    /// Whether the pipeline of the stream was created for this recording and still has
+    /// to be started.
+    start_stream_pipeline: bool,
     /// The sink pad of the first element of the encoding branch.
     branch_sink: Option<gstreamer::Pad>,
+    /// Whether the encoding branch has been told that no more data will come.
+    finished: bool,
     /// The encoder of the track, if it is a video track.
     video_encoder: Option<gstreamer::Element>,
 }
@@ -466,7 +515,7 @@ impl Recording {
     fn run(
         format: RecordingFormat,
         options: MediaRecorderOptions,
-        tracks: Vec<(RegisteredStream, MediaStreamType)>,
+        tracks: Vec<RecordedTrack>,
         sink: Box<dyn MediaRecorderEventSink>,
         commands: Receiver<Command>,
     ) {
@@ -491,9 +540,10 @@ impl Recording {
 
         let error = match recording.build(format, &options, tracks) {
             Ok(()) => {
-                recording.shared.clock.lock().unwrap().started = Instant::now();
+                lock(&recording.shared.clock).started = Instant::now();
                 match recording.pipeline.set_state(gstreamer::State::Playing) {
                     Ok(_) => {
+                        recording.start_streams();
                         recording.emit(MediaRecorderEvent::Started);
                         recording.record(&options, commands)
                     },
@@ -520,13 +570,13 @@ impl Recording {
 
     /// Report the data gathered since the previous chunk.
     fn flush(&mut self, even_if_empty: bool) {
-        let chunk = std::mem::take(&mut *self.shared.chunk.lock().unwrap());
+        let chunk = std::mem::take(&mut *lock(&self.shared.chunk));
         if chunk.data.is_empty() && !even_if_empty {
             return;
         }
         let begin = chunk
             .begin
-            .unwrap_or_else(|| self.shared.clock.lock().unwrap().elapsed());
+            .unwrap_or_else(|| lock(&self.shared.clock).elapsed());
         let first = *self.first_chunk_begin.get_or_insert(begin);
         self.emit(MediaRecorderEvent::Data {
             data: chunk.data,
@@ -538,7 +588,7 @@ impl Recording {
         &mut self,
         format: RecordingFormat,
         options: &MediaRecorderOptions,
-        tracks: Vec<(RegisteredStream, MediaStreamType)>,
+        tracks: Vec<RecordedTrack>,
     ) -> Result<(), String> {
         let pipeline = self.pipeline.clone();
         // Media streams may be fed from other pipelines (through proxysink/proxysrc
@@ -565,8 +615,8 @@ impl Recording {
                     let map = buffer
                         .map_readable()
                         .map_err(|_| gstreamer::FlowError::Error)?;
-                    let elapsed = shared.clock.lock().unwrap().elapsed();
-                    let mut chunk = shared.chunk.lock().unwrap();
+                    let elapsed = lock(&shared.clock).elapsed();
+                    let mut chunk = lock(&shared.chunk);
                     chunk.begin.get_or_insert(elapsed);
                     chunk.data.extend_from_slice(map.as_slice());
                     Ok(gstreamer::FlowSuccess::Ok)
@@ -580,22 +630,23 @@ impl Recording {
             .link(&appsink)
             .map_err(|error| format!("Could not link the muxer: {error}"))?;
 
-        for (stream, ty) in tracks {
-            let source = self.attach_stream(&stream)?;
-            self.tracks.push(AttachedTrack {
-                stream,
-                probe: None,
-                branch_sink: None,
-                video_encoder: None,
-            });
+        for track in tracks {
+            let ty = track.ty;
+            let ended = track.ended.clone();
+            let source = self.attach_stream(track)?;
 
             let (elements, mux_pad_template) = match ty {
                 MediaStreamType::Video => {
                     let codec = format.video.ok_or("No video codec")?;
                     let convert = make("videoconvert")?;
+                    // The size of the frames of a recording cannot change: frames of a
+                    // source which is resized while recording are scaled to the size of
+                    // the first frame (see `install_probes`).
+                    let scale = make("videoscale")?;
+                    let size = make("capsfilter")?;
                     let encoder = make(codec.encoder())?;
                     configure_video_encoder(&encoder, options);
-                    (vec![convert, encoder], "video_%u")
+                    (vec![convert, scale, size, encoder], "video_%u")
                 },
                 MediaStreamType::Audio => {
                     let codec = format.audio.ok_or("No audio codec")?;
@@ -624,13 +675,13 @@ impl Recording {
                 .link(&mux_pad)
                 .map_err(|error| format!("Could not link the encoder to the muxer: {error}"))?;
 
-            let source_pad = source
-                .static_pad("src")
-                .ok_or("The stream has no source pad")?;
-            let probe = self.install_probe(&source_pad);
+            let branch_sink = elements[0]
+                .static_pad("sink")
+                .ok_or("The encoding branch has no sink pad")?;
+            let size_filter = (ty == MediaStreamType::Video).then(|| elements[2].clone());
+            self.install_probes(&branch_sink, ended, size_filter);
             let track = self.tracks.last_mut().unwrap();
-            track.probe = probe.map(|probe| (source_pad, probe));
-            track.branch_sink = elements[0].static_pad("sink");
+            track.branch_sink = Some(branch_sink);
             if ty == MediaStreamType::Video {
                 track.video_encoder = elements.last().cloned();
             }
@@ -638,34 +689,129 @@ impl Recording {
         Ok(())
     }
 
-    /// Take ownership of a media stream for the duration of the recording and
-    /// return the element producing its raw data.
-    fn attach_stream(&self, stream: &RegisteredStream) -> Result<gstreamer::Element, String> {
-        let deadline = Instant::now() + STREAM_ACQUIRE_TIMEOUT;
-        loop {
-            {
-                let mut stream = stream.lock().unwrap();
-                let stream = stream
-                    .as_mut_any()
-                    .downcast_mut::<GStreamerMediaStream>()
-                    .ok_or("Not a GStreamer media stream")?;
-                if !stream.has_pipeline() {
-                    stream.attach_to_pipeline(&self.pipeline);
-                    return Ok(stream.src_element());
-                }
+    /// Add a branch for this recording to the pipeline a media stream runs in, and
+    /// return the element which provides its raw data in the recording pipeline.
+    fn attach_stream(&mut self, track: RecordedTrack) -> Result<gstreamer::Element, String> {
+        let queue = make("queue")?;
+        // A recording which cannot keep up must not hold up the other consumers of the
+        // stream: it loses data instead.
+        queue.set_property_from_str("leaky", "downstream");
+        queue.set_property("max-size-bytes", 0u32);
+        queue.set_property("max-size-time", 0u64);
+        queue.set_property(
+            "max-size-buffers",
+            match track.ty {
+                MediaStreamType::Video => 8u32,
+                MediaStreamType::Audio => 500u32,
+            },
+        );
+        let proxysink = make("proxysink")?;
+        let proxysrc = gstreamer::ElementFactory::make("proxysrc")
+            .property("proxysink", &proxysink)
+            .build()
+            .map_err(|error| format!("Could not create the 'proxysrc' element: {error}"))?;
+        self.pipeline
+            .add(&proxysrc)
+            .map_err(|error| error.to_string())?;
+
+        let (stream_pipeline, start_stream_pipeline) = {
+            let mut stream = lock(&track.stream);
+            let stream = stream
+                .as_mut_any()
+                .downcast_mut::<GStreamerMediaStream>()
+                .ok_or("Not a GStreamer media stream")?;
+            let start_stream_pipeline = !stream.has_pipeline();
+            let stream_pipeline = stream.pipeline_or_new();
+            if !stream.has_pipeline() {
+                return Err("The media stream could not be started".to_owned());
             }
-            if Instant::now() >= deadline {
-                return Err(
-                    "The track is in use by another consumer and cannot be recorded".to_owned(),
-                );
+            let result = stream_pipeline
+                .add_many([&queue, &proxysink])
+                .map_err(|error| error.to_string())
+                .and_then(|_| queue.link(&proxysink).map_err(|error| error.to_string()))
+                .and_then(|_| {
+                    // The last element of a stream is a tee: this requests a new pad.
+                    stream
+                        .src_element()
+                        .link(&queue)
+                        .map_err(|_| "The track is in use by another consumer".to_owned())
+                });
+            if let Err(error) = result {
+                remove_stream_branch(stream, &stream_pipeline, &[queue, proxysink]);
+                return Err(error);
             }
-            thread::sleep(TICK * 2);
+            if !start_stream_pipeline {
+                let _ = proxysink.sync_state_with_parent();
+                let _ = queue.sync_state_with_parent();
+            }
+            (stream_pipeline, start_stream_pipeline)
+        };
+        self.tracks.push(AttachedTrack {
+            id: track.id,
+            stream: track.stream,
+            stream_pipeline,
+            stream_branch: [queue, proxysink],
+            start_stream_pipeline,
+            branch_sink: None,
+            finished: false,
+            video_encoder: None,
+        });
+        Ok(proxysrc)
+    }
+
+    /// Once the recording pipeline is running: start the streams which were not, and
+    /// ask the ones which were for their current content.
+    fn start_streams(&mut self) {
+        for track in &mut self.tracks {
+            if std::mem::take(&mut track.start_stream_pipeline) {
+                let _ = track.stream_pipeline.set_state(gstreamer::State::Playing);
+            }
+            let stream = lock(&track.stream);
+            if let Some(stream) = stream.as_any().downcast_ref::<GStreamerMediaStream>() {
+                stream.notify_consumer_attached();
+            }
         }
     }
 
-    /// Install the probe which gates the buffers of a track (while the recording is
-    /// paused or stopping) and maps their timestamps onto the recording timeline.
-    fn install_probe(&self, pad: &gstreamer::Pad) -> Option<gstreamer::PadProbeId> {
+    /// Install the probes of the encoding branch of a track: one gates its buffers
+    /// (while the recording is paused or stopping, and once the track has ended) and
+    /// maps their timestamps onto the recording timeline; the other one pins the size
+    /// of the video frames to the size of the first one.
+    fn install_probes(
+        &self,
+        pad: &gstreamer::Pad,
+        ended: Arc<AtomicBool>,
+        size_filter: Option<gstreamer::Element>,
+    ) {
+        if let Some(size_filter) = size_filter {
+            let pinned = AtomicBool::new(false);
+            pad.add_probe(gstreamer::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                let Some(gstreamer::PadProbeData::Event(ref event)) = info.data else {
+                    return gstreamer::PadProbeReturn::Ok;
+                };
+                let gstreamer::EventView::Caps(caps) = event.view() else {
+                    return gstreamer::PadProbeReturn::Ok;
+                };
+                let size = caps.caps().structure(0).and_then(|structure| {
+                    Some((
+                        structure.get::<i32>("width").ok()?,
+                        structure.get::<i32>("height").ok()?,
+                    ))
+                });
+                if let Some((width, height)) = size {
+                    if !pinned.swap(true, Ordering::AcqRel) {
+                        let caps = gstreamer::Caps::builder("video/x-raw")
+                            .field("width", width)
+                            .field("height", height)
+                            .field("pixel-aspect-ratio", gstreamer::Fraction::new(1, 1))
+                            .build();
+                        size_filter.set_property("caps", &caps);
+                    }
+                }
+                gstreamer::PadProbeReturn::Ok
+            });
+        }
+
         let shared = self.shared.clone();
         let timeline = Mutex::new(TrackTimeline {
             epoch: u64::MAX,
@@ -673,15 +819,15 @@ impl Recording {
             last_pts: 0,
         });
         pad.add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
-            if !shared.gate_open.load(Ordering::Acquire) {
+            if !shared.gate_open.load(Ordering::Acquire) || ended.load(Ordering::Acquire) {
                 return gstreamer::PadProbeReturn::Drop;
             }
             let Some(gstreamer::PadProbeData::Buffer(ref mut buffer)) = info.data else {
                 return gstreamer::PadProbeReturn::Ok;
             };
-            let elapsed = shared.clock.lock().unwrap().elapsed().as_nanos() as i128;
+            let elapsed = lock(&shared.clock).elapsed().as_nanos() as i128;
             let epoch = shared.epoch.load(Ordering::Acquire);
-            let mut timeline = timeline.lock().unwrap();
+            let mut timeline = lock(&timeline);
             let pts = buffer
                 .pts()
                 .map_or(elapsed + timeline.offset, |pts| pts.nseconds() as i128);
@@ -697,7 +843,7 @@ impl Recording {
             buffer.set_pts(gstreamer::ClockTime::from_nseconds(pts as u64));
             buffer.set_dts(gstreamer::ClockTime::NONE);
             gstreamer::PadProbeReturn::Ok
-        })
+        });
     }
 
     /// The main loop of a running recording. Returns an error message if the
@@ -725,6 +871,7 @@ impl Recording {
                 Some(Command::Pause) if !stopping => self.set_paused(true),
                 Some(Command::Resume) if !stopping => self.set_paused(false),
                 Some(Command::RequestData) if !stopping => self.flush(true),
+                Some(Command::EndTrack(id)) if !stopping => self.finish_tracks(Some(id)),
                 Some(Command::Stop) if !stopping => {
                     self.begin_drain();
                     drain_deadline = Some(Instant::now() + DRAIN_TIMEOUT);
@@ -769,7 +916,7 @@ impl Recording {
                 continue;
             }
 
-            let elapsed = self.shared.clock.lock().unwrap().elapsed();
+            let elapsed = lock(&self.shared.clock).elapsed();
             if let Some(interval) = options.video_key_frame_interval_duration {
                 // "the video encoder produces a keyframe on the first frame arriving
                 // after videoKeyFrameIntervalDuration milliseconds elapsed since the
@@ -790,7 +937,7 @@ impl Recording {
 
     fn set_paused(&mut self, paused: bool) {
         {
-            let mut clock = self.shared.clock.lock().unwrap();
+            let mut clock = lock(&self.shared.clock);
             match (paused, clock.paused_at) {
                 (true, None) => {
                     self.shared.gate_open.store(false, Ordering::Release);
@@ -821,30 +968,61 @@ impl Recording {
         }
     }
 
-    /// Stop feeding the encoders and ask them, and the muxer, to finish.
-    fn begin_drain(&mut self) {
-        self.shared.gate_open.store(false, Ordering::Release);
-        for track in &self.tracks {
+    /// Tell the encoding branch of the given track (or of all of them) that no more
+    /// data will come, so that its encoder drains and the muxer stops waiting for it.
+    fn finish_tracks(&mut self, id: Option<MediaStreamId>) {
+        for track in &mut self.tracks {
+            if track.finished || id.is_some_and(|id| id != track.id) {
+                continue;
+            }
+            track.finished = true;
             if let Some(ref pad) = track.branch_sink {
                 let _ = pad.send_event(gstreamer::event::Eos::new());
             }
         }
     }
 
+    /// Stop feeding the encoders and ask them, and the muxer, to finish.
+    fn begin_drain(&mut self) {
+        self.shared.gate_open.store(false, Ordering::Release);
+        self.finish_tracks(None);
+    }
+
     fn teardown(&mut self) {
         self.shared.gate_open.store(false, Ordering::Release);
         let _ = self.pipeline.set_state(gstreamer::State::Null);
         for track in self.tracks.drain(..) {
-            if let Some((pad, probe)) = track.probe {
-                pad.remove_probe(probe);
-            }
-            let mut stream = track.stream.lock().unwrap();
+            let mut stream = lock(&track.stream);
             if let Some(stream) = stream.as_mut_any().downcast_mut::<GStreamerMediaStream>() {
-                // Hand the stream back so that it can be consumed again.
-                stream.detach_from_pipeline();
+                remove_stream_branch(stream, &track.stream_pipeline, &track.stream_branch);
             }
         }
     }
+}
+
+/// Remove the branch a recording added to the pipeline of a stream, and shut the
+/// stream down if nothing else consumes it.
+fn remove_stream_branch(
+    stream: &mut GStreamerMediaStream,
+    stream_pipeline: &gstreamer::Pipeline,
+    branch: &[gstreamer::Element; 2],
+) {
+    if let Some(sink) = branch[0].static_pad("sink") {
+        if let Some(peer) = sink.peer() {
+            let _ = peer.unlink(&sink);
+            let is_request_pad = peer
+                .pad_template()
+                .is_some_and(|template| template.presence() == gstreamer::PadPresence::Request);
+            if is_request_pad {
+                stream.src_element().release_request_pad(&peer);
+            }
+        }
+    }
+    for element in branch.iter().rev() {
+        let _ = element.set_state(gstreamer::State::Null);
+        let _ = stream_pipeline.remove(element);
+    }
+    stream.release_pipeline_if_unused();
 }
 
 fn make(name: &str) -> Result<gstreamer::Element, String> {

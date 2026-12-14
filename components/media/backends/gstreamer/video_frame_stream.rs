@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use gstreamer::prelude::*;
 use gstreamer_app::{AppSrc, AppSrcCallbacks};
 use servo_media_streams::recorder::{VideoFrame, VideoFrameInput, VideoFramePixelFormat};
-use servo_media_streams::registry::MediaStreamId;
+use servo_media_streams::registry::{MediaStreamId, get_stream, unregister_stream};
 
 use crate::media_stream::GStreamerMediaStream;
 
@@ -28,6 +28,11 @@ struct FrameState {
 pub struct GStreamerVideoFrameInput {
     appsrc: AppSrc,
     state: Arc<Mutex<FrameState>>,
+    id: MediaStreamId,
+}
+
+fn lock_state(state: &Mutex<FrameState>) -> std::sync::MutexGuard<'_, FrameState> {
+    state.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 impl GStreamerVideoFrameInput {
@@ -61,7 +66,7 @@ impl GStreamerVideoFrameInput {
             pad.add_probe(gstreamer::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
                 if let Some(gstreamer::PadProbeData::Event(ref event)) = info.data {
                     if event.type_() == gstreamer::EventType::StreamStart {
-                        state.lock().unwrap().primed = false;
+                        lock_state(&state).primed = false;
                     }
                 }
                 gstreamer::PadProbeReturn::Ok
@@ -75,7 +80,7 @@ impl GStreamerVideoFrameInput {
                     // A consumer that attaches while the source is idle (for example a
                     // canvas which is not being redrawn) gets the latest frame.
                     let frame = {
-                        let mut state = state_for_callback.lock().unwrap();
+                        let mut state = lock_state(&state_for_callback);
                         if state.primed {
                             return;
                         }
@@ -90,7 +95,46 @@ impl GStreamerVideoFrameInput {
         );
 
         let id = GStreamerMediaStream::create_video_from(element);
-        Ok((Self { appsrc, state }, id))
+
+        // A consumer which links itself to the stream while it is already running for
+        // another one is given the current content of the source as well.
+        if let Some(stream) = get_stream(&id) {
+            let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(stream) = stream.as_mut_any().downcast_mut::<GStreamerMediaStream>() {
+                let state = state.clone();
+                let appsrc = appsrc.clone();
+                stream.set_consumer_attached_callback(Box::new(move || {
+                    if appsrc.current_state() < gstreamer::State::Paused {
+                        // The source is about to start and asks for the frame itself.
+                        return;
+                    }
+                    let frame = lock_state(&state).last_frame.clone();
+                    if let Some(frame) = frame {
+                        let _ = appsrc.push_buffer(frame);
+                    }
+                }));
+            }
+        }
+        Ok((Self { appsrc, state, id }, id))
+    }
+}
+
+impl Drop for GStreamerVideoFrameInput {
+    /// The producer is gone (the track capturing it was stopped or collected): release
+    /// the stream so that neither it nor the last frame outlive their source.
+    fn drop(&mut self) {
+        if let Some(stream) = get_stream(&self.id) {
+            let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(stream) = stream.as_mut_any().downcast_mut::<GStreamerMediaStream>() {
+                stream.release_pipeline_if_unused();
+            }
+        }
+        // Consumers which are still linked to the stream keep it alive until they are
+        // done; without any, this drops the stream and its elements.
+        unregister_stream(&self.id);
+        let mut state = lock_state(&self.state);
+        state.last_frame = None;
+        state.current_format = None;
     }
 }
 
@@ -110,7 +154,7 @@ impl VideoFrameInput for GStreamerVideoFrameInput {
         let format = (frame.width, frame.height, frame.format);
         let buffer = gstreamer::Buffer::from_slice(frame.data);
         let needs_caps = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock_state(&self.state);
             let needs_caps = state.current_format != Some(format);
             state.current_format = Some(format);
             state.last_frame = Some(buffer.clone());
@@ -135,7 +179,7 @@ impl VideoFrameInput for GStreamerVideoFrameInput {
         // has never been started would queue it, and deliver a stale frame to its first
         // consumer.
         if self.has_consumer() && self.appsrc.push_buffer(buffer).is_ok() {
-            self.state.lock().unwrap().primed = true;
+            lock_state(&self.state).primed = true;
         }
     }
 }

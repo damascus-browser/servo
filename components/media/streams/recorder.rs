@@ -8,6 +8,8 @@
 
 use std::time::Duration;
 
+use crate::registry::MediaStreamId;
+
 /// The layout of the pixels of a [`VideoFrame`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VideoFramePixelFormat {
@@ -110,6 +112,9 @@ pub enum MediaRecorderError {
 pub trait MediaRecorder: Send {
     fn pause(&self);
     fn resume(&self);
+    /// The track backed by the given stream has ended: nothing it produces from now
+    /// on may end up in the recording. The other tracks keep being recorded.
+    fn end_track(&self, stream: &MediaStreamId);
     /// Flush the data gathered so far as a [`MediaRecorderEvent::Data`].
     fn request_data(&self);
     /// Finish the recording: the remaining data is flushed, followed by
