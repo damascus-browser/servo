@@ -9,12 +9,17 @@ use js::context::NoGC;
 use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
 
 pub(crate) mod audiodata;
+pub(crate) mod audiodecoder;
+pub(crate) mod audioencoder;
+pub(crate) mod codec;
 pub(crate) mod encodedaudiochunk;
 pub(crate) mod encodedvideochunk;
 pub(crate) mod imagedecoder;
 pub(crate) mod imagetrack;
 pub(crate) mod imagetracklist;
 pub(crate) mod videocolorspace;
+pub(crate) mod videodecoder;
+pub(crate) mod videoencoder;
 pub(crate) mod videoframe;
 
 /// The length in bytes of a `BufferSource`.

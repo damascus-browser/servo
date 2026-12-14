@@ -74,20 +74,20 @@ fn planes(format: VideoPixelFormat) -> &'static [PlaneDescription] {
         VideoPixelFormat::I422 => &[LUMA, CHROMA_422, CHROMA_422],
         VideoPixelFormat::I444 => &[LUMA, LUMA, LUMA],
         VideoPixelFormat::NV12 => &[LUMA, CHROMA_INTERLEAVED_420],
-        VideoPixelFormat::RGBA |
-        VideoPixelFormat::RGBX |
-        VideoPixelFormat::BGRA |
-        VideoPixelFormat::BGRX => &[PACKED_RGB],
+        VideoPixelFormat::RGBA
+        | VideoPixelFormat::RGBX
+        | VideoPixelFormat::BGRA
+        | VideoPixelFormat::BGRX => &[PACKED_RGB],
     }
 }
 
 fn is_rgb_format(format: VideoPixelFormat) -> bool {
     matches!(
         format,
-        VideoPixelFormat::RGBA |
-            VideoPixelFormat::RGBX |
-            VideoPixelFormat::BGRA |
-            VideoPixelFormat::BGRX
+        VideoPixelFormat::RGBA
+            | VideoPixelFormat::RGBX
+            | VideoPixelFormat::BGRA
+            | VideoPixelFormat::BGRX
     )
 }
 
@@ -147,6 +147,28 @@ impl VideoFrameBuffer {
 
     fn sample(&self, plane: usize, x: usize, y: usize) -> u8 {
         self.data[self.offset(plane) + y * self.stride(plane) + x]
+    }
+
+    /// The pixels of `rect`, as the planes of a frame of the size of `rect`.
+    pub(crate) fn cropped(&self, rect: PixelRect) -> Option<Vec<u8>> {
+        if rect.x == 0
+            && rect.y == 0
+            && rect.width == self.coded_width
+            && rect.height == self.coded_height
+        {
+            return Some(self.data.clone());
+        }
+        let layout = compute_layout_and_allocation_size(rect, self.format, None).ok()?;
+        let mut data = vec![0; layout.allocation_size];
+        copy_planes(
+            &self.data,
+            self.format,
+            self.coded_width,
+            self.coded_height,
+            &layout,
+            &mut data,
+        );
+        Some(data)
     }
 
     /// Converts the whole coded area of this buffer to one of the RGB formats.
@@ -393,8 +415,8 @@ fn compute_layout_and_allocation_size(
         min_allocation_size = min_allocation_size.max(plane_end);
         // Step 7.17 and 7.18. If this plane overlaps an earlier plane, return a TypeError.
         for (earlier_index, earlier) in computed_layouts.iter().enumerate() {
-            if plane_end <= earlier.destination_offset ||
-                end_offsets[earlier_index] <= destination_offset
+            if plane_end <= earlier.destination_offset
+                || end_offsets[earlier_index] <= destination_offset
             {
                 continue;
             }
@@ -416,6 +438,31 @@ fn compute_layout_and_allocation_size(
         allocation_size: min_allocation_size,
         computed_layouts,
     })
+}
+
+/// Copies the regions of the planes of a frame that are described by `layout` from `source`,
+/// which has no padding between its rows and planes, to `destination`.
+fn copy_planes(
+    source: &[u8],
+    format: VideoPixelFormat,
+    coded_width: u32,
+    coded_height: u32,
+    layout: &CombinedBufferLayout,
+    destination: &mut [u8],
+) {
+    for (index, plane) in layout.computed_layouts.iter().enumerate() {
+        let source_stride = VideoFrameBuffer::plane_stride(format, coded_width, index);
+        let source_plane_offset =
+            VideoFrameBuffer::plane_offset(format, coded_width, coded_height, index);
+        for row in 0..plane.source_height {
+            let source_offset = source_plane_offset
+                + (plane.source_top + row) * source_stride
+                + plane.source_left_bytes;
+            let destination_offset = plane.destination_offset + row * plane.destination_stride;
+            destination[destination_offset..destination_offset + plane.source_width_bytes]
+                .copy_from_slice(&source[source_offset..source_offset + plane.source_width_bytes]);
+        }
+    }
 }
 
 /// <https://w3c.github.io/webcodecs/#videoframe-parse-rotation>
@@ -669,8 +716,9 @@ impl VideoFrame {
             if rect
                 .y
                 .checked_add(rect.height)
-                .is_none_or(|bottom| bottom > coded_height) ||
-                rect.x
+                .is_none_or(|bottom| bottom > coded_height)
+                || rect
+                    .x
                     .checked_add(rect.width)
                     .is_none_or(|right| right > coded_width)
             {
@@ -1229,27 +1277,14 @@ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
             if bytes.len() < combined_layout.allocation_size {
                 return;
             }
-            for (index, plane) in combined_layout.computed_layouts.iter().enumerate() {
-                let source_stride =
-                    VideoFrameBuffer::plane_stride(source_format, resource.coded_width, index);
-                let source_plane_offset = VideoFrameBuffer::plane_offset(
-                    source_format,
-                    resource.coded_width,
-                    resource.coded_height,
-                    index,
-                );
-                for row in 0..plane.source_height {
-                    let source_offset = source_plane_offset +
-                        (plane.source_top + row) * source_stride +
-                        plane.source_left_bytes;
-                    let destination_offset =
-                        plane.destination_offset + row * plane.destination_stride;
-                    bytes[destination_offset..destination_offset + plane.source_width_bytes]
-                        .copy_from_slice(
-                            &source_data[source_offset..source_offset + plane.source_width_bytes],
-                        );
-                }
-            }
+            copy_planes(
+                source_data,
+                source_format,
+                resource.coded_width,
+                resource.coded_height,
+                &combined_layout,
+                bytes,
+            );
         });
         for plane in &combined_layout.computed_layouts {
             plane_layouts.push(PlaneLayout {

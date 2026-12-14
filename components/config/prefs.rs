@@ -256,9 +256,9 @@ pub struct Preferences {
     pub dom_transient_activation_duration_ms: i64,
     // feature: Web Animations | #36950 | Web/API/Web_Animations_API
     pub dom_web_animations_enabled: bool,
-    /// Enable WebGL2 APIs.
     /// Damascus: enable the WebCodecs API (<https://w3c.github.io/webcodecs/>).
     pub dom_webcodecs_enabled: bool,
+    /// Enable WebGL2 APIs.
     // feature: WebGL2 | #41394 | Web/API/WebGL2RenderingContext
     pub dom_webgl2_enabled: bool,
     // feature: WebRTC | #41396 | Web/API/WebRTC_API

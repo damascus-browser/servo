@@ -1,0 +1,472 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! The parts of the [codec processing model](https://w3c.github.io/webcodecs/#codec-processing-model)
+//! that are shared by `AudioDecoder`, `VideoDecoder`, `AudioEncoder` and `VideoEncoder`.
+//!
+//! The work of a codec is done by a [`MediaCodec`] of the media backend, which handles its
+//! messages in order on a thread of its own: it plays the role of the control message queue
+//! and of the codec work queue of the specification. Its events are delivered to the
+//! interface as tasks.
+
+use std::cell::Cell;
+use std::sync::Mutex;
+
+use js::context::JSContext;
+use js::realm::CurrentRealm;
+use script_bindings::cell::DomRefCell;
+use script_bindings::inheritance::Castable;
+use script_bindings::reflector::DomObject;
+use servo_media::ServoMedia;
+use servo_media::codec::{
+    AudioCodec, CodecConfig, CodecEvent, CodecEventSink, CodecInput, CodecOutput, MediaCodec,
+    VideoCodec,
+};
+use stylo_atoms::Atom;
+
+use crate::dom::bindings::codegen::Bindings::VideoDecoderBinding::CodecState;
+use crate::dom::bindings::conversions::DerivedFrom;
+use crate::dom::bindings::error::{Error, ErrorResult, create_dom_exception};
+use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::domexception::DOMException;
+use crate::dom::eventtarget::EventTarget;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+
+/// A video codec string that an implementation of the codec exists for.
+/// <https://w3c.github.io/webcodecs/codec_registry.html#video-codec-registry>
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ParsedVideoCodec {
+    pub(crate) codec: VideoCodec,
+    /// The `profile_idc` of an AVC codec string.
+    pub(crate) h264_profile: Option<u8>,
+    /// The profile of a VP9 codec string.
+    pub(crate) vp9_profile: Option<u8>,
+}
+
+/// Parses a video codec string. Returns `None` for strings that are not fully qualified
+/// codec strings of a codec that there is an implementation for.
+pub(crate) fn parse_video_codec(codec: &str) -> Option<ParsedVideoCodec> {
+    let parsed = |codec| ParsedVideoCodec {
+        codec,
+        h264_profile: None,
+        vp9_profile: None,
+    };
+    if codec == "vp8" {
+        return Some(parsed(VideoCodec::Vp8));
+    }
+    // <https://www.webmproject.org/vp9/mp4/#codecs-parameter-string>:
+    // vp09.<profile>.<level>.<bitDepth>, optionally followed by
+    // .<chromaSubsampling>.<colourPrimaries>.<transferCharacteristics>.<matrixCoefficients>
+    // .<videoFullRangeFlag>
+    if let Some(parameters) = codec.strip_prefix("vp09.") {
+        let fields: Vec<&str> = parameters.split('.').collect();
+        let two_digits =
+            |field: &&str| field.len() == 2 && field.bytes().all(|b| b.is_ascii_digit());
+        if !(fields.len() == 3 || fields.len() == 8)
+            || !fields.iter().take(7).all(two_digits)
+            || fields
+                .get(7)
+                .is_some_and(|flag| !matches!(*flag, "00" | "01"))
+        {
+            return None;
+        }
+        let profile: u8 = fields[0].parse().ok()?;
+        if profile > 3 || !matches!(fields[2], "08" | "10" | "12") {
+            return None;
+        }
+        return Some(ParsedVideoCodec {
+            vp9_profile: Some(profile),
+            ..parsed(VideoCodec::Vp9)
+        });
+    }
+    // <https://www.rfc-editor.org/rfc/rfc6381#section-3.3>: avc1.PPCCLL or avc3.PPCCLL, where
+    // PP is profile_idc, CC the constraint flags and LL level_idc, in hexadecimal.
+    if let Some(parameters) = codec
+        .strip_prefix("avc1.")
+        .or_else(|| codec.strip_prefix("avc3."))
+    {
+        if parameters.len() != 6 || !parameters.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let profile = u8::from_str_radix(&parameters[0..2], 16).ok()?;
+        return Some(ParsedVideoCodec {
+            h264_profile: Some(profile),
+            ..parsed(VideoCodec::H264)
+        });
+    }
+    None
+}
+
+/// Parses an audio codec string.
+/// <https://w3c.github.io/webcodecs/codec_registry.html#audio-codec-registry>
+pub(crate) fn parse_audio_codec(codec: &str) -> Option<AudioCodec> {
+    match codec {
+        "opus" => Some(AudioCodec::Opus),
+        _ => None,
+    }
+}
+
+/// Whether the media backend has the elements that are needed for `config`.
+pub(crate) fn backend_supports(config: &CodecConfig) -> bool {
+    ServoMedia::get().is_codec_config_supported(config)
+}
+
+/// The internal slots that all codec interfaces have in common.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+pub(crate) struct CodecCore {
+    /// <https://w3c.github.io/webcodecs/#dom-videodecoder-state-slot>
+    state: Cell<CodecState>,
+    /// <https://w3c.github.io/webcodecs/#dom-videodecoder-decodequeuesize-slot>
+    queue_size: Cell<u32>,
+    /// <https://w3c.github.io/webcodecs/#dom-videodecoder-dequeue-event-scheduled-slot>
+    dequeue_event_scheduled: Cell<bool>,
+    /// <https://w3c.github.io/webcodecs/#dom-videodecoder-pending-flush-promises-slot>
+    ///
+    /// Every promise is stored with the identifier of its flush.
+    #[ignore_malloc_size_of = "Promise"]
+    pending_flush_promises: DomRefCell<Vec<(u64, TracedPromise)>>,
+    /// <https://w3c.github.io/webcodecs/#dom-videodecoder-codec-implementation-slot>
+    ///
+    /// The codec only exists while it has work to do: it keeps the interface alive.
+    #[no_trace]
+    #[ignore_malloc_size_of = "owned by the media backend"]
+    codec: DomRefCell<Option<Box<dyn MediaCodec>>>,
+    /// The active configuration, with its identifier.
+    #[no_trace]
+    #[ignore_malloc_size_of = "defined in servo-media"]
+    config: DomRefCell<Option<(u64, CodecConfig)>>,
+    /// Incremented whenever the codec is reset. Events of codecs from before the last reset
+    /// are ignored.
+    epoch: Cell<u64>,
+    /// The source of the identifiers of configurations and flushes.
+    next_id: Cell<u64>,
+}
+
+impl CodecCore {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Cell::new(CodecState::Unconfigured),
+            queue_size: Cell::new(0),
+            dequeue_event_scheduled: Cell::new(false),
+            pending_flush_promises: DomRefCell::new(Vec::new()),
+            codec: DomRefCell::new(None),
+            config: DomRefCell::new(None),
+            epoch: Cell::new(0),
+            next_id: Cell::new(1),
+        }
+    }
+
+    pub(crate) fn state(&self) -> CodecState {
+        self.state.get()
+    }
+
+    pub(crate) fn queue_size(&self) -> u32 {
+        self.queue_size.get()
+    }
+
+    fn next_id(&self) -> u64 {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        id
+    }
+}
+
+/// Implemented by the four codec interfaces.
+pub(crate) trait CodecHost:
+    DomObject + DomGlobal + Castable + DerivedFrom<EventTarget>
+{
+    fn core(&self) -> &CodecCore;
+
+    /// Invokes the `[[error callback]]` with `exception`.
+    fn report_error(&self, cx: &mut JSContext, exception: &DOMException);
+
+    /// Converts an output of the codec implementation, and invokes the `[[output callback]]`
+    /// with it.
+    fn handle_output(&self, cx: &mut JSContext, output: CodecOutput);
+
+    /// Clears the internal slots of the interface that the "Reset" algorithm clears in
+    /// addition to the ones in [`CodecCore`].
+    fn clear_configuration(&self) {}
+}
+
+/// A sink that turns the events of a codec implementation into tasks for `host`.
+fn event_sink<T: CodecHost + 'static>(host: &T) -> CodecEventSink {
+    let epoch = host.core().epoch.get();
+    let task_source = host
+        .global()
+        .task_manager()
+        .media_element_task_source()
+        .to_sendable();
+    let state = Mutex::new((Trusted::new(host), task_source));
+    Box::new(move |event| {
+        let state = state.lock().unwrap();
+        let host = state.0.clone();
+        state.1.queue(task!(webcodecs_codec_event: move |cx| {
+            let host = host.root();
+            handle_event(&*host, cx, epoch, event);
+        }));
+    })
+}
+
+/// Makes sure that `host` has a codec implementation, set up with the active configuration.
+fn ensure_codec<T: CodecHost + 'static>(host: &T) -> Result<(), Error> {
+    let core = host.core();
+    if core.codec.borrow().is_some() {
+        return Ok(());
+    }
+    let codec = ServoMedia::get()
+        .create_codec(event_sink(host))
+        .map_err(|error| Error::NotSupported(Some(format!("{error:?}"))))?;
+    if let Some((config_id, config)) = core.config.borrow().as_ref() {
+        codec.configure(*config_id, config.clone());
+    }
+    *core.codec.borrow_mut() = Some(codec);
+    Ok(())
+}
+
+/// Queues a task that runs the "Close" algorithm of the codec with `error`, unless the codec
+/// is reset before the task runs.
+fn queue_close<T: CodecHost + 'static>(host: &T, error: Error) {
+    let epoch = host.core().epoch.get();
+    let trusted = Trusted::new(host);
+    host.global()
+        .task_manager()
+        .media_element_task_source()
+        .queue(task!(webcodecs_close_codec: move |cx| {
+            let host = trusted.root();
+            if host.core().epoch.get() == epoch && host.core().state() != CodecState::Closed {
+                close(&*host, cx, error);
+            }
+        }));
+}
+
+/// The steps that the `configure()` methods have in common, after the validation of the
+/// configuration. `config` is `None` if the User Agent can not support the configuration.
+///
+/// Returns the identifier of the new configuration.
+/// <https://w3c.github.io/webcodecs/#dom-videodecoder-configure>
+pub(crate) fn configure<T: CodecHost + 'static>(
+    host: &T,
+    config: Option<CodecConfig>,
+) -> Result<u64, Error> {
+    let core = host.core();
+    // Step 2. If [[state]] is "closed", throw an InvalidStateError DOMException.
+    if core.state() == CodecState::Closed {
+        return Err(Error::InvalidState(Some("The codec is closed".to_owned())));
+    }
+    // Step 3. Set [[state]] to "configured".
+    core.state.set(CodecState::Configured);
+
+    // Step 5. Queue a control message to configure the codec with config. Running the
+    // control message means: let supported be the result of running the Check Configuration
+    // Support algorithm with config; if supported is false, queue a task to run the Close
+    // algorithm with NotSupportedError.
+    let config_id = core.next_id();
+    let Some(config) = config.filter(backend_supports) else {
+        queue_close(
+            host,
+            Error::NotSupported(Some("The codec configuration is not supported".to_owned())),
+        );
+        return Ok(config_id);
+    };
+    if let Some(codec) = core.codec.borrow().as_ref() {
+        codec.configure(config_id, config.clone());
+    }
+    *core.config.borrow_mut() = Some((config_id, config));
+    Ok(config_id)
+}
+
+/// The steps that the `decode()` and `encode()` methods have in common, after their checks.
+/// <https://w3c.github.io/webcodecs/#dom-videodecoder-decode>
+pub(crate) fn enqueue<T: CodecHost + 'static>(host: &T, input: CodecInput) {
+    let core = host.core();
+    if core.config.borrow().is_none() {
+        // The configuration is not supported: the codec is about to be closed.
+        return;
+    }
+    if let Err(error) = ensure_codec(host) {
+        queue_close(host, error);
+        return;
+    }
+    // Increment [[decodeQueueSize]].
+    core.queue_size.set(core.queue_size.get() + 1);
+    // Queue a control message to decode the chunk.
+    if let Some(codec) = core.codec.borrow().as_ref() {
+        codec.process(input);
+    }
+}
+
+/// <https://w3c.github.io/webcodecs/#dom-videodecoder-flush>
+pub(crate) fn flush<T: CodecHost + 'static>(host: &T, cx: &mut CurrentRealm) -> RootedPromise {
+    let core = host.core();
+    let promise = Promise::new_in_realm(cx);
+    // Step 1. If [[state]] is not "configured", return a promise rejected with
+    // InvalidStateError DOMException.
+    if core.state() != CodecState::Configured {
+        promise.reject_error(
+            cx,
+            Error::InvalidState(Some("The codec is not configured".to_owned())),
+        );
+        return promise;
+    }
+    // Step 3. Let promise be a new Promise.
+    // Step 4. Append promise to [[pending flush promises]].
+    let flush_id = core.next_id();
+    core.pending_flush_promises
+        .borrow_mut()
+        .push((flush_id, promise.to_traced()));
+    // Step 5. Queue a control message to flush the codec with promise.
+    match core.codec.borrow().as_ref() {
+        Some(codec) => codec.flush(flush_id),
+        None => {
+            // There is no work to complete: all that is left of the control message is to
+            // queue the task that resolves the promise.
+            let epoch = core.epoch.get();
+            let trusted = Trusted::new(host);
+            host.global()
+                .task_manager()
+                .media_element_task_source()
+                .queue(task!(webcodecs_empty_flush: move |cx| {
+                    let host = trusted.root();
+                    handle_event(&*host, cx, epoch, CodecEvent::FlushDone(flush_id));
+                }));
+        },
+    }
+    // Step 7. Return promise.
+    promise
+}
+
+/// <https://w3c.github.io/webcodecs/#videodecoder-reset-videodecoder>
+pub(crate) fn reset<T: CodecHost + 'static>(
+    host: &T,
+    cx: &mut JSContext,
+    error: Error,
+) -> ErrorResult {
+    let core = host.core();
+    // Step 1. If [[state]] is "closed", throw an InvalidStateError DOMException.
+    if core.state() == CodecState::Closed {
+        return Err(Error::InvalidState(Some("The codec is closed".to_owned())));
+    }
+    // Step 2. Set [[state]] to "unconfigured".
+    core.state.set(CodecState::Unconfigured);
+    // Step 3. Signal [[codec implementation]] to cease producing output for the previous
+    // configuration.
+    // Step 4. Remove all control messages from the [[control message queue]].
+    core.codec.borrow_mut().take();
+    core.config.borrow_mut().take();
+    core.epoch.set(core.epoch.get() + 1);
+    host.clear_configuration();
+    // Step 5. If [[decodeQueueSize]] is greater than zero: set [[decodeQueueSize]] to zero,
+    // and run the Schedule Dequeue Event algorithm.
+    if core.queue_size.get() > 0 {
+        core.queue_size.set(0);
+        schedule_dequeue_event(host);
+    }
+    // Step 6. For each promise in [[pending flush promises]]: reject promise with exception,
+    // and remove promise from [[pending flush promises]].
+    let pending = std::mem::take(&mut *core.pending_flush_promises.borrow_mut());
+    for (_, promise) in pending {
+        promise.root(cx).reject_error(cx, error.clone());
+    }
+    Ok(())
+}
+
+/// <https://w3c.github.io/webcodecs/#videodecoder-close-videodecoder>
+pub(crate) fn close<T: CodecHost + 'static>(host: &T, cx: &mut JSContext, error: Error) {
+    // Step 1. Run the Reset algorithm with exception.
+    let _ = reset(host, cx, error.clone());
+    // Step 2. Set [[state]] to "closed".
+    host.core().state.set(CodecState::Closed);
+    // Step 3. Clear [[codec implementation]] and release associated system resources.
+    // Step 4. If exception is not an AbortError DOMException, invoke the [[error callback]]
+    // with exception.
+    if !matches!(error, Error::Abort(_)) {
+        if let Ok(exception) = create_dom_exception(cx, &host.global(), error) {
+            host.report_error(cx, &exception);
+        }
+    }
+}
+
+/// The `close()` method of the codec interfaces.
+/// <https://w3c.github.io/webcodecs/#dom-videodecoder-close>
+pub(crate) fn close_method<T: CodecHost + 'static>(host: &T, cx: &mut JSContext) -> ErrorResult {
+    // Step 1. If [[state]] is "closed", throw an InvalidStateError DOMException.
+    if host.core().state() == CodecState::Closed {
+        return Err(Error::InvalidState(Some("The codec is closed".to_owned())));
+    }
+    // Step 2. Run the Close algorithm with AbortError.
+    close(host, cx, Error::Abort(None));
+    Ok(())
+}
+
+/// <https://w3c.github.io/webcodecs/#videodecoder-schedule-dequeue-event>
+fn schedule_dequeue_event<T: CodecHost + 'static>(host: &T) {
+    let core = host.core();
+    // Step 1. If [[dequeue event scheduled]] equals true, return.
+    if core.dequeue_event_scheduled.get() {
+        return;
+    }
+    // Step 2. Assign true to [[dequeue event scheduled]].
+    core.dequeue_event_scheduled.set(true);
+    // Step 3. Queue a task to run the following steps:
+    let trusted = Trusted::new(host);
+    host.global()
+        .task_manager()
+        .media_element_task_source()
+        .queue(task!(webcodecs_dequeue_event: move |cx| {
+            let host = trusted.root();
+            // Step 3.1. Fire a simple event named dequeue at this.
+            host.upcast::<EventTarget>().fire_event(cx, Atom::from("dequeue"));
+            // Step 3.2. Assign false to [[dequeue event scheduled]].
+            host.core().dequeue_event_scheduled.set(false);
+        }));
+}
+
+/// Handles an event of the codec implementation.
+fn handle_event<T: CodecHost + 'static>(
+    host: &T,
+    cx: &mut JSContext,
+    epoch: u64,
+    event: CodecEvent,
+) {
+    let core = host.core();
+    // Events of a codec that was reset in the meantime are of no interest any more.
+    if core.epoch.get() != epoch {
+        return;
+    }
+    match event {
+        // Queue a task to run the Output algorithm with the decoded or encoded outputs.
+        CodecEvent::Output(output) => host.handle_output(cx, output),
+        // The control message was dequeued: decrement [[decodeQueueSize]] and run the
+        // Schedule Dequeue Event algorithm.
+        CodecEvent::InputProcessed => {
+            core.queue_size.set(core.queue_size.get().saturating_sub(1));
+            schedule_dequeue_event(host);
+        },
+        // Queue a task to perform these steps: remove promise from
+        // [[pending flush promises]], and resolve promise.
+        CodecEvent::FlushDone(flush_id) => {
+            let promise = {
+                let mut pending = core.pending_flush_promises.borrow_mut();
+                pending
+                    .iter()
+                    .position(|(id, _)| *id == flush_id)
+                    .map(|index| pending.remove(index).1)
+            };
+            if let Some(promise) = promise {
+                promise.root(cx).resolve_native(cx, &());
+            }
+            // After a flush the codec implementation is idle. Unless more work was queued
+            // in the meantime, release it, so that it no longer keeps this object alive.
+            if core.queue_size.get() == 0 && core.pending_flush_promises.borrow().is_empty() {
+                core.codec.borrow_mut().take();
+            }
+        },
+        // If decoding or encoding results in an error, queue a task to run the Close
+        // algorithm with EncodingError.
+        CodecEvent::Error(message) => close(host, cx, Error::Encoding(Some(message))),
+    }
+}
