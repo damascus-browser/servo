@@ -182,3 +182,39 @@ dictionary DeferredRequestInit : RequestInit {
 partial interface Window {
   [NewObject, SecureContext, Throws] FetchLaterResult fetchLater(RequestInfo input, optional DeferredRequestInit init = {});
 };
+
+// https://wicg.github.io/file-system-access/#api-showopenfilepicker
+dictionary FilePickerAcceptType {
+  USVString description = "";
+  record<USVString, (USVString or sequence<USVString>)> accept;
+};
+
+dictionary FilePickerOptions {
+  sequence<FilePickerAcceptType> types;
+  boolean excludeAcceptAllOption = false;
+  DOMString id;
+};
+
+dictionary OpenFilePickerOptions : FilePickerOptions {
+  boolean multiple = false;
+};
+
+dictionary SaveFilePickerOptions : FilePickerOptions {
+  USVString? suggestedName;
+};
+
+dictionary DirectoryPickerOptions {
+  DOMString id;
+};
+
+partial interface Window {
+  [NewObject, SecureContext] Promise<sequence<FileSystemFileHandle>> showOpenFilePicker(
+    optional OpenFilePickerOptions options = {}
+  );
+  [NewObject, SecureContext] Promise<FileSystemFileHandle> showSaveFilePicker(
+    optional SaveFilePickerOptions options = {}
+  );
+  [NewObject, SecureContext] Promise<FileSystemDirectoryHandle> showDirectoryPicker(
+    optional DirectoryPickerOptions options = {}
+  );
+};

@@ -6,7 +6,12 @@ pub(crate) use self::filesystem::*;
 #[allow(clippy::module_inception, reason = "The interface name is FileSystem")]
 pub(crate) mod filesystem;
 pub(crate) mod filesystemdirectoryentry;
+pub(crate) mod filesystemdirectoryhandle;
 pub(crate) mod filesystemdirectoryreader;
 pub(crate) mod filesystementry;
 pub(crate) mod filesystemfileentry;
+pub(crate) mod filesystemfilehandle;
+pub(crate) mod filesystemhandle;
+pub(crate) mod filesystemwritablefilestream;
+pub(crate) mod opfs;
 pub(crate) mod path;

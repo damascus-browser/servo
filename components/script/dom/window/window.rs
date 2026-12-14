@@ -127,8 +127,8 @@ use crate::dom::bindings::codegen::Bindings::ReportingObserverBinding::Report;
 use crate::dom::bindings::codegen::Bindings::RequestBinding::{RequestInfo, RequestInit};
 use crate::dom::bindings::codegen::Bindings::VoidFunctionBinding::VoidFunction;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{
-    self, DeferredRequestInit, ScrollBehavior, ScrollToOptions, WindowMethods,
-    WindowPostMessageOptions,
+    self, DeferredRequestInit, DirectoryPickerOptions, OpenFilePickerOptions,
+    SaveFilePickerOptions, ScrollBehavior, ScrollToOptions, WindowMethods, WindowPostMessageOptions,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
     RequestOrUSVString, TrustedScriptOrString, TrustedScriptOrStringOrFunction,
@@ -177,6 +177,7 @@ use crate::dom::navigator::Navigator;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
 use crate::dom::performance::performance::Performance;
+use crate::dom::promise::Promise;
 use crate::dom::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::RootedPromise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
@@ -2389,6 +2390,58 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         init: &DeferredRequestInit,
     ) -> Fallible<DomRoot<FetchLaterResult>> {
         fetch::FetchLater(cx, self, input, init)
+    }
+
+    /// <https://wicg.github.io/file-system-access/#api-showopenfilepicker>
+    fn ShowOpenFilePicker(
+        &self,
+        cx: &mut CurrentRealm,
+        _options: &OpenFilePickerOptions,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        // Fail closed: never expose arbitrary host files without an explicit native file dialog.
+        promise.reject_error(
+            cx,
+            Error::Security(Some(
+                "showOpenFilePicker blocked: requires user activation and native file picker"
+                    .to_owned(),
+            )),
+        );
+        promise
+    }
+
+    /// <https://wicg.github.io/file-system-access/#api-showsavefilepicker>
+    fn ShowSaveFilePicker(
+        &self,
+        cx: &mut CurrentRealm,
+        _options: &SaveFilePickerOptions,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        promise.reject_error(
+            cx,
+            Error::Security(Some(
+                "showSaveFilePicker blocked: requires user activation and native file picker"
+                    .to_owned(),
+            )),
+        );
+        promise
+    }
+
+    /// <https://wicg.github.io/file-system-access/#api-showdirectorypicker>
+    fn ShowDirectoryPicker(
+        &self,
+        cx: &mut CurrentRealm,
+        _options: &DirectoryPickerOptions,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        promise.reject_error(
+            cx,
+            Error::Security(Some(
+                "showDirectoryPicker blocked: requires user activation and native file picker"
+                    .to_owned(),
+            )),
+        );
+        promise
     }
 
     #[cfg(feature = "bluetooth")]

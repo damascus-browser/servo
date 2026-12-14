@@ -19,6 +19,9 @@ use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::str::USVString;
+use crate::dom::filesystem::filesystemdirectoryhandle::FileSystemDirectoryHandle;
+use crate::dom::filesystem::opfs;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::permissions::request_permission_to_use;
 use crate::dom::promise::Promise;
@@ -265,6 +268,28 @@ impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
         }
 
         // Step 6. Return promise.
+        promise
+    }
+
+    /// <https://fs.spec.whatwg.org/#dom-storagemanager-getdirectory>
+    fn GetDirectory(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let global = self.global();
+        match opfs::origin_opfs_root(&global) {
+            Ok(root_path) => {
+                let handle = FileSystemDirectoryHandle::new(
+                    cx,
+                    &global,
+                    USVString::default(),
+                    root_path.clone(),
+                    root_path,
+                );
+                promise.resolve_native(cx, &handle);
+            },
+            Err(err) => {
+                promise.reject_error(cx, err);
+            },
+        }
         promise
     }
 }

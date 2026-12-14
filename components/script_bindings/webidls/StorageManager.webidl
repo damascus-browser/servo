@@ -21,6 +21,10 @@ interface StorageManager {
 
   [NewObject]
   Promise<StorageEstimate> estimate();
+
+  // https://fs.spec.whatwg.org/#sandboxed-filesystem
+  [NewObject]
+  Promise<FileSystemDirectoryHandle> getDirectory();
 };
 
 dictionary StorageEstimate {
