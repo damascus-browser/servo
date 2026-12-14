@@ -7,24 +7,22 @@ use js::context::JSContext;
 use js::realm::CurrentRealm;
 use script_bindings::reflector::reflect_dom_object;
 use servo_media::ServoMedia;
-use servo_media::streams::MediaStreamType;
 use servo_media::streams::capture::{Constrain, ConstrainRange, MediaTrackConstraintSet};
 
 use crate::conversions::Convert;
 use crate::dom::bindings::codegen::Bindings::MediaDevicesBinding::{
-    MediaDevicesMethods, MediaStreamConstraints,
+    DisplayMediaStreamOptions, MediaDevicesMethods, MediaStreamConstraints,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
     BooleanOrMediaTrackConstraints, ClampedUnsignedLongOrConstrainULongRange as ConstrainULong,
     DoubleOrConstrainDoubleRange as ConstrainDouble,
 };
+use crate::dom::bindings::error::Error;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::media::mediadeviceinfo::MediaDeviceInfo;
-use crate::dom::media::mediastream::MediaStream;
-use crate::dom::media::mediastreamtrack::MediaStreamTrack;
 use crate::dom::promise::{Promise, RootedPromise};
 
 #[dom_struct]
@@ -52,22 +50,47 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
         constraints: &MediaStreamConstraints,
     ) -> RootedPromise {
         let p = Promise::new_in_realm(cx);
-        let media = ServoMedia::get();
-        let stream = MediaStream::new(cx, &self.global());
-        if let Some(constraints) = convert_constraints(&constraints.audio) &&
-            let Some(audio) = media.create_audioinput_stream(constraints)
-        {
-            let track = MediaStreamTrack::new(cx, &self.global(), audio, MediaStreamType::Audio);
-            stream.add_track(&track);
+        let audio_req = convert_constraints(&constraints.audio);
+        let video_req = convert_constraints(&constraints.video);
+        if audio_req.is_none() && video_req.is_none() {
+            p.reject_error(
+                cx,
+                Error::Type(c"At least one of audio and video must be requested".to_owned()),
+            );
+            return p;
         }
-        if let Some(constraints) = convert_constraints(&constraints.video) &&
-            let Some(video) = media.create_videoinput_stream(constraints)
-        {
-            let track = MediaStreamTrack::new(cx, &self.global(), video, MediaStreamType::Video);
-            stream.add_track(&track);
-        }
+        // Fail-closed privacy gate: never capture camera or microphone without an explicit
+        // user permission grant from the browser shell.
+        p.reject_error(
+            cx,
+            Error::NotAllowed(Some(
+                "Camera/microphone capture requires explicit user permission".into(),
+            )),
+        );
+        p
+    }
 
-        p.resolve_native(cx, &stream);
+    /// <https://w3c.github.io/mediacapture-screen-share/#dom-mediadevices-getdisplaymedia>
+    fn GetDisplayMedia(
+        &self,
+        cx: &mut CurrentRealm,
+        options: &DisplayMediaStreamOptions,
+    ) -> RootedPromise {
+        let p = Promise::new_in_realm(cx);
+        if matches!(options.video, BooleanOrMediaTrackConstraints::Boolean(false)) {
+            p.reject_error(
+                cx,
+                Error::Type(c"getDisplayMedia requires video to be enabled".to_owned()),
+            );
+            return p;
+        }
+        // Fail-closed privacy gate: screen capture requires explicit user selection & consent.
+        p.reject_error(
+            cx,
+            Error::NotAllowed(Some(
+                "Screen capture requires explicit user permission".into(),
+            )),
+        );
         p
     }
 
@@ -77,11 +100,7 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
         let mut realm = CurrentRealm::assert(cx);
         let p = Promise::new_in_realm(&mut realm);
 
-        // Step 2.
-        // XXX These steps should be run in parallel.
-        // XXX Steps 2.1 - 2.4
-
-        // Step 2.5
+        // Step 2.5 (W3C privacy rule: omit deviceId/label when capture permission is not granted)
         let media = ServoMedia::get();
         let device_monitor = media.get_device_monitor();
         let result_list = device_monitor
@@ -90,13 +109,12 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
                 devices
                     .iter()
                     .map(|device| {
-                        // XXX The media backend has no way to group devices yet.
                         MediaDeviceInfo::new(
                             cx,
                             &self.global(),
-                            &device.device_id,
+                            "",
                             device.kind.convert(),
-                            &device.label,
+                            "",
                             "",
                         )
                     })
