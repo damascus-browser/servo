@@ -44,6 +44,7 @@ partial interface mixin WindowOrWorkerGlobalScope {
 // https://w3c.github.io/webappsec-secure-contexts/#monkey-patching-global-object
 partial interface mixin WindowOrWorkerGlobalScope {
   readonly attribute boolean isSecureContext;
+  readonly attribute boolean crossOriginIsolated;
 };
 
 // https://www.w3.org/TR/trusted-types/#extensions-to-the-windoworworkerglobalscope-interface

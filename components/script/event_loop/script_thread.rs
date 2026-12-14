@@ -3573,10 +3573,13 @@ impl ScriptThread {
         // <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
         // Step 3. Let creationURL be navigationParams's response's URL.
         let creation_url = final_url.clone();
+        let cross_origin_isolated =
+            compute_cross_origin_isolated(metadata, incomplete.parent_info.is_none());
         let window = match window_for_replacement(
             &self.window_proxies,
             incomplete.browsing_context_id,
             &origin,
+            cross_origin_isolated,
         ) {
             Some(window) => {
                 window.set_up_a_window_environment_settings_object(
@@ -3636,6 +3639,7 @@ impl ScriptThread {
                         .load_data
                         .inherited_upgrade_insecure_navigations_set,
                     self.this.clone(),
+                    cross_origin_isolated,
                 )
             },
         };
@@ -4762,10 +4766,41 @@ impl Drop for ScriptThread {
 }
 
 /// Steps 1, 5, and 6 of <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
+/// Evaluates whether a navigation response establishes a Cross-Origin Isolated environment
+/// (<https://html.spec.whatwg.org/multipage/#cross-origin-isolated-capability>) based on
+/// `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`
+/// (or `credentialless`) on a potentially trustworthy URL.
+fn compute_cross_origin_isolated(metadata: &Metadata, is_top_level: bool) -> bool {
+    if !is_top_level || !metadata.final_url.is_potentially_trustworthy() {
+        return false;
+    }
+    let Some(headers) = metadata.headers.as_ref() else {
+        return false;
+    };
+    let coop_same_origin = headers
+        .0
+        .get("cross-origin-opener-policy")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|tok| tok.trim().eq_ignore_ascii_case("same-origin"));
+    let coep_isolated = headers
+        .0
+        .get("cross-origin-embedder-policy")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|tok| {
+            let trimmed = tok.trim();
+            trimmed.eq_ignore_ascii_case("require-corp")
+                || trimmed.eq_ignore_ascii_case("credentialless")
+        });
+    coop_same_origin && coep_isolated
+}
+
 fn window_for_replacement(
     script_window_proxies: &ScriptWindowProxies,
     id: BrowsingContextId,
     origin: &MutableOrigin,
+    cross_origin_isolated: bool,
 ) -> Option<DomRoot<Window>> {
     // Step 1. Let browsingContext be the result of obtaining a browsing context
     //   to use for a navigation response given navigationParams.
@@ -4775,10 +4810,14 @@ fn window_for_replacement(
     // Step 6. If browsingContext's active document's is initial about:blank is true,
     //   and browsingContext's active document's origin is same origin-domain with
     //   navigationParams's origin, then set window to browsingContext's active window.
+    // Never reuse a window whose cross-origin isolation / SharedArrayBuffer realm flag differs.
     browsing_context
         .and_then(|window_proxy| window_proxy.document())
         .filter(|document| {
-            document.is_initial_about_blank() && document.origin().same_origin_domain(origin)
+            document.is_initial_about_blank()
+                && document.origin().same_origin_domain(origin)
+                && document.window().as_global_scope().is_cross_origin_isolated()
+                    == cross_origin_isolated
         })
         .map(|document| DomRoot::from_ref(document.window()))
 }

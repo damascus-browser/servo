@@ -371,6 +371,7 @@ impl DedicatedWorkerGlobalScope {
         insecure_requests_policy: InsecureRequestsPolicy,
         font_context: Arc<FontContext>,
         #[cfg(feature = "devtools")] debugger_global: Option<&DebuggerGlobalScope>,
+        cross_origin_isolated: bool,
         cx: &mut js::context::JSContext,
     ) -> DomRoot<DedicatedWorkerGlobalScope> {
         let scope = Box::new(DedicatedWorkerGlobalScope::new_inherited(
@@ -396,6 +397,11 @@ impl DedicatedWorkerGlobalScope {
             insecure_requests_policy,
             font_context,
         ));
+        scope
+            .workerglobalscope
+            .upcast::<GlobalScope>()
+            .set_cross_origin_isolated(cross_origin_isolated);
+        script_bindings::interface::set_next_global_shared_memory_enabled(cross_origin_isolated);
         let scope = DedicatedWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(
             cx,
             &scope.origin(),
@@ -444,6 +450,7 @@ impl DedicatedWorkerGlobalScope {
         let parent = current_global.runtime_handle();
         let current_global_ancestor_trustworthy = current_global.has_trustworthy_ancestor_origin();
         let is_secure_context = current_global.is_secure_context();
+        let parent_cross_origin_isolated = current_global.is_cross_origin_isolated();
         let upgrade_insecure_navigations_set =
             current_global.upgrade_insecure_navigations_set().clone();
         let is_nested_browsing_context = current_global.is_nested_browsing_context();
@@ -568,6 +575,7 @@ impl DedicatedWorkerGlobalScope {
                     font_context,
                     #[cfg(feature = "devtools")]
                     debugger_global.as_deref(),
+                    parent_cross_origin_isolated,
                     cx,
                 );
 
