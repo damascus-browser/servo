@@ -19,6 +19,13 @@ partial interface Navigator {
 partial interface MediaDevices {
     // MediaTrackSupportedConstraints getSupportedConstraints();
     Promise<MediaStream> getUserMedia(optional MediaStreamConstraints constraints = {});
+    // https://w3c.github.io/mediacapture-screen-share/#dom-mediadevices-getdisplaymedia
+    Promise<MediaStream> getDisplayMedia(optional DisplayMediaStreamOptions options = {});
+};
+
+dictionary DisplayMediaStreamOptions {
+    (boolean or MediaTrackConstraints) video = true;
+    (boolean or MediaTrackConstraints) audio = false;
 };
 
 
