@@ -348,13 +348,15 @@ impl AudioBackend for GStreamerBackend {
 }
 
 impl WebRtcBackend for GStreamerBackend {
-    type Controller = ::webrtc::GenericWebRtcController;
+    // Damascus: keep the functional webrtcbin controller until upstream's replacement
+    // backend (`servo-webrtc`, currently a stub) can negotiate a connection.
+    type Controller = webrtc::GStreamerWebRtcController;
 
     fn construct_webrtc_controller(
         signaller: Box<dyn WebRtcSignaller>,
         controller: WebRtcController,
     ) -> Self::Controller {
-        ::webrtc::construct(signaller, controller).expect("WebRTC creation failed")
+        webrtc::construct(signaller, controller).expect("WebRTC creation failed")
     }
 }
 
