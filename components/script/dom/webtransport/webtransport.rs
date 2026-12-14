@@ -332,13 +332,11 @@ impl WebTransport {
         let request = WebTransportConnectRequest {
             url: url.into_string(),
             top_level_url: global.top_level_creation_url().map(ServoUrl::into_string),
-            origin: {
-                let origin = global.origin();
-                let origin = origin.immutable();
-                origin
-                    .is_tuple()
-                    .then(|| origin.ascii_serialization().into_owned())
-            },
+            origin: global
+                .origin()
+                .immutable()
+                .ascii_serialization()
+                .into_owned(),
             webview_id: global.webview_id(),
             server_certificate_hashes,
         };
