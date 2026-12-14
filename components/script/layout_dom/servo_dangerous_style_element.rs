@@ -463,8 +463,65 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        todo!();
+    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
+        if display.is_none() || display.is_contents() {
+            return Size2D::new(None, None);
+        }
+
+        let opaque_id = self.as_node().opaque().0;
+        let document = self.element.upcast::<Node>().owner_doc_for_layout();
+        if let Some(size) = document.query_container_size_for_layout(opaque_id) {
+            return size;
+        }
+
+        // Before the first layout pass completes, fall back to any definite CSS
+        // length on the container's computed width/height so initial styling and
+        // container query units resolve cleanly even before the second pass.
+        if let Some(data) = self.borrow_data() {
+            if let Some(primary) = data.styles.get_primary() {
+                let container_type = primary.get_box().container_type;
+                let pos = primary.get_position();
+                let resolve_definite =
+                    |size: &style::values::computed::Size| -> Option<app_units::Au> {
+                        match size {
+                            style::values::generics::length::GenericSize::LengthPercentage(lp) => {
+                                lp.0.to_length().map(|l| app_units::Au::from_f32_px(l.px()))
+                            },
+                            _ => None,
+                        }
+                    };
+                let is_horizontal = primary.writing_mode.is_horizontal();
+                let width = if container_type.intersects(
+                    style::values::computed::ContainerType::SIZE |
+                        if is_horizontal {
+                            style::values::computed::ContainerType::INLINE_SIZE
+                        } else {
+                            style::values::computed::ContainerType::NORMAL
+                        },
+                ) {
+                    resolve_definite(&pos.width)
+                } else {
+                    None
+                };
+                let height = if container_type.intersects(
+                    style::values::computed::ContainerType::SIZE |
+                        if !is_horizontal {
+                            style::values::computed::ContainerType::INLINE_SIZE
+                        } else {
+                            style::values::computed::ContainerType::NORMAL
+                        },
+                ) {
+                    resolve_definite(&pos.height)
+                } else {
+                    None
+                };
+                if width.is_some() || height.is_some() {
+                    return Size2D::new(width, height);
+                }
+            }
+        }
+
+        Size2D::new(None, None)
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {

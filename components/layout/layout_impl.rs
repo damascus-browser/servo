@@ -8,7 +8,19 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock};
+
+static LAYOUT_SAW_QUERY_CONTAINER: AtomicBool = AtomicBool::new(false);
+static LAYOUT_SAW_ANCHOR_NAME: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_layout_saw_query_container() {
+    LAYOUT_SAW_QUERY_CONTAINER.store(true, AtomicOrdering::Relaxed);
+}
+
+pub(crate) fn note_layout_saw_anchor_name() {
+    LAYOUT_SAW_ANCHOR_NAME.store(true, AtomicOrdering::Relaxed);
+}
 
 use accesskit::{ActionRequest, Node};
 use app_units::Au;
@@ -1388,161 +1400,205 @@ impl LayoutThread {
             .restyle
             .as_ref()
             .expect("Should not get here if there is not restyle.");
-
-        let recalc_style_traversal;
-        let dirty_root;
-        {
-            let _span = profile_traits::trace_span!("Styling").entered();
-
-            let original_dirty_root = unsafe {
-                ServoLayoutNode::new(&restyle.dirty_root.unwrap())
-                    .as_element()
-                    .unwrap()
-                    .dangerous_style_element()
-            };
-
-            recalc_style_traversal = RecalcStyle::new(&layout_context);
-            let token = {
-                let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
-                    &recalc_style_traversal,
-                );
-                RecalcStyle::pre_traverse(original_dirty_root, shared)
-            };
-
-            if !token.should_traverse() {
-                layout_context.style_context.stylist.rule_tree().maybe_gc();
-                return Default::default();
-            }
-
-            dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
-        }
+        let initial_dirty_root = unsafe {
+            ServoLayoutNode::new(&restyle.dirty_root.unwrap())
+                .as_element()
+                .unwrap()
+                .dangerous_style_element()
+        };
 
         let root_node = root_element.as_node();
-        let damage_from_environment = if device_has_changed {
-            LayoutDamage::Relayout
-        } else {
-            LayoutDamage::empty()
-        };
+        let mut ran_layout = false;
 
-        let mut box_tree = self.box_tree.borrow_mut();
-        let mut layout_roots = Vec::new();
-        let damage = {
-            let box_tree = &mut *box_tree;
-            let mut compute_damage_and_build_box_tree = || {
-                compute_damage_and_rebuild_box_tree(
-                    box_tree,
-                    &layout_context,
-                    dirty_root.layout_node(),
-                    root_node,
-                    damage_from_environment,
-                    &mut layout_roots,
-                )
+        for container_query_pass in 0..2 {
+            let recalc_style_traversal;
+            let dirty_root;
+            {
+                let _span = profile_traits::trace_span!("Styling").entered();
+
+                let pass_dirty_root = if container_query_pass == 0 {
+                    initial_dirty_root
+                } else {
+                    dangerous_root_element
+                };
+
+                recalc_style_traversal = RecalcStyle::new(&layout_context);
+                let token = {
+                    let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
+                        &recalc_style_traversal,
+                    );
+                    RecalcStyle::pre_traverse(pass_dirty_root, shared)
+                };
+
+                if !token.should_traverse() {
+                    if container_query_pass == 0 {
+                        layout_context.style_context.stylist.rule_tree().maybe_gc();
+                        return Default::default();
+                    }
+                    break;
+                }
+
+                dirty_root =
+                    driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
+            }
+
+            let damage_from_environment = if device_has_changed {
+                LayoutDamage::Relayout
+            } else {
+                LayoutDamage::empty()
             };
 
-            if let Some(pool) = rayon_pool {
-                pool.install(compute_damage_and_build_box_tree)
+            let mut box_tree = self.box_tree.borrow_mut();
+            let mut layout_roots = Vec::new();
+            let damage = {
+                let box_tree = &mut *box_tree;
+                let mut compute_damage_and_build_box_tree = || {
+                    compute_damage_and_rebuild_box_tree(
+                        box_tree,
+                        &layout_context,
+                        dirty_root.layout_node(),
+                        root_node,
+                        damage_from_environment,
+                        &mut layout_roots,
+                    )
+                };
+
+                if let Some(pool) = rayon_pool {
+                    pool.install(compute_damage_and_build_box_tree)
+                } else {
+                    compute_damage_and_build_box_tree()
+                }
+            };
+
+            if damage.contains(LayoutDamage::RebuildStackingContextTree) {
+                self.need_new_stacking_context_tree.set(true);
+            }
+            if damage.contains(LayoutDamage::Repaint) {
+                self.need_new_display_list.set(true);
+            }
+
+            let mut insert_accessibility_damage_if_necessary = |node: ServoLayoutNode<'dom>| {
+                if let Some(map) = accessibility_damage.as_mut() {
+                    map.entry(node.opaque())
+                        .or_insert((node, AccessibilityDamage::empty()))
+                        .1
+                        .insert(AccessibilityDamage::Layout);
+                }
+            };
+
+            let mut need_full_layout = true;
+            if !damage.contains(LayoutDamage::Relayout) {
+                if damage.contains(LayoutDamage::RecalculateOverflow) {
+                    assert!(self.need_new_display_list.get());
+                    assert!(self.need_new_stacking_context_tree.get());
+                    self.fragment_tree
+                        .borrow()
+                        .as_ref()
+                        .expect("Should always have a FragmentTree when layout unnecessary")
+                        .clear_scrollable_overflow();
+                }
+
+                if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
+                    need_full_layout = false;
+                } else {
+                    debug_assert!(!layout_roots.is_empty());
+
+                    for layout_root in &layout_roots {
+                        insert_accessibility_damage_if_necessary(layout_root.node());
+                    }
+
+                    if layout_roots
+                        .iter()
+                        .all(|layout_root| layout_root.try_layout(&layout_context))
+                    {
+                        ran_layout = true;
+                        need_full_layout = false;
+                    } else {
+                        // LayoutRoot layout has failed and now the layout root and descendants may have
+                        // been only partially laid out. As the next step is to do a full `FragmentTree`
+                        // layout, we need to ensure that none of the partial layout results corrupt
+                        // the upcoming full layout.
+                        for layout_root in layout_roots {
+                            layout_root.handle_failed_layout_root_layout();
+                        }
+                    }
+                }
+            }
+
+            if need_full_layout {
+                insert_accessibility_damage_if_necessary(root_node);
+
+                let box_tree_ref = &*box_tree;
+                let viewport_size = self.stylist.device().au_viewport_size();
+                let run_layout = || {
+                    box_tree_ref
+                        .as_ref()
+                        .unwrap()
+                        .layout(recalc_style_traversal.context(), viewport_size)
+                };
+                LAYOUT_SAW_QUERY_CONTAINER.store(false, AtomicOrdering::Relaxed);
+                LAYOUT_SAW_ANCHOR_NAME.store(false, AtomicOrdering::Relaxed);
+                let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
+                    pool.install(run_layout)
+                } else {
+                    run_layout()
+                });
+                let saw_anchor = LAYOUT_SAW_ANCHOR_NAME.load(AtomicOrdering::Relaxed);
+                if saw_anchor {
+                    Self::apply_anchor_positioning(&fragment_tree);
+                }
+
+                *self.fragment_tree.borrow_mut() = Some(fragment_tree);
+                ran_layout = true;
+            }
+            drop(box_tree);
+
+            let saw_query_container = LAYOUT_SAW_QUERY_CONTAINER.load(AtomicOrdering::Relaxed);
+            let changed_containers = if saw_query_container {
+                self.sync_query_container_sizes(document)
+            } else if document.has_query_containers() {
+                // Previously had query containers, now all removed: evict in O(1) without walking.
+                document.replace_query_container_sizes(Default::default())
             } else {
-                compute_damage_and_build_box_tree()
-            }
-        };
-
-        if damage.contains(LayoutDamage::RebuildStackingContextTree) {
-            self.need_new_stacking_context_tree.set(true);
-        }
-        if damage.contains(LayoutDamage::Repaint) {
-            self.need_new_display_list.set(true);
-        }
-
-        let mut insert_accessibility_damage_if_necessary = |node: ServoLayoutNode<'dom>| {
-            if let Some(map) = accessibility_damage.as_mut() {
-                map.entry(node.opaque())
-                    .or_insert((node, AccessibilityDamage::empty()))
-                    .1
-                    .insert(AccessibilityDamage::Layout);
-            }
-        };
-
-        if !damage.contains(LayoutDamage::Relayout) {
-            if damage.contains(LayoutDamage::RecalculateOverflow) {
-                assert!(self.need_new_display_list.get());
-                assert!(self.need_new_stacking_context_tree.get());
-                self.fragment_tree
-                    .borrow()
-                    .as_ref()
-                    .expect("Should always have a FragmentTree when layout unnecessary")
-                    .clear_scrollable_overflow();
+                // Zero-walk fast path for ordinary documents without size query containers (Fable P2-5).
+                Default::default()
+            };
+            if !changed_containers.is_empty() && container_query_pass == 0 {
+                if mark_changed_containers_for_restyle(dangerous_root_element, &changed_containers)
+                {
+                    self.need_new_stacking_context_tree.set(true);
+                    self.need_new_display_list.set(true);
+                    continue;
+                }
             }
 
-            if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
-                layout_context.style_context.stylist.rule_tree().maybe_gc();
-                return (
-                    ReflowPhasesRun::empty(),
-                    IFrameSizes::default(),
-                    stylist_update.changed_web_fonts,
+            if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
+                println!(
+                    "{:?}",
+                    ShowSubtreeDataAndPrimaryValues(dangerous_root_element.as_node())
                 );
             }
-
-            debug_assert!(!layout_roots.is_empty());
-
-            for layout_root in &layout_roots {
-                insert_accessibility_damage_if_necessary(layout_root.node());
+            if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
+                recalc_style_traversal
+                    .context()
+                    .style_context
+                    .stylist
+                    .rule_tree()
+                    .dump_stdout(&layout_context.style_context.guards);
             }
-
-            if layout_roots
-                .iter()
-                .all(|layout_root| layout_root.try_layout(&layout_context))
-            {
-                return (
-                    ReflowPhasesRun::RanLayout,
-                    std::mem::take(&mut *layout_context.iframe_sizes.lock()),
-                    stylist_update.changed_web_fonts,
-                );
-            }
-
-            // LayoutRoot layout has failed and now the layout root and descendants may have
-            // been only partially laid out. As the next step is to do a full `FragmentTree`
-            // layout, we need to ensure that none of the partial layout results corrupt
-            // the upcoming full layout.
-            for layout_root in layout_roots {
-                layout_root.handle_failed_layout_root_layout();
-            }
-        }
-
-        insert_accessibility_damage_if_necessary(root_node);
-
-        let box_tree = &*box_tree;
-        let viewport_size = self.stylist.device().au_viewport_size();
-        let run_layout = || {
-            box_tree
-                .as_ref()
-                .unwrap()
-                .layout(recalc_style_traversal.context(), viewport_size)
-        };
-        let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
-            pool.install(run_layout)
-        } else {
-            run_layout()
-        });
-
-        *self.fragment_tree.borrow_mut() = Some(fragment_tree);
-
-        if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
-            println!(
-                "{:?}",
-                ShowSubtreeDataAndPrimaryValues(dangerous_root_element.as_node())
-            );
-        }
-        if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
-            recalc_style_traversal
-                .context()
-                .style_context
-                .stylist
-                .rule_tree()
-                .dump_stdout(&layout_context.style_context.guards);
+            break;
         }
 
         // GC the rule tree if some heuristics are met.
         layout_context.style_context.stylist.rule_tree().maybe_gc();
+
+        if !ran_layout {
+            return (
+                ReflowPhasesRun::empty(),
+                IFrameSizes::default(),
+                stylist_update.changed_web_fonts,
+            );
+        }
 
         let mut iframe_sizes = layout_context.iframe_sizes.lock();
         (
@@ -1550,6 +1606,339 @@ impl LayoutThread {
             std::mem::take(&mut *iframe_sizes),
             stylist_update.changed_web_fonts,
         )
+    }
+
+    /// CSS Anchor Positioning Level 1: collect all `anchor-name` border-box rects in ICB
+    /// coordinates and resolve `position-anchor`, `anchor()`, `anchor-size()`, and
+    /// `position-area` on absolutely/fixed positioned fragments.
+    fn apply_anchor_positioning(fragment_tree: &FragmentTree) {
+        use style::values::DashedIdent;
+        use style::values::generics::length::{AnchorSizeKeyword, GenericSize};
+        use style::values::generics::position::{AnchorSideKeyword, GenericAnchorSide, Inset};
+        use style::values::specified::position::{PositionAnchorKeyword, PositionAreaKeyword};
+        use style::Atom;
+
+        type AnchorMap = rustc_hash::FxHashMap<Atom, crate::geom::PhysicalRect<Au>>;
+        type PhysVec = euclid::Vector2D<Au, style_traits::CSSPixel>;
+
+        fn collect_anchors(
+            fragments: &[crate::fragment_tree::Fragment],
+            parent_origin: PhysVec,
+            anchors: &mut AnchorMap,
+        ) {
+            for fragment in fragments {
+                match fragment {
+                    crate::fragment_tree::Fragment::LayoutRoot(root) => {
+                        let inner = root.inner();
+                        collect_anchors(std::slice::from_ref(&inner), parent_origin, anchors);
+                    },
+                    crate::fragment_tree::Fragment::Box(b)
+                    | crate::fragment_tree::Fragment::Float(b) => {
+                        let style = b.style();
+                        let border_rect = b.border_rect().translate(parent_origin);
+                        for ident in style.get_box().anchor_name.value.0.iter() {
+                            anchors.insert(ident.0.clone(), border_rect);
+                        }
+                        let child_origin = parent_origin + b.content_rect().origin.to_vector();
+                        collect_anchors(&b.children, child_origin, anchors);
+                    },
+                    crate::fragment_tree::Fragment::Positioning(p) => {
+                        let child_origin = parent_origin + p.base.rect().origin.to_vector();
+                        collect_anchors(&p.children, child_origin, anchors);
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        let mut anchors = AnchorMap::default();
+        collect_anchors(
+            &fragment_tree.root_fragments,
+            PhysVec::zero(),
+            &mut anchors,
+        );
+        if anchors.is_empty() {
+            return;
+        }
+
+        fn lookup_anchor(
+            explicit: &style::values::generics::position::TreeScoped<DashedIdent>,
+            default_anchor: Option<&Atom>,
+            anchors: &AnchorMap,
+        ) -> Option<crate::geom::PhysicalRect<Au>> {
+            if !explicit.value.0.is_empty() {
+                anchors.get(&explicit.value.0).copied()
+            } else {
+                default_anchor.and_then(|name| anchors.get(name).copied())
+            }
+        }
+
+        fn resolve_anchor_coord(
+            anchor_rect: crate::geom::PhysicalRect<Au>,
+            side: &GenericAnchorSide<style::values::computed::Percentage>,
+            is_vertical: bool,
+            is_end_side: bool,
+        ) -> Au {
+            let (start, len) = if is_vertical {
+                (anchor_rect.origin.y, anchor_rect.size.height)
+            } else {
+                (anchor_rect.origin.x, anchor_rect.size.width)
+            };
+            match side {
+                GenericAnchorSide::Percentage(pct) => start + len.scale_by(pct.0),
+                GenericAnchorSide::Keyword(kw) => match kw {
+                    AnchorSideKeyword::Top | AnchorSideKeyword::Left => start,
+                    AnchorSideKeyword::Bottom | AnchorSideKeyword::Right => start + len,
+                    AnchorSideKeyword::Start | AnchorSideKeyword::SelfStart => start,
+                    AnchorSideKeyword::End | AnchorSideKeyword::SelfEnd => start + len,
+                    AnchorSideKeyword::Center => start + len / 2,
+                    AnchorSideKeyword::Inside => {
+                        if is_end_side {
+                            start + len
+                        } else {
+                            start
+                        }
+                    },
+                    AnchorSideKeyword::Outside => {
+                        if is_end_side {
+                            start
+                        } else {
+                            start + len
+                        }
+                    },
+                },
+            }
+        }
+
+        fn resolve_fragments(
+            fragments: &[crate::fragment_tree::Fragment],
+            parent_origin: PhysVec,
+            anchors: &AnchorMap,
+        ) {
+            for fragment in fragments {
+                match fragment {
+                    crate::fragment_tree::Fragment::LayoutRoot(root) => {
+                        let inner = root.inner();
+                        resolve_fragments(std::slice::from_ref(&inner), parent_origin, anchors);
+                    },
+                    crate::fragment_tree::Fragment::Box(b)
+                    | crate::fragment_tree::Fragment::Float(b) => {
+                        let style = b.style();
+                        let pos = style.get_position();
+                        let is_abs = style.get_box().position.is_absolutely_positioned();
+                        if is_abs {
+                            let default_anchor = match &pos.position_anchor.value {
+                                PositionAnchorKeyword::Ident(ident) => Some(&ident.0),
+                                _ => None,
+                            };
+
+                            let mut rect = b.content_rect();
+                            let border = b.border_rect();
+                            let pad_border_left = rect.origin.x - border.origin.x;
+                            let pad_border_top = rect.origin.y - border.origin.y;
+                            let pad_border_w = border.size.width - rect.size.width;
+                            let pad_border_h = border.size.height - rect.size.height;
+                            let mut changed = false;
+
+                            // 1. Resolve `anchor-size()` on width/height.
+                            if let GenericSize::AnchorSizeFunction(ref f) = pos.width {
+                                if let Some(ar) = lookup_anchor(&f.target_element, default_anchor, anchors) {
+                                    let val = match f.size {
+                                        AnchorSizeKeyword::Height | AnchorSizeKeyword::Block | AnchorSizeKeyword::SelfBlock => ar.size.height,
+                                        _ => ar.size.width,
+                                    };
+                                    rect.size.width = (val - pad_border_w).max(Au::zero());
+                                    changed = true;
+                                }
+                            }
+                            if let GenericSize::AnchorSizeFunction(ref f) = pos.height {
+                                if let Some(ar) = lookup_anchor(&f.target_element, default_anchor, anchors) {
+                                    let val = match f.size {
+                                        AnchorSizeKeyword::Width | AnchorSizeKeyword::Inline | AnchorSizeKeyword::SelfInline => ar.size.width,
+                                        _ => ar.size.height,
+                                    };
+                                    rect.size.height = (val - pad_border_h).max(Au::zero());
+                                    changed = true;
+                                }
+                            }
+
+                            let cur_border_w = rect.size.width + pad_border_w;
+                            let cur_border_h = rect.size.height + pad_border_h;
+
+                            // 2. Resolve `anchor()` on top / bottom / left / right.
+                            let top_anchor = match &pos.top {
+                                Inset::AnchorFunction(f) => lookup_anchor(&f.target_element, default_anchor, anchors)
+                                    .map(|ar| resolve_anchor_coord(ar, &f.side, true, false)),
+                                _ => None,
+                            };
+                            let bottom_anchor = match &pos.bottom {
+                                Inset::AnchorFunction(f) => lookup_anchor(&f.target_element, default_anchor, anchors)
+                                    .map(|ar| resolve_anchor_coord(ar, &f.side, true, true)),
+                                _ => None,
+                            };
+                            let left_anchor = match &pos.left {
+                                Inset::AnchorFunction(f) => lookup_anchor(&f.target_element, default_anchor, anchors)
+                                    .map(|ar| resolve_anchor_coord(ar, &f.side, false, false)),
+                                _ => None,
+                            };
+                            let right_anchor = match &pos.right {
+                                Inset::AnchorFunction(f) => lookup_anchor(&f.target_element, default_anchor, anchors)
+                                    .map(|ar| resolve_anchor_coord(ar, &f.side, false, true)),
+                                _ => None,
+                            };
+
+                            if let (Some(t), Some(bt)) = (top_anchor, bottom_anchor) {
+                                rect.origin.y = t - parent_origin.y + pad_border_top;
+                                rect.size.height = (bt - t - pad_border_h).max(Au::zero());
+                                changed = true;
+                            } else if let Some(t) = top_anchor {
+                                rect.origin.y = t - parent_origin.y + pad_border_top;
+                                changed = true;
+                            } else if let Some(bt) = bottom_anchor {
+                                rect.origin.y = bt - cur_border_h - parent_origin.y + pad_border_top;
+                                changed = true;
+                            }
+
+                            if let (Some(l), Some(r)) = (left_anchor, right_anchor) {
+                                rect.origin.x = l - parent_origin.x + pad_border_left;
+                                rect.size.width = (r - l - pad_border_w).max(Au::zero());
+                                changed = true;
+                            } else if let Some(l) = left_anchor {
+                                rect.origin.x = l - parent_origin.x + pad_border_left;
+                                changed = true;
+                            } else if let Some(r) = right_anchor {
+                                rect.origin.x = r - cur_border_w - parent_origin.x + pad_border_left;
+                                changed = true;
+                            }
+
+                            // 3. Resolve `position-area` when `default_anchor` is specified and no explicit `anchor()` inset overrode it.
+                            if !changed && !pos.position_area.is_none() {
+                                if let Some(ar) = default_anchor.and_then(|n| anchors.get(n).copied()) {
+                                    let (first, second) = (pos.position_area.first, pos.position_area.second);
+                                    for kw in [first, second] {
+                                        match kw {
+                                            PositionAreaKeyword::Top | PositionAreaKeyword::BlockStart => {
+                                                rect.origin.y = ar.origin.y - cur_border_h - parent_origin.y + pad_border_top;
+                                                changed = true;
+                                            },
+                                            PositionAreaKeyword::Bottom | PositionAreaKeyword::BlockEnd => {
+                                                rect.origin.y = ar.origin.y + ar.size.height - parent_origin.y + pad_border_top;
+                                                changed = true;
+                                            },
+                                            PositionAreaKeyword::Left | PositionAreaKeyword::InlineStart => {
+                                                rect.origin.x = ar.origin.x - cur_border_w - parent_origin.x + pad_border_left;
+                                                changed = true;
+                                            },
+                                            PositionAreaKeyword::Right | PositionAreaKeyword::InlineEnd => {
+                                                rect.origin.x = ar.origin.x + ar.size.width - parent_origin.x + pad_border_left;
+                                                changed = true;
+                                            },
+                                            PositionAreaKeyword::Center => {
+                                                rect.origin.x = ar.origin.x + (ar.size.width - cur_border_w) / 2 - parent_origin.x + pad_border_left;
+                                                changed = true;
+                                            },
+                                            _ => {},
+                                        }
+                                    }
+                                }
+                            }
+
+                            if changed {
+                                b.base.set_rect(rect);
+                            }
+                        }
+
+                        let child_origin = parent_origin + b.content_rect().origin.to_vector();
+                        resolve_fragments(&b.children, child_origin, anchors);
+                    },
+                    crate::fragment_tree::Fragment::Positioning(p) => {
+                        let child_origin = parent_origin + p.base.rect().origin.to_vector();
+                        resolve_fragments(&p.children, child_origin, anchors);
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        resolve_fragments(&fragment_tree.root_fragments, PhysVec::zero(), &anchors);
+    }
+
+    /// Walk the current `FragmentTree`, collect every CSS size query container's laid-out
+    /// content box size, store them on `document` (replacing the previous layout's set, so
+    /// removed containers are evicted), and return the containers whose size changed.
+    fn sync_query_container_sizes(
+        &self,
+        document: ServoDangerousStyleDocument<'_>,
+    ) -> rustc_hash::FxHashSet<usize> {
+        let fragment_tree = self.fragment_tree.borrow();
+        let Some(fragment_tree) = fragment_tree.as_ref() else {
+            return Default::default();
+        };
+
+        type SizeMap = rustc_hash::FxHashMap<usize, euclid::default::Size2D<Option<Au>>>;
+
+        fn visit_fragments(fragments: &[crate::fragment_tree::Fragment], sizes: &mut SizeMap) {
+            for fragment in fragments {
+                visit_fragment(fragment, sizes);
+            }
+        }
+
+        fn visit_fragment(fragment: &crate::fragment_tree::Fragment, sizes: &mut SizeMap) {
+            match fragment {
+                crate::fragment_tree::Fragment::Box(box_frag) |
+                crate::fragment_tree::Fragment::Float(box_frag) => {
+                    if let Some(tag) = box_frag.base.tag {
+                        if tag.pseudo_element_chain.primary.is_none() &&
+                            tag.pseudo_element_chain.secondary.is_none()
+                        {
+                            let style = box_frag.style();
+                            let container_type = style.get_box().container_type;
+                            if container_type.is_size_container_type() {
+                                let content_size = box_frag.content_rect().size;
+                                let is_horizontal = style.writing_mode.is_horizontal();
+                                let size = if container_type
+                                    .intersects(style::values::computed::ContainerType::SIZE)
+                                {
+                                    euclid::default::Size2D::new(
+                                        Some(content_size.width),
+                                        Some(content_size.height),
+                                    )
+                                } else if container_type.intersects(
+                                    style::values::computed::ContainerType::INLINE_SIZE,
+                                ) {
+                                    if is_horizontal {
+                                        euclid::default::Size2D::new(Some(content_size.width), None)
+                                    } else {
+                                        euclid::default::Size2D::new(
+                                            None,
+                                            Some(content_size.height),
+                                        )
+                                    }
+                                } else {
+                                    euclid::default::Size2D::new(None, None)
+                                };
+                                // Fragmented containers (e.g. split across lines/columns)
+                                // produce several fragments; keep the first one.
+                                sizes.entry(tag.node.0).or_insert(size);
+                            }
+                        }
+                    }
+                    visit_fragments(&box_frag.children, sizes);
+                },
+                crate::fragment_tree::Fragment::Positioning(pos_frag) => {
+                    visit_fragments(&pos_frag.children, sizes);
+                },
+                crate::fragment_tree::Fragment::LayoutRoot(root_frag) => {
+                    let inner = root_frag.inner();
+                    visit_fragment(&inner, sizes);
+                },
+                _ => {},
+            }
+        }
+
+        let mut sizes = SizeMap::default();
+        visit_fragments(&fragment_tree.root_fragments, &mut sizes);
+        document.replace_query_container_sizes(sizes)
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
@@ -2172,6 +2561,48 @@ impl ReflowPhases {
             },
         }
     }
+}
+
+/// Recursively walk the DOM from `root` to locate every container element whose
+/// laid-out content box size changed, mark its subtree for restyle (so `@container`
+/// rules and `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` units re-evaluate), and set
+/// `dirty_descendants` along the ancestor chain back to `root`.
+fn mark_changed_containers_for_restyle(
+    element: ServoDangerousStyleElement<'_>,
+    changed: &rustc_hash::FxHashSet<usize>,
+) -> bool {
+    let mut marked_any = false;
+    if changed.contains(&element.as_node().opaque().0) {
+        if let Some(mut data) = element.mutate_data() {
+            data.hint.insert(RestyleHint::restyle_subtree());
+        }
+        marked_any = true;
+    }
+
+    if let Some(shadow) = element.shadow_root() {
+        for child in style::dom::TShadowRoot::as_node(&shadow).dom_children() {
+            if let Some(child_el) = child.as_element() {
+                if mark_changed_containers_for_restyle(child_el, changed) {
+                    marked_any = true;
+                }
+            }
+        }
+    }
+
+    for child in element.traversal_children() {
+        if let Some(child_el) = child.as_element() {
+            if mark_changed_containers_for_restyle(child_el, changed) {
+                marked_any = true;
+            }
+        }
+    }
+
+    if marked_any {
+        unsafe {
+            element.set_dirty_descendants();
+        }
+    }
+    marked_any
 }
 
 /// Summarizes changes after flushing stylesheets on the `Stylist`.

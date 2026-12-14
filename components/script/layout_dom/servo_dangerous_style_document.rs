@@ -95,6 +95,20 @@ impl<'dom> ServoDangerousStyleDocument<'dom> {
         self.document.encoding_for_layout()
     }
 
+    /// Whether any CSS size query container has been laid out in this document.
+    pub fn has_query_containers(&self) -> bool {
+        self.document.has_query_containers_for_layout()
+    }
+
+    /// Replace this document's laid-out size query container sizes (keyed by `OpaqueNode`
+    /// address) and return the containers whose size changed, appeared, or disappeared.
+    pub fn replace_query_container_sizes(
+        &self,
+        sizes: rustc_hash::FxHashMap<usize, euclid::default::Size2D<Option<app_units::Au>>>,
+    ) -> rustc_hash::FxHashSet<usize> {
+        self.document.replace_query_container_sizes_for_layout(sizes)
+    }
+
     /// Flush the the stylesheets of all descendant shadow roots.
     pub fn flush_shadow_root_stylesheets_if_necessary(
         &self,

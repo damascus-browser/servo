@@ -404,12 +404,10 @@ impl ComputedValuesExt for ComputedValues {
         fn convert(inset: &Inset) -> LengthPercentageOrAuto<'_> {
             match inset {
                 Inset::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
-                Inset::Auto => LengthPercentageOrAuto::Auto,
-                Inset::AnchorFunction(_) => unreachable!("anchor() should be disabled"),
-                Inset::AnchorSizeFunction(_) => unreachable!("anchor-size() should be disabled"),
-                Inset::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor() and anchor-size() should be disabled")
-                },
+                Inset::Auto
+                | Inset::AnchorFunction(_)
+                | Inset::AnchorSizeFunction(_)
+                | Inset::AnchorContainingCalcFunction(_) => LengthPercentageOrAuto::Auto,
             }
         }
         let position = self.get_position();
@@ -525,10 +523,9 @@ impl ComputedValuesExt for ComputedValues {
         fn convert(inset: &Margin) -> LengthPercentageOrAuto<'_> {
             match inset {
                 Margin::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
-                Margin::Auto => LengthPercentageOrAuto::Auto,
-                Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor-size() should be disabled")
-                },
+                Margin::Auto
+                | Margin::AnchorSizeFunction(_)
+                | Margin::AnchorContainingCalcFunction(_) => LengthPercentageOrAuto::Auto,
             }
         }
         let margin = self.get_margin();

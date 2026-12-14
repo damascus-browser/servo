@@ -2,6 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
+use std::sync::Arc as StdArc;
+
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use style::logical_geometry::LogicalAxis;
@@ -14,6 +17,7 @@ use style::{Atom, Zero};
 use taffy::style_helpers::{TaffyMaxContent, TaffyMinContent};
 use taffy::{AvailableSpace, MaybeMath, RequestedAxis, RunMode};
 
+use super::stylo_taffy::SubgridInheritedTracks;
 use super::{
     SpecificTaffyGridInfo, TaffyContainer, TaffyItemBox, TaffyItemBoxInner, TaffyStyloStyle,
 };
@@ -43,6 +47,225 @@ use crate::sizing::{
 use crate::style_ext::{Clamp, ContentBoxSizesAndPBM, LayoutStyle};
 
 const DUMMY_NODE_ID: taffy::NodeId = taffy::NodeId::new(u64::MAX);
+
+thread_local! {
+    static SUBGRID_PARENT_STACK: RefCell<Vec<StdArc<SubgridInheritedTracks>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct SubgridScopeGuard;
+
+impl SubgridScopeGuard {
+    fn push(tracks: StdArc<SubgridInheritedTracks>) -> Self {
+        SUBGRID_PARENT_STACK.with(|stack| stack.borrow_mut().push(tracks));
+        Self
+    }
+}
+
+impl Drop for SubgridScopeGuard {
+    fn drop(&mut self) {
+        SUBGRID_PARENT_STACK.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn current_subgrid_tracks() -> Option<StdArc<SubgridInheritedTracks>> {
+    SUBGRID_PARENT_STACK.with(|stack| stack.borrow().last().cloned())
+}
+
+fn expand_parent_track_list(
+    component: &style::values::generics::grid::GenericGridTemplateComponent<
+        style::values::computed::LengthPercentage,
+        i32,
+    >,
+    inherited: Option<&[style::values::generics::grid::TrackListValue<
+        style::values::computed::LengthPercentage,
+        i32,
+    >]>,
+) -> Option<
+    Vec<
+        style::values::generics::grid::TrackListValue<
+            style::values::computed::LengthPercentage,
+            i32,
+        >,
+    >,
+> {
+    match component {
+        style::values::generics::grid::GenericGridTemplateComponent::TrackList(list) => {
+            let mut out = Vec::new();
+            for item in list.values.iter() {
+                match item {
+                    style::values::generics::grid::TrackListValue::TrackSize(size) => {
+                        out.push(
+                            style::values::generics::grid::TrackListValue::TrackSize(size.clone()),
+                        );
+                    },
+                    style::values::generics::grid::TrackListValue::TrackRepeat(repeat) => {
+                        if let style::values::generics::grid::RepeatCount::Number(n) = repeat.count
+                        {
+                            let count = (n.max(0) as usize).min(256);
+                            for _ in 0..count {
+                                for s in repeat.track_sizes.iter() {
+                                    out.push(
+                                        style::values::generics::grid::TrackListValue::TrackSize(
+                                            s.clone(),
+                                        ),
+                                    );
+                                }
+                            }
+                        } else {
+                            out.push(style::values::generics::grid::TrackListValue::TrackRepeat(
+                                repeat.clone(),
+                            ));
+                        }
+                    },
+                }
+            }
+            Some(out)
+        },
+        style::values::generics::grid::GenericGridTemplateComponent::Subgrid(_) => {
+            inherited.map(|slice| slice.to_vec())
+        },
+        style::values::generics::grid::GenericGridTemplateComponent::None => None,
+    }
+}
+
+fn slice_tracks_for_item(
+    tracks: &[style::values::generics::grid::TrackListValue<
+        style::values::computed::LengthPercentage,
+        i32,
+    >],
+    start: &style::values::generics::grid::GridLine<i32>,
+    end: &style::values::generics::grid::GridLine<i32>,
+) -> Vec<
+    style::values::generics::grid::TrackListValue<style::values::computed::LengthPercentage, i32>,
+> {
+    let n = tracks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let resolve_line = |line: &style::values::generics::grid::GridLine<i32>| -> Option<usize> {
+        if line.is_span || line.line_num == 0 {
+            return None;
+        }
+        if line.line_num > 0 {
+            Some(((line.line_num - 1) as usize).min(n))
+        } else {
+            let from_end = (-line.line_num - 1) as usize;
+            Some(n.saturating_sub(from_end))
+        }
+    };
+
+    let (mut s, mut e) = match (resolve_line(start), resolve_line(end)) {
+        (Some(s), Some(e)) => (s.min(e), s.max(e)),
+        (Some(s), None) => {
+            let span = if end.is_span && end.line_num > 0 {
+                end.line_num as usize
+            } else {
+                1
+            };
+            (s, (s + span).min(n))
+        },
+        (None, Some(e)) => {
+            let span = if start.is_span && start.line_num > 0 {
+                start.line_num as usize
+            } else {
+                1
+            };
+            (e.saturating_sub(span), e)
+        },
+        (None, None) => {
+            let span = if start.is_span && start.line_num > 0 {
+                start.line_num as usize
+            } else if end.is_span && end.line_num > 0 {
+                end.line_num as usize
+            } else {
+                n
+            };
+            (0, span.min(n))
+        },
+    };
+    if s >= n {
+        s = 0;
+        e = n;
+    }
+    if e <= s {
+        e = (s + 1).min(n);
+    }
+    tracks[s..e].to_vec()
+}
+
+fn build_subgrid_tracks_for_child(
+    parent_style: &ComputedValues,
+    parent_subgrid: Option<&SubgridInheritedTracks>,
+    child_style: &ComputedValues,
+) -> Option<StdArc<SubgridInheritedTracks>> {
+    let child_pos = child_style.get_position();
+    let wants_col = matches!(
+        child_pos.grid_template_columns,
+        style::values::generics::grid::GenericGridTemplateComponent::Subgrid(_)
+    );
+    let wants_row = matches!(
+        child_pos.grid_template_rows,
+        style::values::generics::grid::GenericGridTemplateComponent::Subgrid(_)
+    );
+    if !wants_col && !wants_row {
+        return None;
+    }
+
+    let parent_pos = parent_style.get_position();
+    let columns = if wants_col {
+        expand_parent_track_list(
+            &parent_pos.grid_template_columns,
+            parent_subgrid.and_then(|s| s.columns.as_deref()),
+        )
+        .map(|tracks| {
+            slice_tracks_for_item(
+                &tracks,
+                &child_pos.grid_column_start,
+                &child_pos.grid_column_end,
+            )
+        })
+    } else {
+        None
+    };
+
+    let rows = if wants_row {
+        expand_parent_track_list(
+            &parent_pos.grid_template_rows,
+            parent_subgrid.and_then(|s| s.rows.as_deref()),
+        )
+        .map(|tracks| {
+            slice_tracks_for_item(&tracks, &child_pos.grid_row_start, &child_pos.grid_row_end)
+        })
+    } else {
+        None
+    };
+
+    let column_gap = if !matches!(
+        parent_pos.column_gap,
+        style::values::generics::length::GenericLengthPercentageOrNormal::Normal
+    ) {
+        Some(parent_pos.column_gap.clone())
+    } else {
+        parent_subgrid.and_then(|s| s.column_gap.clone())
+    };
+    let row_gap = if !matches!(
+        parent_pos.row_gap,
+        style::values::generics::length::GenericLengthPercentageOrNormal::Normal
+    ) {
+        Some(parent_pos.row_gap.clone())
+    } else {
+        parent_subgrid.and_then(|s| s.row_gap.clone())
+    };
+
+    Some(StdArc::new(SubgridInheritedTracks {
+        columns,
+        rows,
+        column_gap,
+        row_gap,
+    }))
+}
 
 fn resolve_content_size(constraint: AvailableSpace, content_sizes: ContentSizes) -> f32 {
     match constraint {
@@ -78,6 +301,7 @@ struct TaffyContainerContext<'a> {
     content_box_size_override: &'a ContainingBlock<'a>,
     style: &'a ComputedValues,
     fragment_flags: FragmentFlags,
+    subgrid_tracks: Option<StdArc<SubgridInheritedTracks>>,
     specific_layout_info: Option<SpecificLayoutInfo>,
 
     /// Temporary location for children specific info, which will be moved into child fragments
@@ -124,7 +348,11 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         Self: 'a;
 
     fn get_core_container_style(&self, _node_id: taffy::NodeId) -> Self::CoreContainerStyle<'_> {
-        TaffyStyloStyle::new(self.style, self.fragment_flags)
+        TaffyStyloStyle::with_subgrid(
+            self.style,
+            self.fragment_flags,
+            self.subgrid_tracks.clone(),
+        )
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
@@ -159,6 +387,12 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 // TODO: re-evaluate sizing constraint conversions in light of recent layout changes
                 let containing_block = self.content_box_size_override;
                 let style = independent_context.style();
+                let _subgrid_guard = build_subgrid_tracks_for_child(
+                    self.style,
+                    self.subgrid_tracks.as_deref(),
+                    style,
+                )
+                .map(SubgridScopeGuard::push);
 
                 let child_containing_block = IndefiniteContainingBlock {
                     size: IndefiniteContainingBlockSize::new(
@@ -348,7 +582,11 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         &self,
         _node_id: taffy::prelude::NodeId,
     ) -> Self::GridContainerStyle<'_> {
-        TaffyStyloStyle::new(self.style, self.fragment_flags)
+        TaffyStyloStyle::with_subgrid(
+            self.style,
+            self.fragment_flags,
+            self.subgrid_tracks.clone(),
+        )
     }
 
     fn get_grid_child_style(
@@ -415,6 +653,7 @@ impl ComputeInlineContentSizes for TaffyContainer {
             content_box_size_override: containing_block,
             style,
             fragment_flags: self.fragment_flags,
+            subgrid_tracks: current_subgrid_tracks(),
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
@@ -472,6 +711,7 @@ impl TaffyContainer {
             content_box_size_override,
             style: content_box_size_override.style,
             fragment_flags: self.fragment_flags,
+            subgrid_tracks: current_subgrid_tracks(),
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],

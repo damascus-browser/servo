@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use style::properties::ComputedValues;
 use style::values::CustomIdent;
@@ -16,11 +17,35 @@ use super::{as_clamped_i16, convert, stylo};
 use crate::fragment_tree::FragmentFlags;
 use crate::style_ext::ComputedValuesExt;
 
+/// Inherited grid tracks and gaps passed from a parent grid container down into a
+/// `grid-template-columns: subgrid` / `grid-template-rows: subgrid` child container.
+#[derive(Clone, Debug, Default)]
+pub struct SubgridInheritedTracks {
+    pub columns: Option<Vec<TrackListValue<LengthPercentage, i32>>>,
+    pub rows: Option<Vec<TrackListValue<LengthPercentage, i32>>>,
+    pub column_gap: Option<stylo::Gap>,
+    pub row_gap: Option<stylo::Gap>,
+}
+
+fn map_track_list_value(
+    track: &TrackListValue<LengthPercentage, i32>,
+) -> taffy::GenericGridTemplateComponent<Atom, RepetitionWrapper<'_>> {
+    match track {
+        stylo::TrackListValue::TrackSize(size) => {
+            taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
+        },
+        stylo::TrackListValue::TrackRepeat(repeat) => {
+            taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
+        },
+    }
+}
+
 /// A wrapper struct for anything that Deref's to a [`ComputedValues`], which
 /// implements Taffy's layout traits and can used with Taffy's layout algorithms.
 pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     pub style: T,
     pub fragment_flags: FragmentFlags,
+    pub subgrid: Option<Arc<SubgridInheritedTracks>>,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -28,6 +53,19 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
         Self {
             style,
             fragment_flags,
+            subgrid: None,
+        }
+    }
+
+    pub fn with_subgrid(
+        style: T,
+        fragment_flags: FragmentFlags,
+        subgrid: Option<Arc<SubgridInheritedTracks>>,
+    ) -> Self {
+        Self {
+            style,
+            fragment_flags,
+            subgrid,
         }
     }
 }
@@ -275,42 +313,34 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 
     #[inline]
     fn grid_template_rows(&self) -> Option<Self::TemplateTrackList<'_>> {
-        match &self.style.get_position().grid_template_rows {
+        let slice = match &self.style.get_position().grid_template_rows {
             stylo::GenericGridTemplateComponent::None => None,
-            stylo::GenericGridTemplateComponent::TrackList(list) => {
-                Some(list.values.iter().map(|track| match track {
-                    stylo::TrackListValue::TrackSize(size) => {
-                        taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
-                    },
-                    stylo::TrackListValue::TrackRepeat(repeat) => {
-                        taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
-                    },
-                }))
+            stylo::GenericGridTemplateComponent::TrackList(list) => Some(&list.values[..]),
+            stylo::GenericGridTemplateComponent::Subgrid(_) => {
+                self.subgrid.as_ref().and_then(|s| s.rows.as_deref())
             },
-
-            // TODO: Implement subgrid
-            stylo::GenericGridTemplateComponent::Subgrid(_) => None,
-        }
+        };
+        let f: fn(
+            &TrackListValue<LengthPercentage, i32>,
+        ) -> taffy::GenericGridTemplateComponent<Atom, RepetitionWrapper<'_>> =
+            map_track_list_value;
+        slice.map(|tracks| tracks.iter().map(f))
     }
 
     #[inline]
     fn grid_template_columns(&self) -> Option<Self::TemplateTrackList<'_>> {
-        match &self.style.get_position().grid_template_columns {
+        let slice = match &self.style.get_position().grid_template_columns {
             stylo::GenericGridTemplateComponent::None => None,
-            stylo::GenericGridTemplateComponent::TrackList(list) => {
-                Some(list.values.iter().map(|track| match track {
-                    stylo::TrackListValue::TrackSize(size) => {
-                        taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
-                    },
-                    stylo::TrackListValue::TrackRepeat(repeat) => {
-                        taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
-                    },
-                }))
+            stylo::GenericGridTemplateComponent::TrackList(list) => Some(&list.values[..]),
+            stylo::GenericGridTemplateComponent::Subgrid(_) => {
+                self.subgrid.as_ref().and_then(|s| s.columns.as_deref())
             },
-
-            // TODO: Implement subgrid
-            stylo::GenericGridTemplateComponent::Subgrid(_) => None,
-        }
+        };
+        let f: fn(
+            &TrackListValue<LengthPercentage, i32>,
+        ) -> taffy::GenericGridTemplateComponent<Atom, RepetitionWrapper<'_>> =
+            map_track_list_value;
+        slice.map(|tracks| tracks.iter().map(f))
     }
 
     #[inline]
@@ -392,9 +422,37 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
     #[inline]
     fn gap(&self) -> taffy::Size<taffy::LengthPercentage> {
         let position_styles = self.style.get_position();
+        let col_gap = if matches!(
+            position_styles.grid_template_columns,
+            stylo::GenericGridTemplateComponent::Subgrid(_)
+        ) && matches!(
+            position_styles.column_gap,
+            stylo::GenericLengthPercentageOrNormal::Normal
+        ) {
+            self.subgrid
+                .as_ref()
+                .and_then(|s| s.column_gap.as_ref())
+                .unwrap_or(&position_styles.column_gap)
+        } else {
+            &position_styles.column_gap
+        };
+        let row_gap = if matches!(
+            position_styles.grid_template_rows,
+            stylo::GenericGridTemplateComponent::Subgrid(_)
+        ) && matches!(
+            position_styles.row_gap,
+            stylo::GenericLengthPercentageOrNormal::Normal
+        ) {
+            self.subgrid
+                .as_ref()
+                .and_then(|s| s.row_gap.as_ref())
+                .unwrap_or(&position_styles.row_gap)
+        } else {
+            &position_styles.row_gap
+        };
         taffy::Size {
-            width: convert::gap(&position_styles.column_gap),
-            height: convert::gap(&position_styles.row_gap),
+            width: convert::gap(col_gap),
+            height: convert::gap(row_gap),
         }
     }
 
