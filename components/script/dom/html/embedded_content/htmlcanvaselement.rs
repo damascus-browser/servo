@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use dom_struct::dom_struct;
@@ -76,7 +76,11 @@ const DEFAULT_WIDTH: u32 = 300;
 const DEFAULT_HEIGHT: u32 = 150;
 
 /// The source of a `MediaStreamTrack` created by [`HTMLCanvasElement::CaptureStream`].
-struct CanvasCaptureSource {
+///
+/// It is owned by the live tracks capturing the canvas (a track and its clones): once
+/// all of them have been stopped or collected the source is dropped, which releases
+/// the media backend stream and the last captured frame.
+pub(crate) struct CanvasCaptureSource {
     /// The media backend stream the frames of the canvas are pushed into.
     input: Box<dyn VideoFrameInput>,
     /// The minimum time between two automatically captured frames, derived from
@@ -110,7 +114,7 @@ pub(crate) struct HTMLCanvasElement {
     /// <https://w3c.github.io/mediacapture-fromelement/#html-canvas-element-media-capture-extensions>.
     #[no_trace]
     #[ignore_malloc_size_of = "defined in servo-media"]
-    capture_sources: DomRefCell<Vec<CanvasCaptureSource>>,
+    capture_sources: DomRefCell<Vec<Weak<CanvasCaptureSource>>>,
 }
 
 impl HTMLCanvasElement {
@@ -439,12 +443,17 @@ impl HTMLCanvasElement {
     /// capturing it. Unless `force` is set, this only captures a frame for the tracks
     /// which are being consumed and whose frame rate allows a new frame.
     pub(crate) fn capture_frame_for_streams(&self, force: bool) {
-        let sources = self.capture_sources.borrow();
+        let sources: Vec<Rc<CanvasCaptureSource>> = {
+            let mut sources = self.capture_sources.borrow_mut();
+            // Forget the sources whose tracks are all gone.
+            sources.retain(|source| source.strong_count() > 0);
+            sources.iter().filter_map(Weak::upgrade).collect()
+        };
         if sources.is_empty() {
             return;
         }
         let now = Instant::now();
-        let wanted: Vec<&CanvasCaptureSource> = sources
+        let wanted: Vec<&Rc<CanvasCaptureSource>> = sources
             .iter()
             .filter(|source| {
                 if force {
@@ -801,7 +810,6 @@ impl HTMLCanvasElementMethods<crate::DomTypeHolder> for HTMLCanvasElement {
             return Ok(stream);
         };
         let track = MediaStreamTrack::new(cx, &global, id, MediaStreamType::Video);
-        track.set_canvas_source(self);
         stream.AddTrack(&track);
 
         // A new frame is captured each time the content of the canvas changes, at most
@@ -816,11 +824,15 @@ impl HTMLCanvasElementMethods<crate::DomTypeHolder> for HTMLCanvasElement {
             },
             Some(_) => None,
         };
-        self.capture_sources.borrow_mut().push(CanvasCaptureSource {
+        let source = Rc::new(CanvasCaptureSource {
             input,
             min_interval,
             last_capture: Cell::new(None),
         });
+        self.capture_sources
+            .borrow_mut()
+            .push(Rc::downgrade(&source));
+        track.set_canvas_source(self, source);
         // The stream starts with the content the canvas has right now.
         self.capture_frame_for_streams(true);
         Ok(stream)

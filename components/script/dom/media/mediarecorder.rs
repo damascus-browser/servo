@@ -235,12 +235,29 @@ impl MediaRecorder {
     ///
     /// > If all recorded tracks become ended, then stop gathering data, and queue a
     /// > task, using the DOM manipulation task source, that runs the following steps:
-    pub(crate) fn recorded_track_ended(&self) {
-        if self.state.get() == RecordingState::Inactive ||
-            self.recorded_tracks
-                .borrow()
-                .iter()
-                .any(|track| !track.is_ended())
+    pub(crate) fn recorded_track_ended(&self, ended: &MediaStreamTrack) {
+        if self.state.get() == RecordingState::Inactive {
+            return;
+        }
+        // An ended track produces no more data: keep whatever its source still
+        // produces out of the recording, unless another live track which is being
+        // recorded (a clone) shares that source.
+        let id = ended.id();
+        let source_still_recorded = self
+            .recorded_tracks
+            .borrow()
+            .iter()
+            .any(|track| !track.is_ended() && track.id() == id);
+        if !source_still_recorded {
+            if let Some(recorder) = self.recorder.borrow().as_ref() {
+                recorder.end_track(&id);
+            }
+        }
+        if self
+            .recorded_tracks
+            .borrow()
+            .iter()
+            .any(|track| !track.is_ended())
         {
             return;
         }

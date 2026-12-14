@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use script_bindings::cell::DomRefCell;
@@ -18,7 +19,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
+use crate::dom::html::htmlcanvaselement::{CanvasCaptureSource, HTMLCanvasElement};
 use crate::dom::media::mediarecorder::MediaRecorder;
 
 #[dom_struct]
@@ -31,6 +32,12 @@ pub(crate) struct MediaStreamTrack {
     /// The canvas whose content this track captures, if it was created by
     /// [`HTMLCanvasElement::CaptureStream`].
     canvas: MutNullableDom<HTMLCanvasElement>,
+    /// The source feeding the content of `canvas` to the media backend. It is shared
+    /// with the clones of this track and released when the last of them is stopped
+    /// or collected.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Rc"]
+    canvas_source: DomRefCell<Option<Rc<CanvasCaptureSource>>>,
     /// Whether the track has ended, see
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-readystate>.
     ended: Cell<bool>,
@@ -46,6 +53,7 @@ impl MediaStreamTrack {
             id,
             ty,
             canvas: Default::default(),
+            canvas_source: DomRefCell::new(None),
             ended: Cell::new(false),
             active_recorders: DomRefCell::new(vec![]),
         }
@@ -89,8 +97,13 @@ impl MediaStreamTrack {
             .retain(|other| *other != recorder);
     }
 
-    pub(crate) fn set_canvas_source(&self, canvas: &HTMLCanvasElement) {
+    pub(crate) fn set_canvas_source(
+        &self,
+        canvas: &HTMLCanvasElement,
+        source: Rc<CanvasCaptureSource>,
+    ) {
         self.canvas.set(Some(canvas));
+        *self.canvas_source.borrow_mut() = Some(source);
     }
 
     /// Ask the source of this track for a frame showing its current content, so that
@@ -129,6 +142,7 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
     fn Clone(&self, cx: &mut js::context::JSContext) -> DomRoot<MediaStreamTrack> {
         let track = MediaStreamTrack::new(cx, &self.global(), self.id, self.ty);
         track.canvas.set(self.canvas.get().as_deref());
+        *track.canvas_source.borrow_mut() = self.canvas_source.borrow().clone();
         // "set trackClone's [[ReadyState]] to track's [[ReadyState]] value"
         track.ended.set(self.ended.get());
         track
@@ -143,9 +157,13 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
         // Step 4. Set track's [[ReadyState]] to "ended". No `ended` event is fired
         // when a track is ended by stop().
         self.ended.set(true);
-        // An ended track is no longer a consumer of its source.
+        // Step 3. Notify track's source that track is ended. A source with no live
+        // track left is stopped: the canvas is not captured anymore and the media
+        // backend stream is released.
         self.canvas.set(None);
+        self.canvas_source.borrow_mut().take();
         // <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-start>
+        // An ended track produces nothing more for the recordings it is part of, and
         // "If all recorded tracks become ended, then stop gathering data [...]"
         let recorders: Vec<DomRoot<MediaRecorder>> = self
             .active_recorders
@@ -154,7 +172,7 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
             .map(|recorder| DomRoot::from_ref(&**recorder))
             .collect();
         for recorder in recorders {
-            recorder.recorded_track_ended();
+            recorder.recorded_track_ended(self);
         }
     }
 }
