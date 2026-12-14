@@ -17,6 +17,7 @@ use script_bindings::root::Dom;
 use script_bindings::str::DOMString;
 use style::parser::Parse;
 use style::stylesheets::CssRuleType;
+use style::values::computed::{AnimationDirection, AnimationFillMode};
 use style::values::generics::easing::TimingKeyword;
 use style::values::specified::TimingFunction;
 use style_traits::{ParsingMode, ToCss};
@@ -34,6 +35,18 @@ pub(crate) struct AnimationEffect {
     window: Dom<Window>,
 
     specified_timing_properties: DomRefCell<SpecifiedTimingProperties>,
+}
+
+/// The part of the timing of an [`AnimationEffect`] that applies to an animation on a
+/// progress timeline.
+pub(crate) struct ProgressTimelineEffectTiming {
+    pub(crate) fill_mode: AnimationFillMode,
+    pub(crate) direction: AnimationDirection,
+    pub(crate) iteration_count: f64,
+    /// The iteration duration in seconds, or `None` for `auto`.
+    pub(crate) duration: Option<f64>,
+    /// The start delay in seconds.
+    pub(crate) delay: f64,
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -88,6 +101,33 @@ impl AnimationEffect {
 
     pub(crate) fn window(&self) -> &Window {
         &self.window
+    }
+
+    /// The specified timing of this effect in the form that the style system uses for
+    /// an animation on a progress timeline, with times in seconds.
+    pub(crate) fn timing_for_progress_timeline(&self) -> ProgressTimelineEffectTiming {
+        let timing = self.specified_timing_properties.borrow();
+        ProgressTimelineEffectTiming {
+            // > auto: The fill mode is `none` [for keyframe effects].
+            fill_mode: match timing.fill_mode {
+                FillMode::None | FillMode::Auto => AnimationFillMode::None,
+                FillMode::Forwards => AnimationFillMode::Forwards,
+                FillMode::Backwards => AnimationFillMode::Backwards,
+                FillMode::Both => AnimationFillMode::Both,
+            },
+            direction: match timing.playback_direction {
+                PlaybackDirection::Normal => AnimationDirection::Normal,
+                PlaybackDirection::Reverse => AnimationDirection::Reverse,
+                PlaybackDirection::Alternate => AnimationDirection::Alternate,
+                PlaybackDirection::Alternate_reverse => AnimationDirection::AlternateReverse,
+            },
+            iteration_count: timing.iteration_count,
+            duration: match timing.iteration_duration {
+                IterationDurationOrAuto::Auto => None,
+                IterationDurationOrAuto::Duration(milliseconds) => Some(milliseconds / 1000.),
+            },
+            delay: *timing.start_delay / 1000.,
+        }
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#update-the-timing-properties-of-an-animation-effect>

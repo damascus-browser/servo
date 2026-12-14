@@ -21,6 +21,9 @@ use js::rust::{
 };
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
+use script_bindings::codegen::GenericBindings::AnimationEffectBinding::{
+    FillMode, OptionalEffectTiming, PlaybackDirection,
+};
 use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
     BaseKeyframe, CompositeOperationOrAuto,
 };
@@ -30,19 +33,23 @@ use script_bindings::conversions::StringificationBehavior;
 use script_bindings::error::{Error, Fallible};
 use script_bindings::inheritance::Castable;
 use script_bindings::js::{
-    GetPropertyKeys, JS_DefineProperty, JS_IdToValue, JS_NewObject, PropertyFlags,
+    GetPropertyKeys, JS_DefineProperty, JS_GetProperty, JS_IdToValue, JS_NewObject, PropertyFlags,
 };
 use script_bindings::num::Finite;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
-use style::parser::ParserContext;
+use style::animation::{PendingScriptAnimation, ScriptKeyframe};
+use style::parser::{Parse, ParserContext};
 use style::properties::generated::PropertyDeclaration;
 use style::properties::{
     Importance, LonghandId, NonCustomPropertyId, PropertyDeclarationBlock, PropertyId,
     SourcePropertyDeclaration,
 };
 use style::stylesheets::CssRuleType;
+use style::values::computed::{AnimationComposition, TimingFunction as ComputedTimingFunction};
+use style::values::generics::easing::TimingKeyword;
+use style::values::specified::TimingFunction;
 use style_traits::{CssWriter, ParsingMode, ToCss};
 
 use crate::css::css::parser_context_for_document;
@@ -51,6 +58,7 @@ use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
     BaseComputedKeyframe, KeyframeEffectMethods,
 };
+use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::element::Element;
 use crate::dom::window::Window;
@@ -94,6 +102,108 @@ impl KeyframeEffect {
     }
 }
 
+impl KeyframeEffect {
+    /// <https://drafts.csswg.org/web-animations-1/#effect-target-target-element>
+    pub(crate) fn target(&self) -> Option<DomRoot<Element>> {
+        self.target_element.get()
+    }
+
+    /// Describe this effect to the style system, which computes its keyframes against the
+    /// style of the target element and applies them according to the progress of a scroll
+    /// or view progress timeline.
+    pub(crate) fn pending_script_animation(&self, id: u64) -> PendingScriptAnimation {
+        let effect = self.upcast::<AnimationEffect>();
+        let document = effect.window().Document();
+        let keyframes = self.keyframes.borrow();
+
+        // <https://drafts.csswg.org/web-animations-1/#compute-missing-keyframe-offsets>
+        let mut offsets: Vec<Option<f64>> = keyframes
+            .iter()
+            .map(|keyframe| keyframe.offset.map(|offset| offset.clamp(0., 1.)))
+            .collect();
+        let keyframe_count = offsets.len();
+        // > 2. If keyframes contains more than one keyframe and the computed keyframe
+        // > offset of the first keyframe in keyframes is null, set the computed keyframe
+        // > offset of the first keyframe to 0.
+        if keyframe_count > 1 && offsets[0].is_none() {
+            offsets[0] = Some(0.);
+        }
+        // > 3. If the computed keyframe offset of the last keyframe in keyframes is null,
+        // > set its computed keyframe offset to 1.
+        if let Some(last) = offsets.last_mut() {
+            last.get_or_insert(1.);
+        }
+        // > 4. For each pair of keyframes A and B where all keyframes between A and B have
+        // > a null computed keyframe offset, calculate the computed keyframe offset of
+        // > each keyframe between A and B [by spacing them evenly].
+        let mut previous_resolved = 0;
+        for index in 1..keyframe_count {
+            let Some(end_offset) = offsets[index] else {
+                continue;
+            };
+            let start_offset = offsets[previous_resolved].unwrap_or(0.);
+            let gap = index - previous_resolved;
+            for (step, offset) in offsets[previous_resolved + 1..index].iter_mut().enumerate() {
+                *offset = Some(
+                    start_offset + (end_offset - start_offset) * (step + 1) as f64 / gap as f64,
+                );
+            }
+            previous_resolved = index;
+        }
+
+        let urlextradata = document.url().into_url().into();
+        let parser_context = parser_context_for_document(
+            &document,
+            CssRuleType::Style,
+            ParsingMode::DEFAULT,
+            &urlextradata,
+        );
+        let mut script_keyframes: Vec<ScriptKeyframe> = keyframes
+            .iter()
+            .zip(offsets)
+            .map(|(keyframe, offset)| {
+                let mut declarations = PropertyDeclarationBlock::new();
+                for declaration in keyframe.declarations.iter() {
+                    for property_declaration in declaration.block.normal_declaration_iter() {
+                        declarations.push(property_declaration.clone(), Importance::Normal);
+                    }
+                }
+                let easing = keyframe.easing_function.str();
+                let mut parser = Parser::new(&easing);
+                let timing_function = TimingFunction::parse(&parser_context, &mut parser)
+                    .map(|timing_function| timing_function.to_computed_value_without_context())
+                    .unwrap_or(ComputedTimingFunction::Keyword(TimingKeyword::Linear));
+                ScriptKeyframe {
+                    offset: offset.unwrap_or(1.),
+                    declarations,
+                    timing_function,
+                    composition: match keyframe.composite {
+                        CompositeOperationOrAuto::Replace => Some(AnimationComposition::Replace),
+                        CompositeOperationOrAuto::Add => Some(AnimationComposition::Add),
+                        CompositeOperationOrAuto::Accumulate => {
+                            Some(AnimationComposition::Accumulate)
+                        },
+                        CompositeOperationOrAuto::Auto => None,
+                    },
+                }
+            })
+            .collect();
+        script_keyframes.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+
+        let timing = effect.timing_for_progress_timeline();
+        PendingScriptAnimation {
+            id,
+            keyframes: script_keyframes,
+            fill_mode: timing.fill_mode,
+            direction: timing.direction,
+            iteration_count: timing.iteration_count,
+            duration: timing.duration,
+            delay: timing.delay,
+            composition: AnimationComposition::Replace,
+        }
+    }
+}
+
 impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-keyframeeffect>
     fn Constructor(
@@ -102,7 +212,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         _: Option<HandleObject>,
         target: Option<&Element>,
         keyframes: *mut JSObject,
-        _options: UnrestrictedDoubleOrKeyframeEffectOptions,
+        options: UnrestrictedDoubleOrKeyframeEffectOptions,
     ) -> DomRoot<KeyframeEffect> {
         // Step 1. Create a new KeyframeEffect object, effect.
         let effect = KeyframeEffect::new(cx, window);
@@ -113,12 +223,55 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         // TODO: Step 3. Set the target pseudo-selector to the result corresponding to
         // the first matching condition below:
 
-        // TODO: Step 4. Let timing input be the result corresponding to the first matching
+        // Step 4. Let timing input be the result corresponding to the first matching
         // condition below:
+        // > If options is a KeyframeEffectOptions object, let timing input be options.
+        // > Otherwise (if options is a double), let timing input be a new EffectTiming
+        // > object with all members set to their default values and duration set to options.
+        let timing_input = match &options {
+            UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(duration) => {
+                OptionalEffectTiming {
+                    delay: Some(Finite::wrap(0.)),
+                    direction: Some(PlaybackDirection::Normal),
+                    duration: Some(UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)),
+                    easing: None,
+                    endDelay: Some(Finite::wrap(0.)),
+                    fill: Some(FillMode::Auto),
+                    iterationStart: Some(Finite::wrap(0.)),
+                    iterations: Some(1.),
+                }
+            },
+            UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
+                let timing = &options.parent;
+                OptionalEffectTiming {
+                    delay: Some(timing.delay),
+                    direction: Some(timing.direction),
+                    duration: Some(match &timing.duration {
+                        UnrestrictedDoubleOrString::UnrestrictedDouble(duration) => {
+                            UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)
+                        },
+                        UnrestrictedDoubleOrString::String(string) => {
+                            UnrestrictedDoubleOrString::String(string.clone())
+                        },
+                    }),
+                    easing: Some(timing.easing.clone()),
+                    endDelay: Some(timing.endDelay),
+                    fill: Some(timing.fill),
+                    iterationStart: Some(timing.iterationStart),
+                    iterations: Some(timing.iterations),
+                }
+            },
+        };
 
         // Step 5. Call the procedure to update the timing properties of an animation effect of
         // effect from timing input.
         // If that procedure causes an exception to be thrown, propagate the exception and abort this procedure.
+        //
+        // TODO: The exception is not propagated yet, which leaves the timing of the effect
+        // at its default values when the input is invalid.
+        let _ = effect
+            .upcast::<AnimationEffect>()
+            .update_the_timing_properties(&timing_input);
 
         // TODO: Step 6. If options is a KeyframeEffectOptions object, assign the composite property of effect
         // to the corresponding value from options.
@@ -265,6 +418,7 @@ fn process_a_keyframes_argument(
     // Step 3. Let method be the result of GetMethod(object, @@iterator).
     // Step 4. Check the completion record of method.
     // Step 5. Perform the steps corresponding to the first matching condition below:
+    let keyframes_object = keyframes;
     rooted!(&in(cx) let iterable = ObjectValue(keyframes));
     let mut keyframes = Vec::new();
     let result = for_of(cx, iterable.handle(), |cx, iterator_element| {
@@ -293,12 +447,225 @@ fn process_a_keyframes_argument(
     match result {
         Ok(()) => Ok(keyframes),
         Err(ForOfIterationFailure::ValueIsNotIterable) => {
-            // TODO: Step 5, Otherwise:
-            Err(Error::Operation(None))
+            // Step 5, Otherwise:
+            rooted!(&in(cx) let object = keyframes_object);
+            process_a_property_indexed_keyframe(cx, document, object.handle())
         },
         Err(ForOfIterationFailure::JSFailed) => Err(Error::JSFailed),
         Err(ForOfIterationFailure::Other(error)) => Err(error),
     }
+}
+
+/// The steps of <https://drafts.csswg.org/web-animations-1/#process-a-keyframes-argument>
+/// for an object that is not iterable, which is a "property-indexed keyframe": each of its
+/// properties holds the list of the values that the property takes over the keyframes,
+/// as in `{ opacity: [0, 1], transform: ["none", "scale(2)"] }`.
+///
+/// The `composite` member is not supported: all keyframes use the composite operation of
+/// the effect.
+#[expect(unsafe_code)]
+fn process_a_property_indexed_keyframe(
+    cx: &mut JSContext,
+    document: &Document,
+    object: HandleObject,
+) -> Fallible<Vec<Keyframe>> {
+    fn conversion_result<T>(
+        result: Result<ConversionResult<T>, ()>,
+        what: &'static std::ffi::CStr,
+    ) -> Fallible<T> {
+        match result {
+            Ok(ConversionResult::Success(value)) => Ok(value),
+            Ok(ConversionResult::Failure(_)) => Err(Error::Type(what.to_owned())),
+            Err(()) => Err(Error::JSFailed),
+        }
+    }
+
+    let urlextradata = document.url().into_url().into();
+    let mut parser_context = parser_context_for_document(
+        document,
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &urlextradata,
+    );
+
+    // > 1. Let property-indexed keyframe be the result of running the procedure to
+    // > process a keyframe-like object passing object as the keyframe input and with the
+    // > allow lists flag set to true.
+    let mut ids = IdVector::new(cx);
+    if !GetPropertyKeys(cx, object, JSITER_OWNONLY, ids.handle_mut()) {
+        return Ok(Vec::new());
+    }
+
+    // > 2. For each member, m, in property-indexed keyframe, perform the following steps:
+    // >   1. Let property name be the key for m.
+    // >   2. If property name is "composite", or "easing", or "offset", skip the
+    // >      remaining steps in this loop and continue from the next member.
+    // >   3. Let property values be the value for m.
+    // >   4. Let property keyframes be an empty sequence of keyframes.
+    // >   5. For each value, v, in property values: let k be a new keyframe with a null
+    // >      keyframe offset; add the property-value pair, property name → v, to k;
+    // >      append k to property keyframes.
+    // >   6. Apply the procedure to compute missing keyframe offsets to property keyframes.
+    // >   7. Add keyframes in property keyframes to processed keyframes.
+    // > 3. Sort processed keyframes by the computed keyframe offset of each keyframe in
+    // >    increasing order.
+    // > 4. Merge adjacent keyframes in processed keyframes when they have equal computed
+    // >    keyframe offsets.
+    //
+    // This keeps the merged keyframes sorted by their computed offset as it goes.
+    let mut processed_keyframes: Vec<(f64, Keyframe)> = Vec::new();
+    for id in ids.iter() {
+        rooted!(&in(cx) let id = *id);
+        if !id.is_string() {
+            continue;
+        }
+        rooted!(&in(cx) let mut key_value = UndefinedValue());
+        if !JS_IdToValue(cx, id.handle().get(), key_value.handle_mut()) {
+            continue;
+        }
+        rooted!(&in(cx) let js_string = key_value.to_string());
+        let Some(js_string) = NonNull::new(js_string.get()) else {
+            continue;
+        };
+        let property_name = unsafe { jsstr_to_string(cx, js_string) };
+        let Some(property_id) = lookup_css_property_by_idl_attribute_name(&property_name) else {
+            continue;
+        };
+
+        rooted!(&in(cx) let mut raw_value = UndefinedValue());
+        if !unsafe {
+            JS_GetPropertyById(
+                cx.raw_cx(),
+                object.into_handle(),
+                id.handle().into_handle(),
+                raw_value.handle_mut().into_handle_mut(),
+            )
+        } {
+            return Err(Error::JSFailed);
+        }
+        // > If allow lists is true, let property values be the result of converting raw
+        // > value to IDL type (DOMString or sequence<DOMString>).
+        let property_values = if raw_value.is_object() {
+            conversion_result(
+                Vec::<DOMString>::from_jsval(
+                    cx,
+                    raw_value.handle(),
+                    StringificationBehavior::Default,
+                ),
+                c"The values of a property of a keyframe must be strings",
+            )?
+        } else {
+            vec![conversion_result(
+                DOMString::from_jsval(cx, raw_value.handle(), StringificationBehavior::Default),
+                c"The value of a property of a keyframe must be a string",
+            )?]
+        };
+
+        let value_count = property_values.len();
+        for (index, property_value) in property_values.iter().enumerate() {
+            // <https://drafts.csswg.org/web-animations-1/#compute-missing-keyframe-offsets>
+            let computed_offset = if value_count == 1 {
+                1.
+            } else {
+                index as f64 / (value_count - 1) as f64
+            };
+            let position = match processed_keyframes
+                .binary_search_by(|(offset, _)| offset.total_cmp(&computed_offset))
+            {
+                Ok(position) => position,
+                Err(position) => {
+                    processed_keyframes.insert(
+                        position,
+                        (
+                            computed_offset,
+                            Keyframe {
+                                offset: None,
+                                easing_function: DOMString::from("linear"),
+                                composite: CompositeOperationOrAuto::Auto,
+                                declarations: Vec::new(),
+                            },
+                        ),
+                    );
+                    position
+                },
+            };
+            if let Some(declaration) = parse_single_property_declaration(
+                property_id,
+                &property_value.str(),
+                &mut parser_context,
+            ) {
+                processed_keyframes[position]
+                    .1
+                    .declarations
+                    .push(declaration);
+            }
+        }
+    }
+    let mut processed_keyframes: Vec<Keyframe> = processed_keyframes
+        .into_iter()
+        .map(|(_, keyframe)| keyframe)
+        .collect();
+
+    // > 5. Let offsets be a sequence of nullable double values assigned based on the type
+    // >    of the "offset" member of the property-indexed keyframe.
+    // > 6. Assign each value in offsets to the keyframe offset of the keyframe with
+    // >    corresponding position in processed keyframes until the end of either sequence
+    // >    is reached.
+    rooted!(&in(cx) let mut member = UndefinedValue());
+    if !JS_GetProperty(cx, object, c"offset", member.handle_mut()) {
+        return Err(Error::JSFailed);
+    }
+    let offsets = if member.is_undefined() {
+        Vec::new()
+    } else if member.is_object() {
+        conversion_result(
+            Vec::<Option<Finite<f64>>>::from_jsval(cx, member.handle(), ()),
+            c"The offsets of keyframes must be finite numbers or null",
+        )?
+    } else {
+        vec![conversion_result(
+            Option::<Finite<f64>>::from_jsval(cx, member.handle(), ()),
+            c"The offset of a keyframe must be a finite number or null",
+        )?]
+    };
+    for (keyframe, offset) in processed_keyframes.iter_mut().zip(offsets) {
+        keyframe.offset = offset;
+    }
+
+    // > 7. Let easings be a sequence of DOMString values assigned based on the type of
+    // >    the "easing" member of the property-indexed keyframe.
+    // > 8. If easings is an empty sequence, let it be a sequence of length one containing
+    // >    the single value "linear".
+    // > 9. If easings has fewer items than processed keyframes, repeat the elements in
+    // >    easings successively starting from the beginning of the list until easings
+    // >    has as many items as processed keyframes.
+    // > 10. If easings has more items than processed keyframes, store the excess items as
+    // >     unused easings.
+    // > 11. Assign each value in easings to a property named "easing" on the keyframe
+    // >     with the corresponding position in processed keyframes.
+    if !JS_GetProperty(cx, object, c"easing", member.handle_mut()) {
+        return Err(Error::JSFailed);
+    }
+    let easings = if member.is_undefined() {
+        Vec::new()
+    } else if member.is_object() {
+        conversion_result(
+            Vec::<DOMString>::from_jsval(cx, member.handle(), StringificationBehavior::Default),
+            c"The easings of keyframes must be strings",
+        )?
+    } else {
+        vec![conversion_result(
+            DOMString::from_jsval(cx, member.handle(), StringificationBehavior::Default),
+            c"The easing of a keyframe must be a string",
+        )?]
+    };
+    if !easings.is_empty() {
+        for (keyframe, easing) in processed_keyframes.iter_mut().zip(easings.iter().cycle()) {
+            keyframe.easing_function = easing.clone();
+        }
+    }
+
+    Ok(processed_keyframes)
 }
 
 /// <https://drafts.csswg.org/web-animations-1/#keyframe>

@@ -15,7 +15,7 @@ interface Animation : EventTarget {
               attribute AnimationEffect?         effect;
               attribute AnimationTimeline?       timeline;
               attribute double?                  startTime;
-              attribute double?                  currentTime;
+              [SetterThrows] attribute CSSNumberish? currentTime;
               attribute double                   playbackRate;
   readonly attribute AnimationPlayState       playState;
   // readonly attribute AnimationReplaceState    replaceState;

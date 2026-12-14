@@ -36,6 +36,7 @@ use stylo_atoms::Atom;
 use timers::TimerId;
 
 use crate::dom::NodeFlags;
+use crate::dom::animation::Animation as DomAnimation;
 use crate::dom::animationevent::AnimationEvent;
 use crate::dom::animations::progresstimeline::ProgressTimeline;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
@@ -46,6 +47,7 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::element::Element;
 use crate::dom::event::Event;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
 use crate::dom::transitionevent::TransitionEvent;
@@ -92,6 +94,24 @@ pub(crate) struct AnimationManager {
     /// timeline. Documents without such animations skip the sampling of progress
     /// timelines entirely.
     has_progress_timeline_animations: Cell<bool>,
+
+    /// The animations that script created on a scroll or view progress timeline, whose
+    /// effects are applied by the style system like those of CSS animations.
+    script_progress_animations: DomRefCell<Vec<ScriptProgressAnimation>>,
+
+    /// The identifier for the next entry of [`Self::script_progress_animations`].
+    next_script_progress_animation_id: Cell<u64>,
+}
+
+/// An [`Animation`] created by script that is playing on a scroll or view progress
+/// timeline, together with the node that it animates.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ScriptProgressAnimation {
+    /// The `script_animation_id` of the animation in the style system.
+    id: u64,
+    animation: Dom<DomAnimation>,
+    target: Dom<Node>,
 }
 
 impl AnimationManager {
@@ -106,6 +126,8 @@ impl AnimationManager {
             timeline_value_at_last_dirty: Cell::new(0.0),
             image_callback_timer_id: Default::default(),
             has_progress_timeline_animations: Cell::new(false),
+            script_progress_animations: Default::default(),
+            next_script_progress_animation_id: Cell::new(0),
         }
     }
 
@@ -124,6 +146,162 @@ impl AnimationManager {
         self.rooted_image_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
         self.has_progress_timeline_animations.set(false);
+        for script_animation in self.script_progress_animations.borrow_mut().drain(..) {
+            script_animation
+                .animation
+                .clear_progress_timeline_registration();
+        }
+    }
+
+    /// Start applying the effect of an animation that script created on a scroll or view
+    /// progress timeline to its target. Returns the identifier to stop doing so with.
+    pub(crate) fn register_script_progress_animation(
+        &self,
+        no_gc: &NoGC,
+        animation: &DomAnimation,
+        target: &Element,
+    ) -> u64 {
+        let id = self.next_script_progress_animation_id.get();
+        self.next_script_progress_animation_id.set(id + 1);
+        let target = target.upcast::<Node>();
+        self.script_progress_animations
+            .borrow_mut()
+            .push(ScriptProgressAnimation {
+                id,
+                animation: Dom::from_ref(animation),
+                target: Dom::from_ref(target),
+            });
+        self.has_progress_timeline_animations.set(true);
+        self.queue_pending_script_animation(no_gc, id, animation, target);
+        id
+    }
+
+    /// Hand the keyframes of an animation created by script to the style system, which
+    /// computes them during the next restyle of the target.
+    fn queue_pending_script_animation(
+        &self,
+        no_gc: &NoGC,
+        id: u64,
+        animation: &DomAnimation,
+        target: &Node,
+    ) {
+        let Some(pending_animation) = animation.pending_script_animation(id) else {
+            return;
+        };
+        let opaque_node = target.to_opaque();
+        self.sets
+            .sets
+            .write()
+            .entry(AnimationSetKey::new_for_non_pseudo(opaque_node))
+            .or_default()
+            .pending_script_animations
+            .push(pending_animation);
+        // The style system only looks for animations on nodes that are marked as having
+        // animated, and the node has to stay alive while the animation set refers to it.
+        self.rooted_animation_nodes
+            .borrow_mut()
+            .entry(NoTrace(opaque_node))
+            .or_insert_with(|| Dom::from_ref(target));
+        target.set_flag(NodeFlags::HAS_EVER_ANIMATED, true);
+        target.dirty(no_gc, NodeDamage::Style);
+    }
+
+    /// Stop applying the effect of an animation that was registered with
+    /// [`Self::register_script_progress_animation`].
+    pub(crate) fn unregister_script_progress_animation(&self, no_gc: &NoGC, id: u64) {
+        let target = {
+            let mut script_animations = self.script_progress_animations.borrow_mut();
+            let Some(index) = script_animations
+                .iter()
+                .position(|script_animation| script_animation.id == id)
+            else {
+                return;
+            };
+            script_animations.swap_remove(index).target.as_rooted()
+        };
+
+        let key = AnimationSetKey::new_for_non_pseudo(target.to_opaque());
+        if let Some(set) = self.sets.sets.write().get_mut(&key) {
+            set.pending_script_animations
+                .retain(|pending_animation| pending_animation.id != id);
+            for animation in set.animations.iter_mut() {
+                if animation.script_animation_id == Some(id) {
+                    animation.state = AnimationState::Canceled;
+                }
+            }
+        }
+        target.dirty(no_gc, NodeDamage::Style);
+    }
+
+    /// Sample the timelines of the animations that script created on a scroll or view
+    /// progress timeline. Returns the nodes whose animations have a new sample.
+    fn sample_script_progress_animations(
+        &self,
+        no_gc: &NoGC,
+        changed_nodes: &mut Vec<DomRoot<Node>>,
+    ) {
+        if self.script_progress_animations.borrow().is_empty() {
+            return;
+        }
+        let script_animations: Vec<_> = self
+            .script_progress_animations
+            .borrow()
+            .iter()
+            .map(|script_animation| {
+                (
+                    script_animation.id,
+                    script_animation.animation.as_rooted(),
+                    script_animation.target.as_rooted(),
+                )
+            })
+            .collect();
+
+        for (id, animation, target) in script_animations {
+            // An animation whose target left the document is dropped, so that it does not
+            // keep the target alive. Playing it again registers it again.
+            if !target.is_connected() {
+                self.unregister_script_progress_animation(no_gc, id);
+                animation.clear_progress_timeline_registration();
+                continue;
+            }
+
+            // This queries layout, so it is done without holding the lock on the sets.
+            let sample = animation.sample_progress_timeline();
+            let key = AnimationSetKey::new_for_non_pseudo(target.to_opaque());
+            let mut needs_to_be_queued = false;
+            {
+                let mut sets = self.sets.sets.write();
+                let set = sets.get_mut(&key);
+                let is_pending = set.as_ref().is_some_and(|set| {
+                    set.pending_script_animations
+                        .iter()
+                        .any(|pending_animation| pending_animation.id == id)
+                });
+                let style_animation = set.and_then(|set| {
+                    set.animations.iter_mut().find(|animation| {
+                        animation.script_animation_id == Some(id) &&
+                            animation.state != AnimationState::Canceled
+                    })
+                });
+                match style_animation.and_then(|animation| animation.progress_timeline.as_mut()) {
+                    Some(state) if state.sample != sample => {
+                        state.sample = sample;
+                        changed_nodes.push(target.clone());
+                    },
+                    Some(_) => {},
+                    // The style system canceled the animation, which it does when the
+                    // target stops being rendered. Start it again once it is rendered.
+                    None if !is_pending => {
+                        needs_to_be_queued = target.is_being_rendered_or_delegates_rendering(None);
+                    },
+                    None => {},
+                }
+            }
+            if needs_to_be_queued {
+                self.queue_pending_script_animation(no_gc, id, &animation, &target);
+                changed_nodes.push(target);
+            }
+        }
     }
 
     /// Whether any animation of this document is driven by a scroll or view progress
@@ -166,6 +344,11 @@ impl AnimationManager {
                     let Some(state) = animation.progress_timeline.as_ref() else {
                         continue;
                     };
+                    // Animations created by script are sampled from their own timeline
+                    // objects, see `Self::sample_script_progress_animations`.
+                    if animation.script_animation_id.is_some() {
+                        continue;
+                    }
                     match animation.state {
                         AnimationState::Canceled => continue,
                         // A paused animation holds on to its current progress.
@@ -209,6 +392,7 @@ impl AnimationManager {
             .collect();
 
         let mut changed_nodes = Vec::new();
+        self.sample_script_progress_animations(no_gc, &mut changed_nodes);
         {
             let pipeline_id = window.pipeline_id();
             let mut sets = self.sets.sets.write();
@@ -413,8 +597,9 @@ impl AnimationManager {
         sets.retain(|_, state| !state.is_empty());
         let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
         self.has_progress_timeline_animations.set(
-            sets.values()
-                .any(|state| state.has_progress_timeline_animations()),
+            !self.script_progress_animations.borrow().is_empty() ||
+                sets.values()
+                    .any(|state| state.has_progress_timeline_animations()),
         );
 
         self.update_running_animations_presence(window, have_running_animations);
@@ -649,6 +834,10 @@ impl AnimationManager {
         }
 
         for animation in &set.animations {
+            // Only CSS animations dispatch animation events.
+            if animation.script_animation_id.is_some() {
+                continue;
+            }
             if animation.state == AnimationState::Canceled {
                 self.add_animation_event(
                     key,

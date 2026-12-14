@@ -5,5 +5,9 @@
 // https://drafts.csswg.org/web-animations-1/#animationtimeline
 [Exposed=Window]
 interface AnimationTimeline {
-  readonly attribute double? currentTime;
+  // <https://drafts.csswg.org/web-animations-2/#the-animationtimeline-interface>
+  // The current time of a progress-based timeline is a percentage.
+  readonly attribute CSSNumberish? currentTime;
+  [Pref="dom_scroll_driven_animations_enabled"]
+  readonly attribute CSSNumberish? duration;
 };
