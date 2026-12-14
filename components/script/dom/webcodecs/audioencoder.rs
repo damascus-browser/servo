@@ -39,7 +39,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::webcodecs::audiodata::AudioData;
 use crate::dom::webcodecs::audiodecoder::MAX_SAMPLE_RATE;
-use crate::dom::webcodecs::codec::{self, CodecCore, CodecHost, parse_audio_codec};
+use crate::dom::webcodecs::codec::{self, CodecCore, CodecHost, PendingInput, parse_audio_codec};
 use crate::dom::webcodecs::encodedaudiochunk::EncodedAudioChunk;
 use crate::dom::webcodecs::videodecoder::new_array_buffer;
 
@@ -144,9 +144,9 @@ impl AudioEncoder {
             .filter(|codec| match codec {
                 // Only the mono and stereo layouts of channel mapping family 0 are encoded.
                 AudioCodec::Opus => {
-                    config.numberOfChannels <= 2
-                        && config.sampleRate <= MAX_SAMPLE_RATE
-                        && config
+                    config.numberOfChannels <= 2 &&
+                        config.sampleRate <= MAX_SAMPLE_RATE &&
+                        config
                             .bitrate
                             .is_none_or(|bitrate| OPUS_BITRATES.contains(&bitrate))
                 },
@@ -345,14 +345,22 @@ impl AudioEncoderMethods<crate::DomTypeHolder> for AudioEncoder {
         // with data. The media resource is immutable, so that referencing it is enough.
         // Step 4. Increment [[encodeQueueSize]].
         // Step 5. Queue a control message to encode dataClone.
+        let timestamp = data.timestamp();
         codec::enqueue(
             self,
-            CodecInput::AudioData(RawAudioData {
-                sample_rate: resource.sample_rate.round() as u32,
-                channels: resource.number_of_channels,
-                samples: resource.to_interleaved_f32(),
-                timestamp: data.timestamp(),
-            }),
+            PendingInput {
+                size: resource.number_of_frames as usize *
+                    resource.number_of_channels as usize *
+                    std::mem::size_of::<f32>(),
+                create: Box::new(move || {
+                    Some(CodecInput::AudioData(RawAudioData {
+                        sample_rate: resource.sample_rate.round() as u32,
+                        channels: resource.number_of_channels,
+                        samples: resource.to_interleaved_f32(),
+                        timestamp,
+                    }))
+                }),
+            },
         );
         Ok(())
     }

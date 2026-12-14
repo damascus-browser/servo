@@ -769,6 +769,9 @@ impl GlobalScope {
             .borrow_mut()
             .drain(0..)
             .for_each(drop);
+
+        // Stop the threads and pipelines of the WebCodecs codecs of this global.
+        crate::dom::webcodecs::codec::release_codecs_of_global(self);
     }
 
     /// Update our state to un-managed,

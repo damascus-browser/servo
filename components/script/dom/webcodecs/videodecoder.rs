@@ -16,8 +16,8 @@ use script_bindings::callback::TracedCallback;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::trace::RootedTraceableBox;
 use servo_media::codec::{
-    CodecConfig, CodecInput, CodecOutput, EncodedChunk, RawColorMatrix, RawVideoFormat,
-    VideoDecoderConfig as BackendVideoDecoderConfig,
+    CodecConfig, CodecInput, CodecOutput, EncodedChunk, MAX_VIDEO_DIMENSION, RawColorMatrix,
+    RawVideoFormat, VideoDecoderConfig as BackendVideoDecoderConfig,
 };
 
 use crate::dom::bindings::buffer_source::{create_buffer_source, get_buffer_source_slice};
@@ -38,7 +38,7 @@ use crate::dom::domexception::DOMException;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise};
-use crate::dom::webcodecs::codec::{self, CodecCore, CodecHost, parse_video_codec};
+use crate::dom::webcodecs::codec::{self, CodecCore, CodecHost, PendingInput, parse_video_codec};
 use crate::dom::webcodecs::encodedvideochunk::EncodedVideoChunk;
 use crate::dom::webcodecs::videocolorspace::ColorSpace;
 use crate::dom::webcodecs::videoframe::{VideoFrame, VideoFrameBuffer};
@@ -118,12 +118,21 @@ impl VideoDecoder {
             .transpose()?;
 
         // <https://w3c.github.io/webcodecs/#check-configuration-support>
-        let backend = parse_video_codec(&codec).map(|parsed| BackendVideoDecoderConfig {
-            codec: parsed.codec,
-            coded_width: config.codedWidth,
-            coded_height: config.codedHeight,
-            description: description.filter(|description| !description.is_empty()),
-        });
+        // Frames beyond a size are not decoded.
+        let has_supported_size = config
+            .codedWidth
+            .is_none_or(|width| width <= MAX_VIDEO_DIMENSION) &&
+            config
+                .codedHeight
+                .is_none_or(|height| height <= MAX_VIDEO_DIMENSION);
+        let backend = parse_video_codec(&codec)
+            .filter(|_| has_supported_size)
+            .map(|parsed| BackendVideoDecoderConfig {
+                codec: parsed.codec,
+                coded_width: config.codedWidth,
+                coded_height: config.codedHeight,
+                description: description.filter(|description| !description.is_empty()),
+            });
         Ok(ParsedConfig {
             backend,
             color_space,
@@ -184,9 +193,13 @@ impl CodecHost for VideoDecoder {
         let CodecOutput::VideoFrame(frame) = output else {
             return;
         };
-        if frame.format != RawVideoFormat::I420
-            || frame.data.len()
-                != VideoFrameBuffer::byte_length(VideoPixelFormat::I420, frame.width, frame.height)
+        if frame.format != RawVideoFormat::I420 ||
+            frame.data.len() !=
+                VideoFrameBuffer::byte_length(
+                    VideoPixelFormat::I420,
+                    frame.width,
+                    frame.height,
+                )
         {
             return;
         }
@@ -324,14 +337,21 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
         }
         // Step 3. Increment [[decodeQueueSize]].
         // Step 4. Queue a control message to decode the chunk.
+        let data = chunk.data();
+        let (key, timestamp, duration) = (chunk.is_key(), chunk.timestamp(), chunk.duration());
         codec::enqueue(
             self,
-            CodecInput::Chunk(EncodedChunk {
-                data: chunk.data().to_vec(),
-                key: chunk.is_key(),
-                timestamp: chunk.timestamp(),
-                duration: chunk.duration(),
-            }),
+            PendingInput {
+                size: data.len(),
+                create: Box::new(move || {
+                    Some(CodecInput::Chunk(EncodedChunk {
+                        data: data.to_vec(),
+                        key,
+                        timestamp,
+                        duration,
+                    }))
+                }),
+            },
         );
         Ok(())
     }

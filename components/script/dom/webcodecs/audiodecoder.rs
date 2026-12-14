@@ -35,7 +35,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::webcodecs::audiodata::{AudioBufferResource, AudioData};
-use crate::dom::webcodecs::codec::{self, CodecCore, CodecHost, parse_audio_codec};
+use crate::dom::webcodecs::codec::{self, CodecCore, CodecHost, PendingInput, parse_audio_codec};
 use crate::dom::webcodecs::encodedaudiochunk::EncodedAudioChunk;
 use crate::dom::webcodecs::videodecoder::new_array_buffer;
 
@@ -46,10 +46,10 @@ pub(crate) const MAX_SAMPLE_RATE: u32 = 384_000;
 /// with: one that uses channel mapping family 0, which is mono or stereo.
 /// <https://www.rfc-editor.org/rfc/rfc7845#section-5.1>
 fn is_supported_opus_identification_header(description: &[u8]) -> bool {
-    description.len() >= 19
-        && description.starts_with(b"OpusHead")
-        && matches!(description[9], 1 | 2)
-        && description[18] == 0
+    description.len() >= 19 &&
+        description.starts_with(b"OpusHead") &&
+        matches!(description[9], 1 | 2) &&
+        description[18] == 0
 }
 
 /// <https://w3c.github.io/webcodecs/#audiodecoder-interface>
@@ -265,14 +265,21 @@ impl AudioDecoderMethods<crate::DomTypeHolder> for AudioDecoder {
         }
         // Step 3. Increment [[decodeQueueSize]].
         // Step 4. Queue a control message to decode the chunk.
+        let data = chunk.data();
+        let (key, timestamp, duration) = (chunk.is_key(), chunk.timestamp(), chunk.duration());
         codec::enqueue(
             self,
-            CodecInput::Chunk(EncodedChunk {
-                data: chunk.data().to_vec(),
-                key: chunk.is_key(),
-                timestamp: chunk.timestamp(),
-                duration: chunk.duration(),
-            }),
+            PendingInput {
+                size: data.len(),
+                create: Box::new(move || {
+                    Some(CodecInput::Chunk(EncodedChunk {
+                        data: data.to_vec(),
+                        key,
+                        timestamp,
+                        duration,
+                    }))
+                }),
+            },
         );
         Ok(())
     }

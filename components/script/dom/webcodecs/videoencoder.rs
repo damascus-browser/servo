@@ -14,8 +14,9 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::trace::RootedTraceableBox;
 use servo_media::codec::{
-    CodecConfig, CodecInput, CodecOutput, H264Format, RawColorInfo, RawColorMatrix, RawVideoFormat,
-    RawVideoFrame, VideoCodec, VideoEncoderConfig as BackendVideoEncoderConfig,
+    CodecConfig, CodecInput, CodecOutput, H264Format, MAX_VIDEO_DIMENSION, RawColorInfo,
+    RawColorMatrix, RawVideoFormat, RawVideoFrame, VideoCodec,
+    VideoEncoderConfig as BackendVideoEncoderConfig,
 };
 
 use crate::dom::bindings::callback::ExceptionHandling;
@@ -39,13 +40,13 @@ use crate::dom::domexception::DOMException;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise};
-use crate::dom::webcodecs::codec::{self, CodecCore, CodecHost, parse_video_codec};
+use crate::dom::webcodecs::codec::{self, CodecCore, CodecHost, PendingInput, parse_video_codec};
 use crate::dom::webcodecs::encodedvideochunk::EncodedVideoChunk;
 use crate::dom::webcodecs::videodecoder::new_array_buffer;
-use crate::dom::webcodecs::videoframe::VideoFrame;
+use crate::dom::webcodecs::videoframe::{VideoFrame, VideoFrameBuffer};
 
-/// The largest width and height of the frames that the encoders are asked to produce.
-const MAX_DIMENSION: u32 = 8192;
+/// The largest bitrate, in bits per second, that the encoders are asked for.
+const MAX_BITRATE: u64 = 1_000_000_000;
 
 /// What is needed of a `VideoEncoderConfig` to describe the chunks that are encoded with it.
 #[derive(Clone)]
@@ -127,8 +128,9 @@ impl VideoEncoder {
             .scalabilityMode
             .as_ref()
             .map(|scalability_mode| scalability_mode.to_string());
-        let supported = config.width <= MAX_DIMENSION &&
-            config.height <= MAX_DIMENSION &&
+        let supported = config.width <= MAX_VIDEO_DIMENSION &&
+            config.height <= MAX_VIDEO_DIMENSION &&
+            config.bitrate.is_none_or(|bitrate| bitrate <= MAX_BITRATE) &&
             // The alpha channel can not be encoded.
             config.alpha == AlphaOption::Discard &&
             // Neither can more than one spatial or temporal layer,
@@ -390,17 +392,12 @@ impl VideoEncoderMethods<crate::DomTypeHolder> for VideoEncoder {
         // Step 5. Let frameClone hold the result of running the Clone VideoFrame algorithm
         // with frame. The media resource is immutable, so that copying the visible part of
         // it is all that is needed of the clone.
-        let Some(data) = resource.cropped(state.visible_rect) else {
-            return Err(Error::Operation(Some(
-                "Could not read the pixels of the frame".to_owned(),
-            )));
-        };
         let is_rgb = matches!(
             state.format,
-            VideoPixelFormat::RGBA
-                | VideoPixelFormat::RGBX
-                | VideoPixelFormat::BGRA
-                | VideoPixelFormat::BGRX
+            VideoPixelFormat::RGBA |
+                VideoPixelFormat::RGBX |
+                VideoPixelFormat::BGRA |
+                VideoPixelFormat::BGRX
         );
         let matrix = if is_rgb {
             Some(RawColorMatrix::Rgb)
@@ -420,19 +417,29 @@ impl VideoEncoderMethods<crate::DomTypeHolder> for VideoEncoder {
         });
         // Step 6. Increment [[encodeQueueSize]].
         // Step 7. Queue a control message to encode frameClone.
+        let key_frame = options.keyFrame;
         codec::enqueue(
             self,
-            CodecInput::VideoFrame {
-                frame: RawVideoFrame {
-                    format: raw_video_format(state.format),
-                    width: state.visible_rect.width,
-                    height: state.visible_rect.height,
-                    data,
-                    timestamp: state.timestamp,
-                    duration: state.duration,
-                    color,
-                },
-                key_frame: options.keyFrame,
+            PendingInput {
+                size: VideoFrameBuffer::byte_length(
+                    state.format,
+                    state.visible_rect.width,
+                    state.visible_rect.height,
+                ),
+                create: Box::new(move || {
+                    Some(CodecInput::VideoFrame {
+                        frame: RawVideoFrame {
+                            format: raw_video_format(state.format),
+                            width: state.visible_rect.width,
+                            height: state.visible_rect.height,
+                            data: resource.cropped(state.visible_rect)?,
+                            timestamp: state.timestamp,
+                            duration: state.duration,
+                            color,
+                        },
+                        key_frame,
+                    })
+                }),
             },
         );
         Ok(())
