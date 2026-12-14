@@ -21,6 +21,10 @@ use player::{Player, PlayerEvent, StreamType};
 use servo_base::generic_channel::GenericCallback;
 use streams::capture::MediaTrackConstraintSet;
 use streams::device_monitor::MediaDeviceMonitor;
+use streams::recorder::{
+    MediaRecorder, MediaRecorderError, MediaRecorderEventSink, MediaRecorderOptions,
+    VideoFrameInput,
+};
 use streams::registry::MediaStreamId;
 use streams::{MediaOutput, MediaSocket, MediaStreamType};
 pub use traits::*;
@@ -86,6 +90,45 @@ pub trait Backend: Send + Sync {
     fn resume(&self, _id: &ClientContextId) {}
 
     fn get_device_monitor(&self) -> Box<dyn MediaDeviceMonitor>;
+
+    /// Create a video media stream whose frames are pushed by the caller through the
+    /// returned [`VideoFrameInput`] (used by `HTMLCanvasElement.captureStream()`).
+    /// Returns `None` if the backend cannot carry application-provided frames.
+    fn create_video_frame_stream(&self) -> Option<(Box<dyn VideoFrameInput>, MediaStreamId)> {
+        None
+    }
+
+    /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-istypesupported>
+    ///
+    /// Whether the backend has a muxer and encoders able to record the given MIME type.
+    fn is_media_recorder_type_supported(&self, _mime_type: &str) -> bool {
+        false
+    }
+
+    /// Resolve the MIME type requested by content (possibly empty, possibly without a
+    /// `codecs` parameter) into the container and codecs that will actually be used to
+    /// record a stream with the given kinds of tracks. Returns `None` when unsupported.
+    fn resolve_media_recorder_mime_type(
+        &self,
+        _mime_type: &str,
+        _has_audio: bool,
+        _has_video: bool,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Start recording the given media streams. Media processing happens on backend
+    /// threads; muxed data is delivered through `sink`.
+    fn create_media_recorder(
+        &self,
+        _streams: &[MediaStreamId],
+        _options: MediaRecorderOptions,
+        _sink: Box<dyn MediaRecorderEventSink>,
+    ) -> Result<Box<dyn MediaRecorder>, MediaRecorderError> {
+        Err(MediaRecorderError::NotSupported(
+            "This media backend cannot record media streams".to_owned(),
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

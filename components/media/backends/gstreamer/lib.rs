@@ -8,12 +8,14 @@ pub mod audio_stream_reader;
 mod datachannel;
 mod device_monitor;
 pub mod media_capture;
+pub mod media_recorder;
 pub mod media_stream;
 mod media_stream_source;
 pub mod player;
 mod registry_scanner;
 mod render;
 mod source;
+pub mod video_frame_stream;
 pub mod webrtc;
 
 use std::collections::HashMap;
@@ -42,6 +44,10 @@ use servo_media_player::video::VideoFrameRenderer;
 use servo_media_player::{Player, PlayerEvent, StreamType};
 use servo_media_streams::capture::MediaTrackConstraintSet;
 use servo_media_streams::device_monitor::MediaDeviceMonitor;
+use servo_media_streams::recorder::{
+    MediaRecorder, MediaRecorderError, MediaRecorderEventSink, MediaRecorderOptions,
+    VideoFrameInput,
+};
 use servo_media_streams::registry::MediaStreamId;
 use servo_media_streams::{MediaOutput, MediaSocket, MediaStreamType};
 use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
@@ -325,6 +331,38 @@ impl Backend for GStreamerBackend {
 
     fn get_device_monitor(&self) -> Box<dyn MediaDeviceMonitor> {
         Box::new(GStreamerDeviceMonitor::new())
+    }
+
+    fn create_video_frame_stream(&self) -> Option<(Box<dyn VideoFrameInput>, MediaStreamId)> {
+        match video_frame_stream::GStreamerVideoFrameInput::create() {
+            Ok((input, id)) => Some((Box::new(input), id)),
+            Err(error) => {
+                warn!("Could not create a video frame stream: {error}");
+                None
+            },
+        }
+    }
+
+    fn is_media_recorder_type_supported(&self, mime_type: &str) -> bool {
+        media_recorder::is_type_supported(mime_type)
+    }
+
+    fn resolve_media_recorder_mime_type(
+        &self,
+        mime_type: &str,
+        has_audio: bool,
+        has_video: bool,
+    ) -> Option<String> {
+        media_recorder::resolve_mime_type(mime_type, has_audio, has_video)
+    }
+
+    fn create_media_recorder(
+        &self,
+        streams: &[MediaStreamId],
+        options: MediaRecorderOptions,
+        sink: Box<dyn MediaRecorderEventSink>,
+    ) -> Result<Box<dyn MediaRecorder>, MediaRecorderError> {
+        media_recorder::create(streams, options, sink)
     }
 }
 

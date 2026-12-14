@@ -102,6 +102,28 @@ impl GStreamerMediaStream {
         self.pipeline = Some(pipeline.clone());
     }
 
+    /// Whether this stream is currently owned by a consumer pipeline.
+    pub fn has_pipeline(&self) -> bool {
+        self.pipeline.is_some()
+    }
+
+    /// Releases this stream from the pipeline it was attached to with
+    /// [`Self::attach_to_pipeline`], so that a later consumer can attach it again.
+    /// The elements of the stream are shut down and unlinked from the consumer.
+    pub fn detach_from_pipeline(&mut self) {
+        let Some(pipeline) = self.pipeline.take() else {
+            return;
+        };
+        for element in self.elements.iter().rev() {
+            let _ = element.set_state(gstreamer::State::Null);
+        }
+        for element in &self.elements {
+            let _ = pipeline.remove(element);
+        }
+        // Removing an element from a bin unlinks all of its pads, which is what
+        // `attach_to_pipeline` expects: it links the elements of the stream again.
+    }
+
     pub fn pipeline_or_new(&mut self) -> gstreamer::Pipeline {
         match self.pipeline {
             Some(ref pipeline) => pipeline.clone(),

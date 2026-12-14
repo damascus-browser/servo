@@ -1,0 +1,907 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! GStreamer implementation of
+//! [MediaStream Recording](https://w3c.github.io/mediacapture-record/).
+//!
+//! The tracks of the recorded stream are attached to a dedicated pipeline:
+//!
+//! ```text
+//! video stream -> videoconvert -> vp8enc/vp9enc --\
+//!                                                  webmmux/matroskamux/oggmux -> appsink
+//! audio stream -> audioconvert -> audioresample -> opusenc/vorbisenc --/
+//! ```
+//!
+//! Each recording owns a thread which builds the pipeline, watches its bus, slices
+//! the muxed output into chunks and tears everything down, so that none of the
+//! media processing happens on the thread of the caller.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use data_url::mime::Mime;
+use gstreamer::prelude::*;
+use servo_media_streams::recorder::{
+    MediaRecorder, MediaRecorderBitrateMode, MediaRecorderError, MediaRecorderEvent,
+    MediaRecorderEventSink, MediaRecorderOptions,
+};
+use servo_media_streams::registry::{MediaStreamId, get_stream};
+use servo_media_streams::{MediaStream, MediaStreamType};
+
+use crate::BACKEND_BASE_TIME;
+use crate::media_stream::GStreamerMediaStream;
+
+/// How long a new recording waits for a stream which is still owned by another
+/// consumer (typically the previous recording of the same stream finishing).
+const STREAM_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a recording waits for its encoders and muxer to drain after `stop()`.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Granularity of the recording thread loop.
+const TICK: Duration = Duration::from_millis(5);
+/// How often a recording checks that somebody is still listening to it.
+const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Container {
+    WebM,
+    Matroska,
+    Ogg,
+}
+
+impl Container {
+    fn muxer(self) -> &'static str {
+        match self {
+            Container::WebM => "webmmux",
+            Container::Matroska => "matroskamux",
+            Container::Ogg => "oggmux",
+        }
+    }
+
+    fn subtype(self) -> &'static str {
+        match self {
+            Container::WebM => "webm",
+            Container::Matroska => "x-matroska",
+            Container::Ogg => "ogg",
+        }
+    }
+
+    fn supports_video(self, codec: VideoCodec) -> bool {
+        match self {
+            Container::WebM | Container::Matroska => {
+                matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9)
+            },
+            Container::Ogg => false,
+        }
+    }
+
+    fn supports_audio(self, codec: AudioCodec) -> bool {
+        match self {
+            Container::WebM | Container::Matroska | Container::Ogg => {
+                matches!(codec, AudioCodec::Opus | AudioCodec::Vorbis)
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VideoCodec {
+    Vp8,
+    Vp9,
+}
+
+impl VideoCodec {
+    fn encoder(self) -> &'static str {
+        match self {
+            VideoCodec::Vp8 => "vp8enc",
+            VideoCodec::Vp9 => "vp9enc",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            VideoCodec::Vp8 => "vp8",
+            VideoCodec::Vp9 => "vp9",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AudioCodec {
+    Opus,
+    Vorbis,
+}
+
+impl AudioCodec {
+    fn encoder(self) -> &'static str {
+        match self {
+            AudioCodec::Opus => "opusenc",
+            AudioCodec::Vorbis => "vorbisenc",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            AudioCodec::Opus => "opus",
+            AudioCodec::Vorbis => "vorbis",
+        }
+    }
+}
+
+/// A parsed `MediaRecorder` MIME type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RecordingFormat {
+    container: Container,
+    /// Whether the top-level type is `video` (as opposed to `audio`).
+    is_video_type: bool,
+    video: Option<VideoCodec>,
+    audio: Option<AudioCodec>,
+}
+
+impl RecordingFormat {
+    /// Parse a MIME type and its `codecs` parameter. Returns `None` for anything
+    /// that is not a container/codec combination this backend knows how to mux.
+    fn parse(mime_type: &str) -> Option<Self> {
+        let mime: Mime = mime_type.trim().parse().ok()?;
+        let type_ = mime.type_.to_ascii_lowercase();
+        let subtype = mime.subtype.to_ascii_lowercase();
+        let is_video_type = match type_.as_str() {
+            "video" => true,
+            "audio" => false,
+            _ => return None,
+        };
+        let container = match (is_video_type, subtype.as_str()) {
+            (_, "webm") => Container::WebM,
+            (_, "x-matroska") => Container::Matroska,
+            (false, "ogg") => Container::Ogg,
+            _ => return None,
+        };
+
+        let mut format = RecordingFormat {
+            container,
+            is_video_type,
+            video: None,
+            audio: None,
+        };
+        let Some(codecs) = mime.get_parameter("codecs") else {
+            return Some(format);
+        };
+        for codec in codecs.split(',') {
+            let codec = codec.trim().to_ascii_lowercase();
+            let video = match codec.as_str() {
+                "vp8" | "vp8.0" => Some(VideoCodec::Vp8),
+                "vp9" | "vp9.0" => Some(VideoCodec::Vp9),
+                codec if codec.starts_with("vp09.") => Some(VideoCodec::Vp9),
+                _ => None,
+            };
+            let audio = match codec.as_str() {
+                "opus" => Some(AudioCodec::Opus),
+                "vorbis" => Some(AudioCodec::Vorbis),
+                _ => None,
+            };
+            match (video, audio) {
+                (Some(video), _) => {
+                    // An audio type cannot carry video, and only one codec per kind
+                    // can be recorded.
+                    if !is_video_type || format.video.is_some() || !container.supports_video(video)
+                    {
+                        return None;
+                    }
+                    format.video = Some(video);
+                },
+                (None, Some(audio)) => {
+                    if format.audio.is_some() || !container.supports_audio(audio) {
+                        return None;
+                    }
+                    format.audio = Some(audio);
+                },
+                (None, None) => return None,
+            }
+        }
+        Some(format)
+    }
+
+    fn default_video_codec(self) -> Option<VideoCodec> {
+        (self.is_video_type && self.container.supports_video(VideoCodec::Vp8))
+            .then_some(VideoCodec::Vp8)
+    }
+
+    fn default_audio_codec(self) -> AudioCodec {
+        AudioCodec::Opus
+    }
+
+    /// Whether the muxer and every encoder this format may need are installed.
+    fn elements_available(self) -> bool {
+        if !has_element(self.container.muxer()) {
+            return false;
+        }
+        match (self.video, self.audio) {
+            (None, None) => {
+                // No codecs were requested: the defaults must be usable.
+                self.default_video_codec()
+                    .is_none_or(|codec| has_element(codec.encoder())) &&
+                    has_element(self.default_audio_codec().encoder())
+            },
+            (video, audio) => {
+                video.is_none_or(|codec| has_element(codec.encoder())) &&
+                    audio.is_none_or(|codec| has_element(codec.encoder()))
+            },
+        }
+    }
+
+    /// Choose the codecs used to record a stream with the given kinds of tracks.
+    fn resolve(mut self, has_audio: bool, has_video: bool) -> Option<Self> {
+        self.video = match (has_video, self.video) {
+            (true, None) => self.default_video_codec(),
+            (_, video) => video,
+        };
+        self.audio = match (has_audio, self.audio) {
+            (true, None) => Some(self.default_audio_codec()),
+            (_, audio) => audio,
+        };
+        if !has_element(self.container.muxer()) ||
+            self.video.is_some_and(|codec| !has_element(codec.encoder())) ||
+            self.audio.is_some_and(|codec| !has_element(codec.encoder()))
+        {
+            return None;
+        }
+        Some(self)
+    }
+
+    fn to_mime_type(self) -> String {
+        let type_ = if self.is_video_type { "video" } else { "audio" };
+        let codecs: Vec<&str> = self
+            .video
+            .map(VideoCodec::name)
+            .into_iter()
+            .chain(self.audio.map(AudioCodec::name))
+            .collect();
+        if codecs.is_empty() {
+            format!("{}/{}", type_, self.container.subtype())
+        } else {
+            format!(
+                "{}/{};codecs={}",
+                type_,
+                self.container.subtype(),
+                codecs.join(",")
+            )
+        }
+    }
+}
+
+fn has_element(name: &str) -> bool {
+    gstreamer::ElementFactory::find(name).is_some()
+}
+
+/// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-istypesupported>
+pub fn is_type_supported(mime_type: &str) -> bool {
+    // "If type is an empty string, then return true".
+    if mime_type.is_empty() {
+        return has_element(Container::WebM.muxer()) &&
+            has_element(VideoCodec::Vp8.encoder()) &&
+            has_element(AudioCodec::Opus.encoder());
+    }
+    RecordingFormat::parse(mime_type).is_some_and(RecordingFormat::elements_available)
+}
+
+pub fn resolve_mime_type(mime_type: &str, has_audio: bool, has_video: bool) -> Option<String> {
+    let format = if mime_type.is_empty() {
+        RecordingFormat {
+            container: Container::WebM,
+            // An audio-only stream is recorded as audio/webm.
+            is_video_type: has_video || !has_audio,
+            video: None,
+            audio: None,
+        }
+    } else {
+        RecordingFormat::parse(mime_type)?
+    };
+    Some(format.resolve(has_audio, has_video)?.to_mime_type())
+}
+
+enum Command {
+    Pause,
+    Resume,
+    RequestData,
+    Stop,
+}
+
+pub struct GStreamerMediaRecorder {
+    commands: Sender<Command>,
+}
+
+impl MediaRecorder for GStreamerMediaRecorder {
+    fn pause(&self) {
+        let _ = self.commands.send(Command::Pause);
+    }
+
+    fn resume(&self) {
+        let _ = self.commands.send(Command::Resume);
+    }
+
+    fn request_data(&self) {
+        let _ = self.commands.send(Command::RequestData);
+    }
+
+    fn stop(&self) {
+        let _ = self.commands.send(Command::Stop);
+    }
+}
+
+type RegisteredStream = Arc<Mutex<dyn MediaStream>>;
+
+pub fn create(
+    streams: &[MediaStreamId],
+    options: MediaRecorderOptions,
+    sink: Box<dyn MediaRecorderEventSink>,
+) -> Result<Box<dyn MediaRecorder>, MediaRecorderError> {
+    let format = RecordingFormat::parse(&options.mime_type)
+        .filter(|format| format.elements_available())
+        .ok_or_else(|| {
+            MediaRecorderError::NotSupported(format!(
+                "Unsupported recording type '{}'",
+                options.mime_type
+            ))
+        })?;
+
+    // Validate the tracks up front so that unsupported configurations are reported
+    // synchronously; the pipeline itself is built on the recording thread.
+    let mut tracks: Vec<(MediaStreamId, RegisteredStream, MediaStreamType)> = vec![];
+    for id in streams {
+        if tracks.iter().any(|(other, ..)| other == id) {
+            continue;
+        }
+        let stream = get_stream(id).ok_or_else(|| {
+            MediaRecorderError::NotSupported("The track has no media source".to_owned())
+        })?;
+        let ty = {
+            let stream = stream.lock().unwrap();
+            if stream
+                .as_any()
+                .downcast_ref::<GStreamerMediaStream>()
+                .is_none()
+            {
+                return Err(MediaRecorderError::NotSupported(
+                    "The track is not backed by a GStreamer stream".to_owned(),
+                ));
+            }
+            stream.ty()
+        };
+        let recordable = match ty {
+            MediaStreamType::Video => format.video.is_some(),
+            MediaStreamType::Audio => format.audio.is_some(),
+        };
+        if recordable {
+            tracks.push((*id, stream, ty));
+        }
+    }
+    if tracks.is_empty() {
+        return Err(MediaRecorderError::NotSupported(format!(
+            "No track can be recorded as '{}'",
+            options.mime_type
+        )));
+    }
+
+    let (commands, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("MediaRecorder".to_owned())
+        .spawn(move || {
+            let tracks = tracks
+                .into_iter()
+                .map(|(_, stream, ty)| (stream, ty))
+                .collect();
+            Recording::run(format, options, tracks, sink, receiver);
+        })
+        .map_err(|error| MediaRecorderError::Backend(error.to_string()))?;
+    Ok(Box::new(GStreamerMediaRecorder { commands }))
+}
+
+/// Tracks how much time has been spent actually recording (i.e. not paused).
+struct ActiveClock {
+    started: Instant,
+    paused_total: Duration,
+    paused_at: Option<Instant>,
+}
+
+impl ActiveClock {
+    fn elapsed(&self) -> Duration {
+        let until = self.paused_at.unwrap_or_else(Instant::now);
+        until
+            .saturating_duration_since(self.started)
+            .saturating_sub(self.paused_total)
+    }
+}
+
+#[derive(Default)]
+struct Chunk {
+    data: Vec<u8>,
+    /// Recording time at which the first byte of this chunk was produced.
+    begin: Option<Duration>,
+}
+
+/// State shared between the recording thread and the streaming threads.
+struct Shared {
+    /// Whether buffers of the recorded streams are let through to the encoders.
+    gate_open: AtomicBool,
+    /// Incremented each time recording (re)starts, so that each track maps its
+    /// timestamps onto the recording timeline again.
+    epoch: AtomicU64,
+    clock: Mutex<ActiveClock>,
+    chunk: Mutex<Chunk>,
+}
+
+/// Per-track state of the timestamp rewriting probe.
+struct TrackTimeline {
+    epoch: u64,
+    /// Offset in nanoseconds subtracted from the timestamps of the stream.
+    offset: i128,
+    last_pts: u64,
+}
+
+struct AttachedTrack {
+    stream: RegisteredStream,
+    /// The source pad of the stream and the probe installed on it.
+    probe: Option<(gstreamer::Pad, gstreamer::PadProbeId)>,
+    /// The sink pad of the first element of the encoding branch.
+    branch_sink: Option<gstreamer::Pad>,
+    /// The encoder of the track, if it is a video track.
+    video_encoder: Option<gstreamer::Element>,
+}
+
+struct Recording {
+    pipeline: gstreamer::Pipeline,
+    shared: Arc<Shared>,
+    tracks: Vec<AttachedTrack>,
+    sink: Box<dyn MediaRecorderEventSink>,
+    /// Whether the event sink is still interested in events.
+    sink_alive: bool,
+    /// Recording time of the beginning of the first chunk.
+    first_chunk_begin: Option<Duration>,
+}
+
+impl Recording {
+    fn run(
+        format: RecordingFormat,
+        options: MediaRecorderOptions,
+        tracks: Vec<(RegisteredStream, MediaStreamType)>,
+        sink: Box<dyn MediaRecorderEventSink>,
+        commands: Receiver<Command>,
+    ) {
+        let shared = Arc::new(Shared {
+            gate_open: AtomicBool::new(true),
+            epoch: AtomicU64::new(0),
+            clock: Mutex::new(ActiveClock {
+                started: Instant::now(),
+                paused_total: Duration::ZERO,
+                paused_at: None,
+            }),
+            chunk: Mutex::new(Chunk::default()),
+        });
+        let mut recording = Recording {
+            pipeline: gstreamer::Pipeline::with_name("mediarecorder"),
+            shared,
+            tracks: vec![],
+            sink,
+            sink_alive: true,
+            first_chunk_begin: None,
+        };
+
+        let error = match recording.build(format, &options, tracks) {
+            Ok(()) => {
+                recording.shared.clock.lock().unwrap().started = Instant::now();
+                match recording.pipeline.set_state(gstreamer::State::Playing) {
+                    Ok(_) => {
+                        recording.emit(MediaRecorderEvent::Started);
+                        recording.record(&options, commands)
+                    },
+                    Err(error) => Some(format!("Could not start the recording: {error}")),
+                }
+            },
+            Err(error) => Some(error),
+        };
+
+        if let Some(error) = error {
+            recording.emit(MediaRecorderEvent::Error(error));
+        }
+        // The final chunk is always reported, even when it is empty.
+        recording.flush(true);
+        recording.emit(MediaRecorderEvent::Stopped);
+        recording.teardown();
+    }
+
+    fn emit(&mut self, event: MediaRecorderEvent) {
+        if self.sink_alive {
+            self.sink_alive = self.sink.send(event);
+        }
+    }
+
+    /// Report the data gathered since the previous chunk.
+    fn flush(&mut self, even_if_empty: bool) {
+        let chunk = std::mem::take(&mut *self.shared.chunk.lock().unwrap());
+        if chunk.data.is_empty() && !even_if_empty {
+            return;
+        }
+        let begin = chunk
+            .begin
+            .unwrap_or_else(|| self.shared.clock.lock().unwrap().elapsed());
+        let first = *self.first_chunk_begin.get_or_insert(begin);
+        self.emit(MediaRecorderEvent::Data {
+            data: chunk.data,
+            timecode: begin.saturating_sub(first).as_secs_f64() * 1000.,
+        });
+    }
+
+    fn build(
+        &mut self,
+        format: RecordingFormat,
+        options: &MediaRecorderOptions,
+        tracks: Vec<(RegisteredStream, MediaStreamType)>,
+    ) -> Result<(), String> {
+        let pipeline = self.pipeline.clone();
+        // Media streams may be fed from other pipelines (through proxysink/proxysrc
+        // pairs), which all share this clock and base time.
+        let clock = gstreamer::SystemClock::obtain();
+        pipeline.set_start_time(gstreamer::ClockTime::NONE);
+        pipeline.set_base_time(*BACKEND_BASE_TIME);
+        pipeline.use_clock(Some(&clock));
+
+        let muxer = make(format.container.muxer())?;
+        if muxer.find_property("streamable").is_some() {
+            // The output is consumed progressively and can never be rewritten.
+            muxer.set_property("streamable", true);
+        }
+        let appsink = gstreamer_app::AppSink::builder().sync(false).build();
+        let shared = self.shared.clone();
+        appsink.set_callbacks(
+            gstreamer_app::AppSinkCallbacks::builder()
+                .new_sample(move |appsink| {
+                    let sample = appsink
+                        .pull_sample()
+                        .map_err(|_| gstreamer::FlowError::Eos)?;
+                    let buffer = sample.buffer().ok_or(gstreamer::FlowError::Error)?;
+                    let map = buffer
+                        .map_readable()
+                        .map_err(|_| gstreamer::FlowError::Error)?;
+                    let elapsed = shared.clock.lock().unwrap().elapsed();
+                    let mut chunk = shared.chunk.lock().unwrap();
+                    chunk.begin.get_or_insert(elapsed);
+                    chunk.data.extend_from_slice(map.as_slice());
+                    Ok(gstreamer::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        pipeline
+            .add_many([&muxer, appsink.upcast_ref()])
+            .map_err(|error| error.to_string())?;
+        muxer
+            .link(&appsink)
+            .map_err(|error| format!("Could not link the muxer: {error}"))?;
+
+        for (stream, ty) in tracks {
+            let source = self.attach_stream(&stream)?;
+            self.tracks.push(AttachedTrack {
+                stream,
+                probe: None,
+                branch_sink: None,
+                video_encoder: None,
+            });
+
+            let (elements, mux_pad_template) = match ty {
+                MediaStreamType::Video => {
+                    let codec = format.video.ok_or("No video codec")?;
+                    let convert = make("videoconvert")?;
+                    let encoder = make(codec.encoder())?;
+                    configure_video_encoder(&encoder, options);
+                    (vec![convert, encoder], "video_%u")
+                },
+                MediaStreamType::Audio => {
+                    let codec = format.audio.ok_or("No audio codec")?;
+                    let convert = make("audioconvert")?;
+                    let resample = make("audioresample")?;
+                    let encoder = make(codec.encoder())?;
+                    configure_audio_encoder(&encoder, codec, options);
+                    (vec![convert, resample, encoder], "audio_%u")
+                },
+            };
+            pipeline
+                .add_many(&elements)
+                .map_err(|error| error.to_string())?;
+            gstreamer::Element::link_many(&elements).map_err(|error| error.to_string())?;
+            source
+                .link(&elements[0])
+                .map_err(|error| format!("Could not link the stream: {error}"))?;
+            let encoder_src = elements
+                .last()
+                .and_then(|encoder| encoder.static_pad("src"))
+                .ok_or("The encoder has no source pad")?;
+            let mux_pad = muxer
+                .request_pad_simple(mux_pad_template)
+                .ok_or("The muxer cannot accept this track")?;
+            encoder_src
+                .link(&mux_pad)
+                .map_err(|error| format!("Could not link the encoder to the muxer: {error}"))?;
+
+            let source_pad = source
+                .static_pad("src")
+                .ok_or("The stream has no source pad")?;
+            let probe = self.install_probe(&source_pad);
+            let track = self.tracks.last_mut().unwrap();
+            track.probe = probe.map(|probe| (source_pad, probe));
+            track.branch_sink = elements[0].static_pad("sink");
+            if ty == MediaStreamType::Video {
+                track.video_encoder = elements.last().cloned();
+            }
+        }
+        Ok(())
+    }
+
+    /// Take ownership of a media stream for the duration of the recording and
+    /// return the element producing its raw data.
+    fn attach_stream(&self, stream: &RegisteredStream) -> Result<gstreamer::Element, String> {
+        let deadline = Instant::now() + STREAM_ACQUIRE_TIMEOUT;
+        loop {
+            {
+                let mut stream = stream.lock().unwrap();
+                let stream = stream
+                    .as_mut_any()
+                    .downcast_mut::<GStreamerMediaStream>()
+                    .ok_or("Not a GStreamer media stream")?;
+                if !stream.has_pipeline() {
+                    stream.attach_to_pipeline(&self.pipeline);
+                    return Ok(stream.src_element());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    "The track is in use by another consumer and cannot be recorded".to_owned(),
+                );
+            }
+            thread::sleep(TICK * 2);
+        }
+    }
+
+    /// Install the probe which gates the buffers of a track (while the recording is
+    /// paused or stopping) and maps their timestamps onto the recording timeline.
+    fn install_probe(&self, pad: &gstreamer::Pad) -> Option<gstreamer::PadProbeId> {
+        let shared = self.shared.clone();
+        let timeline = Mutex::new(TrackTimeline {
+            epoch: u64::MAX,
+            offset: 0,
+            last_pts: 0,
+        });
+        pad.add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+            if !shared.gate_open.load(Ordering::Acquire) {
+                return gstreamer::PadProbeReturn::Drop;
+            }
+            let Some(gstreamer::PadProbeData::Buffer(ref mut buffer)) = info.data else {
+                return gstreamer::PadProbeReturn::Ok;
+            };
+            let elapsed = shared.clock.lock().unwrap().elapsed().as_nanos() as i128;
+            let epoch = shared.epoch.load(Ordering::Acquire);
+            let mut timeline = timeline.lock().unwrap();
+            let pts = buffer
+                .pts()
+                .map_or(elapsed + timeline.offset, |pts| pts.nseconds() as i128);
+            if timeline.epoch != epoch {
+                // First buffer since the recording (re)started: it is recorded at the
+                // current recording time.
+                timeline.epoch = epoch;
+                timeline.offset = pts - elapsed;
+            }
+            let pts = (pts - timeline.offset).clamp(timeline.last_pts as i128, i64::MAX as i128);
+            timeline.last_pts = pts as u64;
+            let buffer = buffer.make_mut();
+            buffer.set_pts(gstreamer::ClockTime::from_nseconds(pts as u64));
+            buffer.set_dts(gstreamer::ClockTime::NONE);
+            gstreamer::PadProbeReturn::Ok
+        })
+    }
+
+    /// The main loop of a running recording. Returns an error message if the
+    /// recording failed.
+    fn record(
+        &mut self,
+        options: &MediaRecorderOptions,
+        commands: Receiver<Command>,
+    ) -> Option<String> {
+        let bus = self.pipeline.bus()?;
+        let timeslice = options.timeslice;
+        let mut last_slice = Duration::ZERO;
+        let mut last_key_frame_request = Duration::ZERO;
+        let mut drain_deadline: Option<Instant> = None;
+        let mut last_liveness_check = Instant::now();
+        loop {
+            let command = match commands.recv_timeout(TICK) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                // The handle was dropped without stopping the recording.
+                Err(RecvTimeoutError::Disconnected) => Some(Command::Stop),
+            };
+            let stopping = drain_deadline.is_some();
+            match command {
+                Some(Command::Pause) if !stopping => self.set_paused(true),
+                Some(Command::Resume) if !stopping => self.set_paused(false),
+                Some(Command::RequestData) if !stopping => self.flush(true),
+                Some(Command::Stop) if !stopping => {
+                    self.begin_drain();
+                    drain_deadline = Some(Instant::now() + DRAIN_TIMEOUT);
+                },
+                _ => {},
+            }
+            if last_liveness_check.elapsed() >= LIVENESS_CHECK_INTERVAL {
+                last_liveness_check = Instant::now();
+                self.sink_alive &= !self.sink.is_closed();
+            }
+            if !self.sink_alive {
+                // Nobody is listening anymore: there is no point in gathering more
+                // data, or in waiting for the pipeline to drain.
+                return None;
+            }
+
+            while let Some(message) = bus.pop() {
+                match message.view() {
+                    gstreamer::MessageView::Eos(_) => return None,
+                    gstreamer::MessageView::Error(error) => {
+                        if drain_deadline.is_some() {
+                            // Draining a recording which never received data may
+                            // fail in the muxer; whatever was produced is reported.
+                            log::debug!("MediaRecorder error while draining: {}", error.error());
+                            return None;
+                        }
+                        return Some(format!(
+                            "{} ({})",
+                            error.error(),
+                            error.debug().unwrap_or_default()
+                        ));
+                    },
+                    _ => {},
+                }
+            }
+
+            if let Some(deadline) = drain_deadline {
+                if Instant::now() >= deadline {
+                    log::warn!("MediaRecorder timed out waiting for its pipeline to drain");
+                    return None;
+                }
+                continue;
+            }
+
+            let elapsed = self.shared.clock.lock().unwrap().elapsed();
+            if let Some(interval) = options.video_key_frame_interval_duration {
+                // "the video encoder produces a keyframe on the first frame arriving
+                // after videoKeyFrameIntervalDuration milliseconds elapsed since the
+                // last key frame".
+                if elapsed.saturating_sub(last_key_frame_request) >= interval {
+                    last_key_frame_request = elapsed;
+                    self.request_key_frame();
+                }
+            }
+            if let Some(timeslice) = timeslice {
+                if elapsed.saturating_sub(last_slice) >= timeslice {
+                    last_slice = elapsed;
+                    self.flush(false);
+                }
+            }
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        {
+            let mut clock = self.shared.clock.lock().unwrap();
+            match (paused, clock.paused_at) {
+                (true, None) => {
+                    self.shared.gate_open.store(false, Ordering::Release);
+                    clock.paused_at = Some(Instant::now());
+                },
+                (false, Some(paused_at)) => {
+                    clock.paused_total += paused_at.elapsed();
+                    clock.paused_at = None;
+                    self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+                    self.shared.gate_open.store(true, Ordering::Release);
+                },
+                _ => return,
+            }
+        }
+        self.emit(if paused {
+            MediaRecorderEvent::Paused
+        } else {
+            MediaRecorderEvent::Resumed
+        });
+    }
+
+    fn request_key_frame(&self) {
+        for encoder in self.tracks.iter().filter_map(|t| t.video_encoder.as_ref()) {
+            let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+                .all_headers(false)
+                .build();
+            let _ = encoder.send_event(event);
+        }
+    }
+
+    /// Stop feeding the encoders and ask them, and the muxer, to finish.
+    fn begin_drain(&mut self) {
+        self.shared.gate_open.store(false, Ordering::Release);
+        for track in &self.tracks {
+            if let Some(ref pad) = track.branch_sink {
+                let _ = pad.send_event(gstreamer::event::Eos::new());
+            }
+        }
+    }
+
+    fn teardown(&mut self) {
+        self.shared.gate_open.store(false, Ordering::Release);
+        let _ = self.pipeline.set_state(gstreamer::State::Null);
+        for track in self.tracks.drain(..) {
+            if let Some((pad, probe)) = track.probe {
+                pad.remove_probe(probe);
+            }
+            let mut stream = track.stream.lock().unwrap();
+            if let Some(stream) = stream.as_mut_any().downcast_mut::<GStreamerMediaStream>() {
+                // Hand the stream back so that it can be consumed again.
+                stream.detach_from_pipeline();
+            }
+        }
+    }
+}
+
+fn make(name: &str) -> Result<gstreamer::Element, String> {
+    gstreamer::ElementFactory::make(name)
+        .build()
+        .map_err(|error| format!("Could not create the '{name}' element: {error}"))
+}
+
+fn configure_video_encoder(encoder: &gstreamer::Element, options: &MediaRecorderOptions) {
+    // Both vp8enc and vp9enc share the libvpx encoder properties.
+    let bitrate = options.video_bits_per_second.clamp(10_000, i32::MAX as u32) as i32;
+    let key_frame_distance = match (
+        options.video_key_frame_interval_count,
+        options.video_key_frame_interval_duration,
+    ) {
+        (Some(count), _) => count.clamp(1, i32::MAX as u32) as i32,
+        // Key frames are requested explicitly, see `Recording::request_key_frame`.
+        (None, Some(_)) => i32::MAX,
+        // Regular key frames keep the chunks of a sliced recording seekable.
+        (None, None) => 60,
+    };
+    let settings: [(&str, glib::Value); 5] = [
+        // Real-time encoding: do not buffer frames and favour speed.
+        ("deadline", 1i64.to_value()),
+        ("lag-in-frames", 0i32.to_value()),
+        ("cpu-used", 6i32.to_value()),
+        ("target-bitrate", bitrate.to_value()),
+        ("keyframe-max-dist", key_frame_distance.to_value()),
+    ];
+    for (name, value) in settings {
+        if encoder
+            .find_property(name)
+            .is_some_and(|property| property.value_type() == value.type_())
+        {
+            encoder.set_property_from_value(name, &value);
+        }
+    }
+}
+
+fn configure_audio_encoder(
+    encoder: &gstreamer::Element,
+    codec: AudioCodec,
+    options: &MediaRecorderOptions,
+) {
+    match codec {
+        AudioCodec::Opus => {
+            let bitrate = options.audio_bits_per_second.clamp(6_000, 510_000) as i32;
+            encoder.set_property("bitrate", bitrate);
+            let bitrate_type = match options.audio_bitrate_mode {
+                MediaRecorderBitrateMode::Constant => "cbr",
+                MediaRecorderBitrateMode::Variable => "vbr",
+            };
+            encoder.set_property_from_str("bitrate-type", bitrate_type);
+        },
+        AudioCodec::Vorbis => {
+            let bitrate = options.audio_bits_per_second.clamp(16_000, 250_000) as i32;
+            encoder.set_property("bitrate", bitrate);
+        },
+    }
+}
