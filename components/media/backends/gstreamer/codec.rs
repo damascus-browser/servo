@@ -10,12 +10,13 @@
 //! end-of-stream and waiting for it to reach the sink) when the codec is flushed or
 //! reconfigured.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use byte_slice_cast::*;
 use gstreamer::prelude::*;
@@ -23,17 +24,35 @@ use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use gstreamer_video::VideoFrameExt;
 use servo_media_traits::codec::{
     AudioCodec, AudioDecoderConfig, AudioEncoderConfig, CodecConfig, CodecError, CodecEvent,
-    CodecEventSink, CodecInput, CodecOutput, EncodedChunk, H264Format, MediaCodec, RawAudioData,
-    RawColorInfo, RawColorMatrix, RawVideoFormat, RawVideoFrame, VideoCodec, VideoDecoderConfig,
-    VideoEncoderConfig,
+    CodecEventSink, CodecInput, CodecOutput, EncodedChunk, H264Format, MAX_VIDEO_DIMENSION,
+    MediaCodec, RawAudioData, RawColorInfo, RawColorMatrix, RawVideoFormat, RawVideoFrame,
+    VideoCodec, VideoDecoderConfig, VideoEncoderConfig,
 };
 
 /// Added to the timestamps of the media before they are used as buffer timestamps, which can
-/// not be negative: one hour, in microseconds.
-const TIMESTAMP_OFFSET: i64 = 3_600_000_000;
+/// not be negative: one hundred years, in microseconds. Timestamps that are further than
+/// this before the first timestamp of a stream are clamped. (Buffer timestamps count
+/// nanoseconds in 64 bits, which is 584 years.)
+const TIMESTAMP_OFFSET: i64 = 100 * 365 * 24 * 3_600 * 1_000_000;
 
-/// How long to wait for a pipeline to drain.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a pipeline may go without any sign of progress, while it is waited for, before
+/// it is considered to be stuck.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often the progress of a pipeline is looked at while it is waited for.
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// The number of bytes of input that may wait in front of a codec. While more is waiting,
+/// no further input is accepted, which is what makes the users of a codec see that it is
+/// saturated.
+const MAX_QUEUED_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The name of an environment variable with a comma separated list of element names. A
+/// listed element is used in place of the elements that would otherwise be preferred to it
+/// for the same purpose. This is a testing and debugging aid, to exercise the codecs of
+/// installations that lack the preferred elements: it is read once, from the environment of
+/// the process, and nothing that web content does has an influence on it.
+const PREFERRED_ELEMENTS_VARIABLE: &str = "SERVO_WEBCODECS_ELEMENTS";
 
 /// The largest number of frames between two key frames that the encoders insert by themselves.
 const KEY_FRAME_INTERVAL: &str = "3000";
@@ -53,12 +72,30 @@ fn element_is_available(name: &'static str) -> bool {
     static AVAILABILITY: LazyLock<Mutex<HashMap<&'static str, bool>>> =
         LazyLock::new(Default::default);
     *AVAILABILITY.lock().unwrap().entry(name).or_insert_with(|| {
-        gstreamer::ElementFactory::find(name).is_some()
-            && gstreamer::ElementFactory::make(name).build().is_ok()
+        gstreamer::ElementFactory::find(name).is_some() &&
+            gstreamer::ElementFactory::make(name).build().is_ok()
     })
 }
 
 fn first_available(names: &[&'static str]) -> Option<&'static str> {
+    static PREFERRED: LazyLock<Vec<String>> = LazyLock::new(|| {
+        std::env::var(PREFERRED_ELEMENTS_VARIABLE)
+            .map(|names| {
+                names
+                    .split(',')
+                    .map(|name| name.trim().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    let is_preferred = |name: &&'static str| PREFERRED.iter().any(|preferred| preferred == name);
+    if names.iter().any(|name| is_preferred(name)) {
+        return names
+            .iter()
+            .copied()
+            .filter(is_preferred)
+            .find(|name| element_is_available(name));
+    }
     names
         .iter()
         .copied()
@@ -100,24 +137,24 @@ pub fn is_config_supported(config: &CodecConfig) -> bool {
     }
     match config {
         CodecConfig::VideoEncoder(config) => {
-            element_is_available("videoconvert")
-                && video_encoder_element(config.codec).is_some()
-                && (config.codec != VideoCodec::H264 || element_is_available("h264parse"))
+            element_is_available("videoconvert") &&
+                video_encoder_element(config.codec).is_some() &&
+                (config.codec != VideoCodec::H264 || element_is_available("h264parse"))
         },
         CodecConfig::VideoDecoder(config) => {
-            element_is_available("videoconvert")
-                && video_decoder_element(config.codec).is_some()
-                && (config.codec != VideoCodec::H264 || element_is_available("h264parse"))
+            element_is_available("videoconvert") &&
+                video_decoder_element(config.codec).is_some() &&
+                (config.codec != VideoCodec::H264 || element_is_available("h264parse"))
         },
         CodecConfig::AudioEncoder(config) => {
-            element_is_available("audioconvert")
-                && element_is_available("audioresample")
-                && audio_encoder_element(config.codec).is_some()
+            element_is_available("audioconvert") &&
+                element_is_available("audioresample") &&
+                audio_encoder_element(config.codec).is_some()
         },
         CodecConfig::AudioDecoder(config) => {
-            element_is_available("audioconvert")
-                && element_is_available("audioresample")
-                && audio_decoder_element(config.codec).is_some()
+            element_is_available("audioconvert") &&
+                element_is_available("audioresample") &&
+                audio_decoder_element(config.codec).is_some()
         },
     }
 }
@@ -130,15 +167,22 @@ enum Command {
 
 /// A [`MediaCodec`] backed by GStreamer elements.
 pub struct GStreamerCodec {
-    sender: Sender<Command>,
+    /// `None` once the codec is being dropped.
+    sender: Option<Sender<Command>>,
     shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for GStreamerCodec {
     fn drop(&mut self) {
         // Nothing is reported any more, which also makes the thread of the codec skip the
-        // work that is still queued.
+        // work that is still queued, and stop waiting for its pipeline.
         self.shared.failed.store(true, Ordering::Release);
+        // Without a sender, the thread ends as soon as it is done with its current command.
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -150,32 +194,53 @@ impl GStreamerCodec {
             failed: AtomicBool::new(false),
         });
         let worker_shared = shared.clone();
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("WebCodecs".to_owned())
             .spawn(move || {
-                Worker {
+                let shared = worker_shared.clone();
+                let worker = Worker {
                     shared: worker_shared,
                     config: None,
                     active: None,
+                };
+                // Whatever goes wrong, the users of the codec have to hear about it: they
+                // are waiting for its events.
+                if panic::catch_unwind(AssertUnwindSafe(move || worker.run(receiver))).is_err() {
+                    shared.fail("The codec stopped unexpectedly".to_owned());
                 }
-                .run(receiver)
             })
             .map_err(|error| CodecError::Backend(error.to_string()))?;
-        Ok(Self { sender, shared })
+        Ok(Self {
+            sender: Some(sender),
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn send(&self, command: Command) {
+        let sent = self
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.send(command).is_ok());
+        if !sent {
+            // The thread of the codec is gone.
+            self.shared
+                .fail("The codec stopped unexpectedly".to_owned());
+        }
     }
 }
 
 impl MediaCodec for GStreamerCodec {
     fn configure(&self, config_id: u64, config: CodecConfig) {
-        let _ = self.sender.send(Command::Configure(config_id, config));
+        self.send(Command::Configure(config_id, config));
     }
 
     fn process(&self, input: CodecInput) {
-        let _ = self.sender.send(Command::Input(input));
+        self.send(Command::Input(input));
     }
 
     fn flush(&self, flush_id: u64) {
-        let _ = self.sender.send(Command::Flush(flush_id));
+        self.send(Command::Flush(flush_id));
     }
 }
 
@@ -201,17 +266,42 @@ impl Shared {
     }
 }
 
+/// A duration in microseconds as the duration of a buffer, if it can be represented.
+fn clock_time_from_useconds(useconds: u64) -> Option<gstreamer::ClockTime> {
+    useconds
+        .checked_mul(1_000)
+        .filter(|nseconds| *nseconds < u64::MAX)
+        .map(gstreamer::ClockTime::from_nseconds)
+}
+
 /// Converts between the timestamps of the media, which are in microseconds and can be
 /// negative, and the timestamps of buffers.
 #[derive(Default)]
 struct Timeline {
     /// The timestamp of the first input.
     base: Mutex<Option<i64>>,
-    /// The timestamps and durations of the inputs for which no output was produced yet, for
-    /// encoders that produce exactly one output for every input.
-    pending: Mutex<VecDeque<(i64, Option<u64>)>>,
+    /// The timestamps and durations of the frames that were given to a video encoder and
+    /// for which no output was produced yet, with the timestamp of their buffer. The
+    /// encoder produces one chunk for every frame, in the order of the frames, unless it
+    /// drops a frame.
+    pending: Mutex<VecDeque<(gstreamer::ClockTime, i64, Option<u64>)>>,
+    /// The timestamps and durations of the chunks that were given to a video decoder, by
+    /// the timestamp of their buffer: the frame that is decoded from a chunk has exactly
+    /// the timestamp and duration of the chunk.
+    chunks: Mutex<BTreeMap<gstreamer::ClockTime, (i64, Option<u64>)>>,
+    /// The number of chunks that were given to a video decoder which outputs its frames in
+    /// the order of its chunks. The buffers of such a decoder are numbered instead of
+    /// timed, because decoders adjust timestamps that are not increasing, and because
+    /// nothing depends on the timestamps of the media then.
+    sequence: AtomicU64,
     /// The number of outputs that were reported.
     outputs: AtomicU64,
+    /// Incremented whenever something arrives at the end of the pipeline.
+    activity: AtomicU64,
+    /// Set when a decoder is drained that was given nothing to produce output for.
+    /// Decoders report it as an error when a stream ends before its first frame, which it
+    /// is not in that case: the stream only had frames that are not shown.
+    ends_without_output: AtomicBool,
 }
 
 impl Timeline {
@@ -223,7 +313,7 @@ impl Timeline {
         let relative = timestamp
             .saturating_sub(self.base(timestamp))
             .saturating_add(TIMESTAMP_OFFSET)
-            .max(0);
+            .clamp(0, 5 * TIMESTAMP_OFFSET);
         gstreamer::ClockTime::from_useconds(relative as u64)
     }
 
@@ -246,8 +336,49 @@ struct ActivePipeline {
     input_caps: Option<gstreamer::Caps>,
     /// The duration of all the audio that was pushed, in nanoseconds, for audio encoders.
     audio_time: u64,
-    /// The number of chunks that were pushed, for decoders.
+    /// The number of chunks that were pushed and that a decoder has to produce output for.
     chunks: u64,
+    /// Whether this is the pipeline of a decoder.
+    is_decoder: bool,
+    /// The number of frames that were pushed, for video encoders.
+    frames: u64,
+    /// Whether the pipeline has to be replaced by a new one for a key frame to be encoded
+    /// when it is asked for.
+    restarts_for_key_frames: bool,
+}
+
+impl ActivePipeline {
+    /// A value that changes whenever the pipeline makes progress.
+    fn progress(&self) -> (u64, u64) {
+        (
+            self.timeline.activity.load(Ordering::Acquire),
+            self.appsrc.current_level_bytes(),
+        )
+    }
+}
+
+/// Notices when a pipeline that is waited for stopped making progress.
+struct StallDetector {
+    progress: (u64, u64),
+    since: Instant,
+}
+
+impl StallDetector {
+    fn new(active: &ActivePipeline) -> Self {
+        Self {
+            progress: active.progress(),
+            since: Instant::now(),
+        }
+    }
+
+    fn is_stalled(&mut self, active: &ActivePipeline) -> bool {
+        let progress = active.progress();
+        if progress != self.progress {
+            self.progress = progress;
+            self.since = Instant::now();
+        }
+        self.since.elapsed() > STALL_TIMEOUT
+    }
 }
 
 struct Worker {
@@ -291,21 +422,62 @@ impl Worker {
         let Some(active) = self.active.take() else {
             return;
         };
+        if active.is_decoder && active.chunks == 0 {
+            active
+                .timeline
+                .ends_without_output
+                .store(true, Ordering::Release);
+        }
         if !self.shared.failed.load(Ordering::Acquire) && active.appsrc.end_of_stream().is_ok() {
-            if active.done.recv_timeout(DRAIN_TIMEOUT).is_err() {
-                self.shared
-                    .fail("Timed out waiting for the codec to finish".to_owned());
-            } else if active.chunks > 0 && active.timeline.outputs.load(Ordering::Acquire) == 0 {
+            // Wait for the end of the stream to arrive at the end of the pipeline, for as
+            // long as the pipeline is making progress and the codec is wanted.
+            let mut stall_detector = StallDetector::new(&active);
+            loop {
+                match active.done.recv_timeout(POLL_INTERVAL * 10) {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if self.shared.failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if stall_detector.is_stalled(&active) {
+                            self.shared
+                                .fail("Timed out waiting for the codec to finish".to_owned());
+                            break;
+                        }
+                    },
+                }
+            }
+            if active.chunks > 0 && active.timeline.outputs.load(Ordering::Acquire) == 0 {
                 // Decoders skip data that they can not make sense of while they wait for
-                // the start of a stream, without reporting an error.
+                // the start of a stream, without reporting an error. (Chunks that are not
+                // expected to produce output, such as frames that are not shown, are not
+                // counted.)
                 self.shared
-                    .fail("The chunks could not be decoded".to_owned());
+                    .fail("None of the chunks could be decoded".to_owned());
             }
         }
         let _ = active.pipeline.set_state(gstreamer::State::Null);
     }
 
     fn process(&mut self, input: CodecInput) -> Result<(), String> {
+        let wants_key_frame = matches!(
+            input,
+            CodecInput::VideoFrame {
+                key_frame: true,
+                ..
+            }
+        );
+        if wants_key_frame &&
+            self.active
+                .as_ref()
+                .is_some_and(|active| active.restarts_for_key_frames && active.frames > 0)
+        {
+            // Complete the stream, and start a new one with this frame.
+            self.drain();
+            if self.shared.failed.load(Ordering::Acquire) {
+                return Ok(());
+            }
+        }
         let Some((config_id, config)) = self.config.as_ref() else {
             return Err("The codec is not configured".to_owned());
         };
@@ -329,12 +501,14 @@ impl Worker {
                         .build();
                     active.appsrc.send_event(event);
                 }
-                active
-                    .timeline
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .push_back((frame.timestamp, frame.duration));
+                active.frames += 1;
+                if let Some(time) = buffer.pts() {
+                    active.timeline.pending.lock().unwrap().push_back((
+                        time,
+                        frame.timestamp,
+                        frame.duration,
+                    ));
+                }
                 buffer
             },
             (CodecConfig::AudioEncoder(_), CodecInput::AudioData(data)) => {
@@ -363,14 +537,52 @@ impl Worker {
                 CodecConfig::VideoDecoder(_) | CodecConfig::AudioDecoder(_),
                 CodecInput::Chunk(chunk),
             ) => {
-                active.chunks += 1;
-                let time = active.timeline.to_buffer_time(chunk.timestamp);
+                let is_video = match config {
+                    CodecConfig::VideoDecoder(config) => {
+                        match inspect_video_chunk(config, &chunk.data, chunk.key) {
+                            ChunkKind::Invalid(reason) => return Err(reason.to_owned()),
+                            ChunkKind::WithOutput => active.chunks += 1,
+                            ChunkKind::WithoutOutput => {},
+                        }
+                        true
+                    },
+                    _ => {
+                        if chunk.data.is_empty() {
+                            return Err("An audio chunk is empty".to_owned());
+                        }
+                        active.chunks += 1;
+                        false
+                    },
+                };
+                // The frames of VP8 and VP9 are output in the order of their chunks. Those of
+                // H.264 can be reordered, by their timestamps.
+                let is_sequential = matches!(
+                    config,
+                    CodecConfig::VideoDecoder(VideoDecoderConfig {
+                        codec: VideoCodec::Vp8 | VideoCodec::Vp9,
+                        ..
+                    })
+                );
+                let time = if is_sequential {
+                    let sequence = active.timeline.sequence.fetch_add(1, Ordering::AcqRel);
+                    gstreamer::ClockTime::from_mseconds(sequence.saturating_add(1))
+                } else {
+                    active.timeline.to_buffer_time(chunk.timestamp)
+                };
+                if is_video {
+                    active
+                        .timeline
+                        .chunks
+                        .lock()
+                        .unwrap()
+                        .insert(time, (chunk.timestamp, chunk.duration));
+                }
                 let mut buffer = gstreamer::Buffer::from_mut_slice(chunk.data);
                 {
                     let buffer = buffer.get_mut().unwrap();
                     buffer.set_pts(time);
-                    if let Some(duration) = chunk.duration {
-                        buffer.set_duration(gstreamer::ClockTime::from_useconds(duration));
+                    if let Some(duration) = chunk.duration.and_then(clock_time_from_useconds) {
+                        buffer.set_duration(duration);
                     }
                     if !chunk.key {
                         buffer.set_flags(gstreamer::BufferFlags::DELTA_UNIT);
@@ -384,7 +596,214 @@ impl Worker {
         // After a failure, the pipeline does not accept buffers. The failure itself is
         // reported from the bus of the pipeline.
         let _ = active.appsrc.push_buffer(buffer);
+
+        // Do not accept more input than the codec keeps up with: the input is only reported
+        // as processed once there is room for more.
+        let mut stall_detector = StallDetector::new(active);
+        while active.appsrc.current_level_bytes() > MAX_QUEUED_BYTES &&
+            !self.shared.failed.load(Ordering::Acquire)
+        {
+            thread::sleep(POLL_INTERVAL);
+            if stall_detector.is_stalled(active) {
+                return Err("Timed out waiting for the codec".to_owned());
+            }
+        }
         Ok(())
+    }
+}
+
+/// What a decoder is expected to do with a chunk.
+enum ChunkKind {
+    /// The chunk is not data of the codec at all, or asks for more than is supported.
+    Invalid(&'static str),
+    /// The decoder produces a frame for the chunk.
+    WithOutput,
+    /// The chunk is valid, but there is nothing to output for it: a frame that is not
+    /// shown, or parameters only.
+    WithoutOutput,
+}
+
+/// Looks at the headers of a chunk for a video decoder. Decoders silently skip much of
+/// what they can not decode, and some allocate whatever the size in a header asks for.
+fn inspect_video_chunk(config: &VideoDecoderConfig, data: &[u8], key: bool) -> ChunkKind {
+    match config.codec {
+        VideoCodec::Vp8 => inspect_vp8_chunk(data, key),
+        VideoCodec::Vp9 => {
+            inspect_vp9_chunk(data, key).unwrap_or(ChunkKind::Invalid("A VP9 chunk is truncated"))
+        },
+        VideoCodec::H264 => inspect_h264_chunk(config.description.as_deref(), data),
+    }
+}
+
+fn is_supported_frame_size(width: u32, height: u32) -> bool {
+    (1..=MAX_VIDEO_DIMENSION).contains(&width) && (1..=MAX_VIDEO_DIMENSION).contains(&height)
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc6386#section-9.1>
+fn inspect_vp8_chunk(data: &[u8], key: bool) -> ChunkKind {
+    if data.len() < 3 {
+        return ChunkKind::Invalid("A VP8 chunk is truncated");
+    }
+    let tag = u32::from(data[0]) | u32::from(data[1]) << 8 | u32::from(data[2]) << 16;
+    let is_key_frame = tag & 1 == 0;
+    let version = (tag >> 1) & 7;
+    let is_shown = (tag >> 4) & 1 == 1;
+    let first_partition_size = (tag >> 5) as usize;
+    let header_size = if is_key_frame { 10 } else { 3 };
+    if version > 3 || data.len() < header_size || first_partition_size > data.len() - header_size {
+        return ChunkKind::Invalid("A chunk is not a VP8 frame");
+    }
+    if is_key_frame {
+        if data[3..6] != [0x9d, 0x01, 0x2a] {
+            return ChunkKind::Invalid("A chunk is not a VP8 frame");
+        }
+        let width = u32::from(u16::from_le_bytes([data[6], data[7]]) & 0x3fff);
+        let height = u32::from(u16::from_le_bytes([data[8], data[9]]) & 0x3fff);
+        if !is_supported_frame_size(width, height) {
+            return ChunkKind::Invalid("The size of a VP8 frame is not supported");
+        }
+    } else if key {
+        return ChunkKind::Invalid("A key chunk is not a VP8 key frame");
+    }
+    if is_shown {
+        ChunkKind::WithOutput
+    } else {
+        ChunkKind::WithoutOutput
+    }
+}
+
+/// Reads the bits of a byte sequence, the most significant bit of every byte first.
+struct BitReader<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl BitReader<'_> {
+    fn read(&mut self, count: usize) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..count {
+            let byte = *self.data.get(self.position / 8)?;
+            value = value << 1 | u32::from(byte >> (7 - self.position % 8) & 1);
+            self.position += 1;
+        }
+        Some(value)
+    }
+}
+
+/// The uncompressed header of a VP9 frame. Returns `None` if the header is truncated.
+/// <https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.6-20160331-draft.pdf>
+fn inspect_vp9_chunk(data: &[u8], key: bool) -> Option<ChunkKind> {
+    const INVALID: ChunkKind = ChunkKind::Invalid("A chunk is not a VP9 frame");
+    let mut bits = BitReader { data, position: 0 };
+    if bits.read(2)? != 2 {
+        return Some(INVALID);
+    }
+    let profile = bits.read(1)? | bits.read(1)? << 1;
+    if profile == 3 && bits.read(1)? != 0 {
+        return Some(INVALID);
+    }
+    // show_existing_frame: the chunk shows a frame that was decoded earlier.
+    if bits.read(1)? == 1 {
+        return Some(if key {
+            ChunkKind::Invalid("A key chunk is not a VP9 key frame")
+        } else {
+            ChunkKind::WithOutput
+        });
+    }
+    let is_key_frame = bits.read(1)? == 0;
+    let is_shown = bits.read(1)? == 1;
+    let _error_resilient_mode = bits.read(1)?;
+    if is_key_frame {
+        if bits.read(24)? != 0x498342 {
+            return Some(INVALID);
+        }
+        if profile >= 2 {
+            let _ten_or_twelve_bit = bits.read(1)?;
+        }
+        let color_space = bits.read(3)?;
+        let has_subsampling_bits = profile == 1 || profile == 3;
+        if color_space != 7 {
+            let _color_range = bits.read(1)?;
+            if has_subsampling_bits {
+                let _subsampling_and_reserved = bits.read(3)?;
+            }
+        } else if has_subsampling_bits {
+            let _reserved = bits.read(1)?;
+        }
+        let width = bits.read(16)? + 1;
+        let height = bits.read(16)? + 1;
+        if !is_supported_frame_size(width, height) {
+            return Some(ChunkKind::Invalid(
+                "The size of a VP9 frame is not supported",
+            ));
+        }
+    } else if key {
+        return Some(ChunkKind::Invalid("A key chunk is not a VP9 key frame"));
+    }
+    // A superframe consists of frames that are not shown, followed by one that is.
+    let is_superframe = data.last().is_some_and(|marker| marker & 0xe0 == 0xc0);
+    Some(if is_shown || is_superframe {
+        ChunkKind::WithOutput
+    } else {
+        ChunkKind::WithoutOutput
+    })
+}
+
+/// The first byte of every NAL unit of an access unit, which is in the AVC format
+/// (length prefixed NAL units) if there is an `AVCDecoderConfigurationRecord`, and in the
+/// Annex B format (NAL units after start codes) otherwise. Returns `None` if `data` is not
+/// in that format.
+fn h264_nal_unit_headers(description: Option<&[u8]>, data: &[u8]) -> Option<Vec<u8>> {
+    let mut headers = Vec::new();
+    match description {
+        Some(description) => {
+            let length_size = usize::from(description.get(4)? & 3) + 1;
+            let mut rest = data;
+            while !rest.is_empty() {
+                let (length, payload) = rest.split_at_checked(length_size)?;
+                let length = length
+                    .iter()
+                    .fold(0usize, |length, byte| length << 8 | usize::from(*byte));
+                let (nal_unit, remainder) = payload.split_at_checked(length)?;
+                headers.push(*nal_unit.first()?);
+                rest = remainder;
+            }
+        },
+        None => {
+            if !data.starts_with(&[0, 0, 1]) && !data.starts_with(&[0, 0, 0, 1]) {
+                return None;
+            }
+            let mut position = 0;
+            while position + 3 <= data.len() {
+                if data[position..position + 3] == [0, 0, 1] {
+                    headers.push(*data.get(position + 3)?);
+                    position += 3;
+                } else {
+                    position += 1;
+                }
+            }
+        },
+    }
+    Some(headers)
+}
+
+/// <https://www.itu.int/rec/T-REC-H.264> (7.3.1 NAL unit syntax, and table 7-1).
+fn inspect_h264_chunk(description: Option<&[u8]>, data: &[u8]) -> ChunkKind {
+    let Some(headers) = h264_nal_unit_headers(description, data).filter(|h| !h.is_empty()) else {
+        return ChunkKind::Invalid("A chunk is not an H.264 access unit");
+    };
+    // forbidden_zero_bit
+    if headers.iter().any(|header| header & 0x80 != 0) {
+        return ChunkKind::Invalid("A chunk is not an H.264 access unit");
+    }
+    // Coded slices have the types 1 to 5.
+    if headers
+        .iter()
+        .any(|header| (1..=5).contains(&(header & 0x1f)))
+    {
+        ChunkKind::WithOutput
+    } else {
+        ChunkKind::WithoutOutput
     }
 }
 
@@ -395,10 +814,16 @@ fn make_element(name: &str) -> Result<gstreamer::Element, String> {
 }
 
 /// Sets a property from its string representation, if the element has such a property.
-fn set_property(element: &gstreamer::Element, name: &str, value: &str) {
-    if element.find_property(name).is_some() {
-        element.set_property_from_str(name, value);
-    }
+/// Fails if the string is not a value of the property: for example a number that is
+/// outside of the range of the type of the property.
+fn set_property(element: &gstreamer::Element, name: &str, value: &str) -> Result<(), String> {
+    let Some(property) = element.find_property(name) else {
+        return Ok(());
+    };
+    let value = glib::Value::deserialize(value, property.value_type())
+        .map_err(|_| format!("The value {value} is not supported for {name}"))?;
+    element.set_property_from_value(name, &value);
+    Ok(())
 }
 
 fn caps_filter(caps: &gstreamer::Caps) -> Result<gstreamer::Element, String> {
@@ -440,10 +865,10 @@ fn plane_sizes(format: RawVideoFormat, width: u32, height: u32) -> Vec<(usize, u
         RawVideoFormat::I422 => vec![(width, height), (half_width, height), (half_width, height)],
         RawVideoFormat::I444 => vec![(width, height); 3],
         RawVideoFormat::Nv12 => vec![(width, height), (half_width * 2, half_height)],
-        RawVideoFormat::Rgba
-        | RawVideoFormat::Rgbx
-        | RawVideoFormat::Bgra
-        | RawVideoFormat::Bgrx => vec![(width * 4, height)],
+        RawVideoFormat::Rgba |
+        RawVideoFormat::Rgbx |
+        RawVideoFormat::Bgra |
+        RawVideoFormat::Bgrx => vec![(width * 4, height)],
     }
 }
 
@@ -494,8 +919,8 @@ fn raw_video_buffer(
     {
         let buffer = buffer.get_mut().unwrap();
         buffer.set_pts(timeline.to_buffer_time(frame.timestamp));
-        if let Some(duration) = frame.duration {
-            buffer.set_duration(gstreamer::ClockTime::from_useconds(duration));
+        if let Some(duration) = frame.duration.and_then(clock_time_from_useconds) {
+            buffer.set_duration(duration);
         }
         let mut map = buffer
             .map_writable()
@@ -541,15 +966,24 @@ fn raw_audio_caps(sample_rate: u32, channels: u32) -> gstreamer::Caps {
 }
 
 /// Reports the errors and the end of the stream of a pipeline.
-fn watch_bus(pipeline: &gstreamer::Pipeline, shared: &Arc<Shared>) -> Receiver<()> {
+fn watch_bus(
+    pipeline: &gstreamer::Pipeline,
+    shared: &Arc<Shared>,
+    timeline: &Arc<Timeline>,
+) -> Result<Receiver<()>, String> {
     let (done_sender, done) = mpsc::channel();
     let done_sender = Mutex::new(done_sender);
     let shared = shared.clone();
-    let bus = pipeline.bus().expect("A pipeline always has a bus");
+    let timeline = timeline.clone();
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| "The pipeline has no bus".to_owned())?;
     bus.set_sync_handler(move |_, message| {
         match message.view() {
             gstreamer::MessageView::Error(error) => {
-                shared.fail(error.error().to_string());
+                if !timeline.ends_without_output.load(Ordering::Acquire) {
+                    shared.fail(error.error().to_string());
+                }
                 let _ = done_sender.lock().unwrap().send(());
             },
             gstreamer::MessageView::Eos(_) => {
@@ -559,7 +993,7 @@ fn watch_bus(pipeline: &gstreamer::Pipeline, shared: &Arc<Shared>) -> Receiver<(
         }
         gstreamer::BusSyncReply::Drop
     });
-    done
+    Ok(done)
 }
 
 fn build_pipeline(
@@ -623,7 +1057,7 @@ fn build_pipeline(
     appsink.set_property("async", false);
     appsink.set_callbacks(callbacks);
 
-    let done = watch_bus(&pipeline, shared);
+    let done = watch_bus(&pipeline, shared, &timeline)?;
     if pipeline.set_state(gstreamer::State::Playing).is_err() {
         let _ = pipeline.set_state(gstreamer::State::Null);
         return Err("Could not start the codec".to_owned());
@@ -637,6 +1071,18 @@ fn build_pipeline(
         input_caps,
         audio_time: 0,
         chunks: 0,
+        is_decoder: matches!(
+            config,
+            CodecConfig::VideoDecoder(_) | CodecConfig::AudioDecoder(_)
+        ),
+        frames: 0,
+        // The encoder of VideoToolbox only starts the key frame that it is asked for one
+        // frame later. The first frame of a stream is a key frame with every encoder.
+        restarts_for_key_frames: matches!(
+            config,
+            CodecConfig::VideoEncoder(config)
+                if video_encoder_element(config.codec) == Some("vtenc_h264")
+        ),
     })
 }
 
@@ -671,17 +1117,17 @@ fn video_encoder_elements(
         "vp8enc" | "vp9enc" => {
             // A deadline of one microsecond selects the realtime mode of libvpx, which does
             // not delay or reorder frames.
-            set_property(&encoder, "deadline", "1");
-            set_property(&encoder, "lag-in-frames", "0");
+            set_property(&encoder, "deadline", "1")?;
+            set_property(&encoder, "lag-in-frames", "0")?;
             let speed = match (name, config.realtime) {
                 ("vp8enc", true) => "8",
                 ("vp8enc", false) => "4",
                 (_, true) => "8",
                 (_, false) => "6",
             };
-            set_property(&encoder, "cpu-used", speed);
-            set_property(&encoder, "keyframe-max-dist", KEY_FRAME_INTERVAL);
-            set_property(&encoder, "target-bitrate", &bitrate.to_string());
+            set_property(&encoder, "cpu-used", speed)?;
+            set_property(&encoder, "keyframe-max-dist", KEY_FRAME_INTERVAL)?;
+            set_property(&encoder, "target-bitrate", &bitrate.to_string())?;
             set_property(
                 &encoder,
                 "end-usage",
@@ -690,10 +1136,10 @@ fn video_encoder_elements(
                 } else {
                     "vbr"
                 },
-            );
+            )?;
         },
         "x264enc" => {
-            set_property(&encoder, "tune", "zerolatency");
+            set_property(&encoder, "tune", "zerolatency")?;
             set_property(
                 &encoder,
                 "speed-preset",
@@ -702,27 +1148,29 @@ fn video_encoder_elements(
                 } else {
                     "veryfast"
                 },
-            );
-            set_property(&encoder, "bitrate", &kilobits);
-            set_property(&encoder, "key-int-max", KEY_FRAME_INTERVAL);
+            )?;
+            set_property(&encoder, "bitrate", &kilobits)?;
+            set_property(&encoder, "key-int-max", KEY_FRAME_INTERVAL)?;
         },
         "openh264enc" => {
-            set_property(&encoder, "bitrate", &bitrate.to_string());
-            set_property(&encoder, "gop-size", KEY_FRAME_INTERVAL);
+            set_property(&encoder, "bitrate", &bitrate.to_string())?;
+            set_property(&encoder, "gop-size", KEY_FRAME_INTERVAL)?;
         },
         "vtenc_h264" => {
-            set_property(&encoder, "realtime", "true");
-            set_property(&encoder, "allow-frame-reordering", "false");
-            set_property(&encoder, "bitrate", &kilobits);
-            set_property(&encoder, "max-keyframe-interval", KEY_FRAME_INTERVAL);
+            set_property(&encoder, "realtime", "true")?;
+            set_property(&encoder, "allow-frame-reordering", "false")?;
+            set_property(&encoder, "bitrate", &kilobits)?;
+            set_property(&encoder, "max-keyframe-interval", KEY_FRAME_INTERVAL)?;
         },
         _ => {},
     }
     elements.push(encoder);
 
     if config.codec == VideoCodec::H264 {
-        if name == "x264enc" {
+        {
             let profile = match config.h264_profile {
+                // The name that the encoder of VideoToolbox has for the profile.
+                Some(66) if name == "vtenc_h264" => Some("baseline"),
                 Some(66) => Some("constrained-baseline"),
                 Some(77) => Some("main"),
                 Some(100) => Some("high"),
@@ -775,23 +1223,40 @@ fn video_decoder_elements(
         },
     };
     if let (Some(width), Some(height)) = (config.coded_width, config.coded_height) {
+        if !is_supported_frame_size(width, height) {
+            return Err("The size of the coded frames is not supported".to_owned());
+        }
         caps = caps
             .field("width", width as i32)
             .field("height", height as i32);
     }
 
+    // The size of the frames is what the bitstream says it is, whatever the configuration
+    // says. Larger frames than are supported are refused before they are allocated, where
+    // the size is known before the decoder: the parser reads it from the parameter sets of
+    // H.264, and the headers of VP8 and VP9 key frames are inspected before they are
+    // decoded.
+    let supported_size = gstreamer::IntRange::new(1, MAX_VIDEO_DIMENSION as i32);
     if config.codec == VideoCodec::H264 {
         elements.push(make_element("h264parse")?);
+        elements.push(caps_filter(
+            &gstreamer::Caps::builder("video/x-h264")
+                .field("width", supported_size)
+                .field("height", supported_size)
+                .build(),
+        )?);
     }
     let decoder = make_element(name)?;
     // Report the first decoding error, instead of silently skipping broken chunks.
-    set_property(&decoder, "max-errors", "0");
-    set_property(&decoder, "qos", "false");
+    set_property(&decoder, "max-errors", "0")?;
+    set_property(&decoder, "qos", "false")?;
     elements.push(decoder);
     elements.push(make_element("videoconvert")?);
     elements.push(caps_filter(
         &gstreamer::Caps::builder("video/x-raw")
             .field("format", "I420")
+            .field("width", supported_size)
+            .field("height", supported_size)
             .build(),
     )?);
     Ok(caps.build())
@@ -823,7 +1288,7 @@ fn audio_encoder_elements(
     )?);
     let encoder = make_element(name)?;
     if let Some(bitrate) = config.bitrate {
-        set_property(&encoder, "bitrate", &bitrate.to_string());
+        set_property(&encoder, "bitrate", &bitrate.to_string())?;
     }
     set_property(
         &encoder,
@@ -833,7 +1298,7 @@ fn audio_encoder_elements(
         } else {
             "vbr"
         },
-    );
+    )?;
     let frame_size = match config.frame_duration {
         Some(2_500) => Some("2.5"),
         Some(5_000) => Some("5"),
@@ -844,18 +1309,18 @@ fn audio_encoder_elements(
         _ => None,
     };
     if let Some(frame_size) = frame_size {
-        set_property(&encoder, "frame-size", frame_size);
+        set_property(&encoder, "frame-size", frame_size)?;
     }
     if let Some(complexity) = config.complexity {
-        set_property(&encoder, "complexity", &complexity.to_string());
+        set_property(&encoder, "complexity", &complexity.to_string())?;
     }
     set_property(
         &encoder,
         "packet-loss-percentage",
         &config.packet_loss_percentage.to_string(),
-    );
-    set_property(&encoder, "inband-fec", &config.inband_fec.to_string());
-    set_property(&encoder, "dtx", &config.dtx.to_string());
+    )?;
+    set_property(&encoder, "inband-fec", &config.inband_fec.to_string())?;
+    set_property(&encoder, "dtx", &config.dtx.to_string())?;
     elements.push(encoder);
     Ok(())
 }
@@ -892,7 +1357,7 @@ fn audio_decoder_elements(
     };
 
     let decoder = make_element(name)?;
-    set_property(&decoder, "max-errors", "0");
+    set_property(&decoder, "max-errors", "0")?;
     elements.push(decoder);
     elements.push(make_element("audioconvert")?);
     elements.push(make_element("audioresample")?);
@@ -931,6 +1396,7 @@ fn encoder_callbacks(
             let sample = appsink
                 .pull_sample()
                 .map_err(|_| gstreamer::FlowError::Eos)?;
+            timeline.activity.fetch_add(1, Ordering::AcqRel);
             let Some(buffer) = sample.buffer() else {
                 return Ok(gstreamer::FlowSuccess::Ok);
             };
@@ -952,18 +1418,26 @@ fn encoder_callbacks(
                 let position = index.saturating_mul(packet_duration) as i64;
                 (base.saturating_add(position), Some(packet_duration), true)
             } else {
-                // Every frame is encoded into one chunk, in the order of the frames.
-                let (timestamp, frame_duration) = timeline
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or_else(|| {
-                        (
-                            buffer.pts().map_or(0, |pts| timeline.from_buffer_time(pts)),
-                            duration,
-                        )
-                    });
+                // Every frame is encoded into one chunk, in the order of the frames. The
+                // chunk has the timestamp of the buffer of its frame: frames before that
+                // one, if any are left, were dropped by the encoder.
+                let frame = {
+                    let mut pending = timeline.pending.lock().unwrap();
+                    let position = buffer
+                        .pts()
+                        .and_then(|pts| pending.iter().position(|(time, ..)| *time == pts));
+                    match position {
+                        Some(position) => pending.drain(..=position).next_back(),
+                        None => pending.pop_front(),
+                    }
+                };
+                let (timestamp, frame_duration) = match frame {
+                    Some((_, timestamp, frame_duration)) => (timestamp, frame_duration),
+                    None => (
+                        buffer.pts().map_or(0, |pts| timeline.from_buffer_time(pts)),
+                        duration,
+                    ),
+                };
                 let key = !buffer.flags().contains(gstreamer::BufferFlags::DELTA_UNIT);
                 (timestamp, frame_duration, key)
             };
@@ -1002,11 +1476,17 @@ fn video_decoder_callbacks(shared: Arc<Shared>, timeline: Arc<Timeline>) -> AppS
             let sample = appsink
                 .pull_sample()
                 .map_err(|_| gstreamer::FlowError::Eos)?;
+            timeline.activity.fetch_add(1, Ordering::AcqRel);
             let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else {
                 return Ok(gstreamer::FlowSuccess::Ok);
             };
             let info = gstreamer_video::VideoInfo::from_caps(caps)
                 .map_err(|_| gstreamer::FlowError::NotNegotiated)?;
+            // The size of the frame was decided by the bitstream.
+            if !is_supported_frame_size(info.width(), info.height()) {
+                shared.fail("The size of a decoded frame is not supported".to_owned());
+                return Err(gstreamer::FlowError::Error);
+            }
             let frame = gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
                 .map_err(|_| gstreamer::FlowError::Error)?;
 
@@ -1040,14 +1520,31 @@ fn video_decoder_callbacks(shared: Arc<Shared>, timeline: Arc<Timeline>) -> AppS
                 full_range: colorimetry.range() == gstreamer_video::VideoColorRange::Range0_255,
             });
 
+            // The frame has the timestamp and duration of the chunk that it was decoded
+            // from, which the decoder identifies by the timestamp of its buffer.
+            let chunk = buffer.pts().and_then(|pts| {
+                let mut chunks = timeline.chunks.lock().unwrap();
+                if timeline.sequence.load(Ordering::Acquire) > 0 {
+                    // Earlier chunks had no output: they were frames that are not shown.
+                    *chunks = chunks.split_off(&pts);
+                }
+                chunks.remove(&pts)
+            });
+            let (timestamp, duration) = chunk.unwrap_or_else(|| {
+                (
+                    buffer.pts().map_or(0, |pts| timeline.from_buffer_time(pts)),
+                    buffer.duration().map(|duration| duration.useconds()),
+                )
+            });
+
             timeline.outputs.fetch_add(1, Ordering::AcqRel);
             shared.emit(CodecEvent::Output(CodecOutput::VideoFrame(RawVideoFrame {
                 format: RawVideoFormat::I420,
                 width: info.width(),
                 height: info.height(),
                 data,
-                timestamp: buffer.pts().map_or(0, |pts| timeline.from_buffer_time(pts)),
-                duration: buffer.duration().map(|duration| duration.useconds()),
+                timestamp,
+                duration,
                 color,
             })));
             Ok(gstreamer::FlowSuccess::Ok)
@@ -1080,6 +1577,7 @@ fn audio_decoder_callbacks(
             let sample = appsink
                 .pull_sample()
                 .map_err(|_| gstreamer::FlowError::Eos)?;
+            timeline.activity.fetch_add(1, Ordering::AcqRel);
             let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else {
                 return Ok(gstreamer::FlowSuccess::Ok);
             };

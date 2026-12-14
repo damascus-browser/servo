@@ -9,6 +9,9 @@
 //! the backend, and reports back through a [`CodecEventSink`]. Outputs are reported in the
 //! order they are produced.
 
+/// The largest width and height of the video frames that codecs encode and decode.
+pub const MAX_VIDEO_DIMENSION: u32 = 8192;
+
 /// The video codecs that a backend can be asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VideoCodec {
