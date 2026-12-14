@@ -9815,7 +9815,22 @@ class CGMaplikeOrSetlikeMethodGenerator(CGGeneric):
                     method=methodName,
                 ),
             )
-        elif methodName in ["has", "delete", "get"]:  # one argument
+        elif methodName == "get":  # one argument, and the value may be missing
+            CGGeneric.__init__(
+                self,
+                fill(
+                    """
+                let result = ${trt}::get(this, cx, arg0);
+                // Returns undefined for a missing key per https://webidl.spec.whatwg.org/#js-map-get
+                let Some(result) = result else {
+                    args.rval().set(UndefinedValue());
+                    return true;
+                };
+                """,
+                    trt=trait,
+                ),
+            )
+        elif methodName in ["has", "delete"]:  # one argument
             CGGeneric.__init__(
                 self,
                 fill(
