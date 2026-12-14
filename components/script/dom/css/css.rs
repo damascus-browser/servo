@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use cssparser::{Parser, serialize_identifier};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::CSSBinding::PropertyDefinition;
 use style::stylesheets::supports_rule::{Declaration, parse_condition_or_declaration};
 use style::stylesheets::{CssRuleType, UrlExtraData};
@@ -70,7 +70,11 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
     }
 
     /// <https://drafts.css-houdini.org/css-properties-values-api/#the-registerproperty-function>
-    fn RegisterProperty(window: &Window, property_definition: &PropertyDefinition) -> Fallible<()> {
+    fn RegisterProperty(
+        no_gc: &NoGC,
+        window: &Window,
+        property_definition: &PropertyDefinition,
+    ) -> Fallible<()> {
         use RegisterCustomPropertyResult::*;
         let result = window.layout_mut().stylist_mut().register_custom_property(
             &UrlExtraData(window.get_url().get_arc()),
@@ -84,7 +88,10 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
                 .as_deref(),
         );
         Err(match result {
-            SuccessfullyRegistered => return Ok(()),
+            SuccessfullyRegistered => {
+                window.Document().dirty_all_nodes(no_gc);
+                return Ok(());
+            },
             InvalidName |
             InvalidSyntax |
             InvalidInitialValue |
