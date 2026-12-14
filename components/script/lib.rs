@@ -66,3 +66,20 @@ pub use crate::dom::html::form_controls::input_type::submit_input_type::DEFAULT_
 pub use crate::dom::serviceworker::serviceworker_manager::ServiceWorkerManager;
 pub use crate::engine::handle::JSEngineSetup;
 pub use crate::engine::init::init;
+
+static JS_DEBUGGER_ATTACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Controls whether SpiderMonkey's JS `Debugger` (`dbg.addDebuggee` / `dbg.onNewScript`) is
+/// attached to newly created page and worker globals. Defaults to `false` so normal browsing runs
+/// at full JIT speed without `dbg.onNewScript` script-source serialization stalls; toggled on when
+/// the user opens DevTools (`ShellToEngine::EnableDevtools`).
+pub fn set_js_debugger_attached(enabled: bool) {
+    JS_DEBUGGER_ATTACHED.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(feature = "devtools")]
+pub(crate) fn js_debugger_attached() -> bool {
+    JS_DEBUGGER_ATTACHED.load(std::sync::atomic::Ordering::Acquire)
+}
+

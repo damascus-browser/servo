@@ -226,6 +226,12 @@ impl DebuggerGlobalScope {
         debuggee_pipeline_id: PipelineId,
         debuggee_worker_id: Option<WorkerId>,
     ) {
+        // Avoid attaching SpiderMonkey's `Debugger` (`dbg.addDebuggee` / `dbg.onNewScript`) to
+        // every page while DevTools is closed: debug mode degrades JIT and stalls heavy script
+        // loaders (e.g. `accounts.google.com` timing out inside `dbg.onNewScript`).
+        if !crate::js_debugger_attached() {
+            return;
+        }
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut realm;
         let debuggee_pipeline_id =
@@ -483,9 +489,14 @@ impl DebuggerGlobalScopeMethods<crate::DomTypeHolder> for DebuggerGlobalScope {
         let Some(devtools_chan) = self.as_global_scope().devtools_chan() else {
             return;
         };
+        let Ok(index) = Index::new(args.pipelineId.index) else {
+            // Untracked or synthetic global (e.g. isolated compartment or transient realm):
+            // ignore instead of panicking the renderer process.
+            return;
+        };
         let pipeline_id = PipelineId {
             namespace_id: PipelineNamespaceId(args.pipelineId.namespaceId),
-            index: Index::new(args.pipelineId.index).expect("`pipelineId.index` must not be zero"),
+            index,
         };
 
         if let Some(introduction_type) = args.introductionType.as_ref() {
@@ -550,7 +561,7 @@ impl DebuggerGlobalScopeMethods<crate::DomTypeHolder> for DebuggerGlobalScope {
                 return;
             };
 
-            let worker_id = args.workerId.as_ref().map(|id| id.parse().unwrap());
+            let worker_id = args.workerId.as_ref().and_then(|id| id.parse().ok());
 
             let source_info = SourceInfo {
                 url,
@@ -669,9 +680,12 @@ impl DebuggerGlobalScopeMethods<crate::DomTypeHolder> for DebuggerGlobalScope {
         frame_offset: &FrameOffset,
         pause_reason: &PauseReason,
     ) {
+        let Ok(index) = Index::new(pipeline_id.index) else {
+            return;
+        };
         let pipeline_id = PipelineId {
             namespace_id: PipelineNamespaceId(pipeline_id.namespaceId),
-            index: Index::new(pipeline_id.index).expect("`pipelineId.index` must not be zero"),
+            index,
         };
 
         let frame_offset = devtools_traits::FrameOffset {
@@ -701,9 +715,10 @@ impl DebuggerGlobalScopeMethods<crate::DomTypeHolder> for DebuggerGlobalScope {
         pipeline_id: &PipelineIdInit,
         result: &FrameInfo,
     ) -> Option<DOMString> {
+        let index = Index::new(pipeline_id.index).ok()?;
         let pipeline_id = PipelineId {
             namespace_id: PipelineNamespaceId(pipeline_id.namespaceId),
-            index: Index::new(pipeline_id.index).expect("`pipelineId.index` must not be zero"),
+            index,
         };
 
         let chan = self.upcast::<GlobalScope>().devtools_chan()?;
