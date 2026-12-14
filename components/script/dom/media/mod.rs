@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+pub(crate) mod blobevent;
 pub(crate) mod cenc;
 pub(crate) mod clearkey;
 pub(crate) mod managedmediasource;
@@ -19,6 +20,7 @@ pub(crate) mod medialist;
 pub(crate) mod mediametadata;
 pub(crate) mod mediaquerylist;
 pub(crate) mod mediaquerylistevent;
+pub(crate) mod mediarecorder;
 pub(crate) mod mediasession;
 pub(crate) mod mediasource;
 pub(crate) mod mediastream;

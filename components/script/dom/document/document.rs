@@ -3547,7 +3547,11 @@ impl Document {
             .dirty_canvases
             .borrow_mut()
             .drain(..)
-            .filter_map(|canvas| canvas.update_rendering(current_rendering_epoch))
+            .filter_map(|canvas| {
+                // The content of the canvas changed: capture it for `captureStream()`.
+                canvas.capture_frame_for_streams(false);
+                canvas.update_rendering(current_rendering_epoch)
+            })
             .collect();
 
         // The renderer should wait to display the frame until all canvas images are

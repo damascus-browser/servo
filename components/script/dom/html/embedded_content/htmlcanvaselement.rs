@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use dom_struct::dom_struct;
 use euclid::default::Size2D;
@@ -12,7 +13,7 @@ use js::context::NoGC;
 use js::error::throw_type_error;
 use js::rust::{HandleObject, HandleValue};
 use layout_api::HTMLCanvasData;
-use pixels::{EncodedImageType, Snapshot};
+use pixels::{EncodedImageType, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::{DomRefCell, Ref};
 #[cfg(feature = "webgl")]
@@ -24,7 +25,9 @@ use servo_canvas_traits::webgl::{GLContextAttributes, WebGLVersion};
 use servo_constellation_traits::BlobImpl;
 #[cfg(feature = "webgpu")]
 use servo_constellation_traits::ScriptToConstellationMessage;
+use servo_media::ServoMedia;
 use servo_media::streams::MediaStreamType;
+use servo_media::streams::recorder::{VideoFrame, VideoFrameInput, VideoFramePixelFormat};
 use servo_media::streams::registry::MediaStreamId;
 use style::attr::AttrValue;
 use webrender_api::ImageKey;
@@ -72,6 +75,17 @@ use crate::dom::webgpu::gpucanvascontext::GPUCanvasContext;
 const DEFAULT_WIDTH: u32 = 300;
 const DEFAULT_HEIGHT: u32 = 150;
 
+/// The source of a `MediaStreamTrack` created by [`HTMLCanvasElement::CaptureStream`].
+struct CanvasCaptureSource {
+    /// The media backend stream the frames of the canvas are pushed into.
+    input: Box<dyn VideoFrameInput>,
+    /// The minimum time between two automatically captured frames, derived from
+    /// `frameRequestRate`. `None` means that frames are not captured automatically.
+    min_interval: Option<Duration>,
+    /// When the last frame was captured for this source.
+    last_capture: Cell<Option<Instant>>,
+}
+
 /// <https://html.spec.whatwg.org/multipage/#htmlcanvaselement>
 #[dom_struct]
 pub(crate) struct HTMLCanvasElement {
@@ -91,6 +105,12 @@ pub(crate) struct HTMLCanvasElement {
     /// itself which will take care of cleaning it up.
     #[no_trace]
     image_key: Cell<Option<ImageKey>>,
+
+    /// The sources of the tracks capturing this canvas, see
+    /// <https://w3c.github.io/mediacapture-fromelement/#html-canvas-element-media-capture-extensions>.
+    #[no_trace]
+    #[ignore_malloc_size_of = "defined in servo-media"]
+    capture_sources: DomRefCell<Vec<CanvasCaptureSource>>,
 }
 
 impl HTMLCanvasElement {
@@ -105,6 +125,7 @@ impl HTMLCanvasElement {
             callback_id: Cell::new(0),
             blob_callbacks: DomRefCell::new(FxHashMap::default()),
             image_key: Default::default(),
+            capture_sources: Default::default(),
         }
     }
 
@@ -412,6 +433,69 @@ impl HTMLCanvasElement {
         }
     }
 
+    /// <https://w3c.github.io/mediacapture-fromelement/#dom-htmlcanvaselement-capturestream>
+    ///
+    /// Capture the current content of the canvas as a new frame of the tracks
+    /// capturing it. Unless `force` is set, this only captures a frame for the tracks
+    /// which are being consumed and whose frame rate allows a new frame.
+    pub(crate) fn capture_frame_for_streams(&self, force: bool) {
+        let sources = self.capture_sources.borrow();
+        if sources.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let wanted: Vec<&CanvasCaptureSource> = sources
+            .iter()
+            .filter(|source| {
+                if force {
+                    return true;
+                }
+                let Some(min_interval) = source.min_interval else {
+                    return false;
+                };
+                source.input.has_consumer() &&
+                    source
+                        .last_capture
+                        .get()
+                        .is_none_or(|last| now.saturating_duration_since(last) >= min_interval)
+            })
+            .collect();
+        // The content of a canvas which is not origin-clean must never be exposed.
+        if wanted.is_empty() || !self.origin_is_clean() {
+            return;
+        }
+        let Some(mut snapshot) = self.get_image_data() else {
+            return;
+        };
+        let size = snapshot.size();
+        if size.is_empty() {
+            return;
+        }
+        // Video frames have no alpha channel: transparent content is composited
+        // onto black, which is what premultiplied colors are.
+        let alpha_mode = match snapshot.alpha_mode() {
+            SnapshotAlphaMode::Transparent { .. } => SnapshotAlphaMode::Transparent {
+                premultiplied: true,
+            },
+            alpha_mode => alpha_mode,
+        };
+        let format = snapshot.format();
+        snapshot.transform(alpha_mode, format);
+        let format = match format {
+            SnapshotPixelFormat::RGBA => VideoFramePixelFormat::Rgbx,
+            SnapshotPixelFormat::BGRA => VideoFramePixelFormat::Bgrx,
+        };
+        for source in wanted {
+            source.last_capture.set(Some(now));
+            source.input.push_frame(VideoFrame {
+                width: size.width,
+                height: size.height,
+                format,
+                data: snapshot.as_raw_bytes().to_vec(),
+            });
+        }
+    }
+
     fn maybe_quality(quality: HandleValue) -> Option<f64> {
         if quality.is_number() {
             Some(quality.to_number())
@@ -691,14 +775,55 @@ impl HTMLCanvasElementMethods<crate::DomTypeHolder> for HTMLCanvasElement {
     fn CaptureStream(
         &self,
         cx: &mut js::context::JSContext,
-        _frame_request_rate: Option<Finite<f64>>,
-    ) -> DomRoot<MediaStream> {
+        frame_request_rate: Option<Finite<f64>>,
+    ) -> Fallible<DomRoot<MediaStream>> {
+        // A negative frameRequestRate is not supported.
+        let frame_request_rate = frame_request_rate.map(|rate| *rate);
+        if frame_request_rate.is_some_and(|rate| rate < 0.) {
+            return Err(Error::NotSupported(Some(
+                "frameRequestRate must not be negative".to_owned(),
+            )));
+        }
+        // A canvas which is not origin-clean cannot be captured.
+        if !self.origin_is_clean() {
+            return Err(Error::Security(Some(
+                "The canvas is not origin-clean and cannot be captured".to_owned(),
+            )));
+        }
+
         let global = self.global();
         let stream = MediaStream::new(cx, &global);
-        let track =
-            MediaStreamTrack::new(cx, &global, MediaStreamId::new(), MediaStreamType::Video);
+        let Some((input, id)) = ServoMedia::get().create_video_frame_stream() else {
+            // The media backend cannot carry frames: the track has no source.
+            let track =
+                MediaStreamTrack::new(cx, &global, MediaStreamId::new(), MediaStreamType::Video);
+            stream.AddTrack(&track);
+            return Ok(stream);
+        };
+        let track = MediaStreamTrack::new(cx, &global, id, MediaStreamType::Video);
+        track.set_canvas_source(self);
         stream.AddTrack(&track);
-        stream
+
+        // A new frame is captured each time the content of the canvas changes, at most
+        // frameRequestRate times per second when it is given. A frameRequestRate of 0
+        // disables automatic capture: frames are then only captured on request.
+        let min_interval = match frame_request_rate {
+            None => Some(Duration::ZERO),
+            Some(rate) if rate > 0. => {
+                // Leave some slack so that a canvas redrawn at exactly the requested
+                // rate does not skip every other frame because of timer jitter.
+                Some(Duration::from_secs_f64((0.75 / rate).min(3600.)))
+            },
+            Some(_) => None,
+        };
+        self.capture_sources.borrow_mut().push(CanvasCaptureSource {
+            input,
+            min_interval,
+            last_capture: Cell::new(None),
+        });
+        // The stream starts with the content the canvas has right now.
+        self.capture_frame_for_streams(true);
+        Ok(stream)
     }
 }
 

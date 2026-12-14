@@ -16,6 +16,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::media::mediarecorder::MediaRecorder;
 use crate::dom::media::mediastreamtrack::MediaStreamTrack;
 use crate::dom::window::Window;
 
@@ -23,6 +24,9 @@ use crate::dom::window::Window;
 pub(crate) struct MediaStream {
     eventtarget: EventTarget,
     tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
+    /// The [`MediaRecorder`]s which are currently recording this stream. They have to
+    /// be told when the track set of the stream changes.
+    active_recorders: DomRefCell<Vec<Dom<MediaRecorder>>>,
 }
 
 impl MediaStream {
@@ -30,6 +34,7 @@ impl MediaStream {
         MediaStream {
             eventtarget: EventTarget::new_inherited(),
             tracks: DomRefCell::new(vec![]),
+            active_recorders: DomRefCell::new(vec![]),
         }
     }
 
@@ -66,6 +71,34 @@ impl MediaStream {
 
     pub(crate) fn add_track(&self, track: &MediaStreamTrack) {
         self.tracks.borrow_mut().push(Dom::from_ref(track))
+    }
+
+    pub(crate) fn register_recorder(&self, recorder: &MediaRecorder) {
+        self.active_recorders
+            .borrow_mut()
+            .push(Dom::from_ref(recorder));
+    }
+
+    pub(crate) fn unregister_recorder(&self, recorder: &MediaRecorder) {
+        self.active_recorders
+            .borrow_mut()
+            .retain(|other| *other != recorder);
+    }
+
+    /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-start>
+    ///
+    /// > If at any point, a track is added to or removed from stream's track set, the
+    /// > UA MUST stop gathering data [...]
+    fn notify_recorders_of_track_set_change(&self) {
+        let recorders: Vec<DomRoot<MediaRecorder>> = self
+            .active_recorders
+            .borrow()
+            .iter()
+            .map(|recorder| DomRoot::from_ref(&**recorder))
+            .collect();
+        for recorder in recorders {
+            recorder.stream_track_set_changed();
+        }
     }
 }
 
@@ -150,12 +183,24 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
         if existing {
             return;
         }
-        self.add_track(track)
+        self.add_track(track);
+        self.notify_recorders_of_track_set_change();
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-removetrack>
     fn RemoveTrack(&self, track: &MediaStreamTrack) {
+        let count = self.tracks.borrow().len();
         self.tracks.borrow_mut().retain(|x| *x != track);
+        if self.tracks.borrow().len() != count {
+            self.notify_recorders_of_track_set_change();
+        }
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-active>
+    fn Active(&self) -> bool {
+        // "A MediaStream is active if it has at least one MediaStreamTrack that has
+        // not ended."
+        self.tracks.borrow().iter().any(|track| !track.is_ended())
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-clone>

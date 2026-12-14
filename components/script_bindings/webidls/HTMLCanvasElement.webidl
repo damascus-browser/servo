@@ -35,7 +35,7 @@ interface HTMLCanvasElement : HTMLElement {
 };
 
 partial interface HTMLCanvasElement {
-    [Pref="dom_canvas_capture_enabled"]
+    [Pref="dom_canvas_capture_enabled", Throws]
     MediaStream captureStream (optional double frameRequestRate);
 };
 

@@ -17,7 +17,7 @@ interface MediaStream : EventTarget {
     undefined addTrack(MediaStreamTrack track);
     undefined removeTrack(MediaStreamTrack track);
     MediaStream clone();
-    // readonly        attribute boolean active;
+    readonly        attribute boolean active;
     //                 attribute EventHandler onaddtrack;
     //                 attribute EventHandler onremovetrack;
 };
