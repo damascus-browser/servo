@@ -71,6 +71,11 @@ pub use crate::dom::userscripts::{
     is_reserved_engine_sentinel, queue_live_isolated_injection, set_gm_request_handler,
     set_isolated_userscripts,
 };
+pub use crate::dom::webtransport::backend::{
+    WebTransportBackend, WebTransportConnectRequest, WebTransportEventSink,
+    WebTransportSendCallback, WebTransportSession, WebTransportSessionEvent,
+    set_webtransport_backend,
+};
 pub use crate::engine::handle::JSEngineSetup;
 pub use crate::engine::init::init;
 

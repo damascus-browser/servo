@@ -22,6 +22,7 @@ use crate::dom::messageport::MessagePort;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::stream::defaultteeunderlyingsource::DefaultTeeUnderlyingSource;
 use crate::dom::stream::transformstream::TransformStream;
+use crate::dom::webtransport::WebTransport;
 
 /// A variation of [UnderlyingSourceType] used for storing state within UnderlyingContainer.
 /// All variants have identical meanings to [UnderlyingSourceType].
@@ -36,6 +37,9 @@ enum UnderlyingSource {
     Transfer(Dom<MessagePort>),
     Transform(Dom<TransformStream>, TracedPromise),
     TeeByte(Dom<ByteTeeUnderlyingSource>),
+    WebTransportReceive(Dom<WebTransport>, u64),
+    WebTransportDatagrams(Dom<WebTransport>),
+    WebTransportIncomingStreams,
 }
 
 impl UnderlyingSource {
@@ -61,6 +65,15 @@ impl From<UnderlyingSourceType<'_>> for UnderlyingSource {
             },
             UnderlyingSourceType::TeeByte(source) => {
                 UnderlyingSource::TeeByte(Dom::from_ref(source))
+            },
+            UnderlyingSourceType::WebTransportReceive(transport, stream_id) => {
+                UnderlyingSource::WebTransportReceive(Dom::from_ref(transport), stream_id)
+            },
+            UnderlyingSourceType::WebTransportDatagrams(transport) => {
+                UnderlyingSource::WebTransportDatagrams(Dom::from_ref(transport))
+            },
+            UnderlyingSourceType::WebTransportIncomingStreams => {
+                UnderlyingSource::WebTransportIncomingStreams
             },
         }
     }
@@ -91,6 +104,15 @@ pub(crate) enum UnderlyingSourceType<'a> {
     Transform(&'a TransformStream, &'a RootedPromise),
     /// Tee Byte
     TeeByte(&'a ByteTeeUnderlyingSource),
+    /// The receiving half of a WebTransport stream, identified by its transport-level id.
+    /// <https://w3c.github.io/webtransport/#webtransportreceivestream-create>
+    WebTransportReceive(&'a WebTransport, u64),
+    /// The readable side of a WebTransport session's datagrams.
+    /// <https://w3c.github.io/webtransport/#datagram-duplex-stream-create>
+    WebTransportDatagrams(&'a WebTransport),
+    /// A stream of the streams a WebTransport peer has opened; chunks are pushed as they
+    /// arrive, and there is nothing to pull or cancel.
+    WebTransportIncomingStreams,
 }
 
 impl UnderlyingSourceType<'_> {
@@ -101,7 +123,10 @@ impl UnderlyingSourceType<'_> {
             UnderlyingSourceType::Memory(_) |
                 UnderlyingSourceType::Blob(_) |
                 UnderlyingSourceType::FetchResponse |
-                UnderlyingSourceType::Transfer(_)
+                UnderlyingSourceType::Transfer(_) |
+                UnderlyingSourceType::WebTransportReceive(..) |
+                UnderlyingSourceType::WebTransportDatagrams(_) |
+                UnderlyingSourceType::WebTransportIncomingStreams
         )
     }
 }
@@ -200,6 +225,13 @@ impl UnderlyingSourceContainer {
                 // Call the cancel algorithm for the appropriate branch.
                 tee_underlyin_source.cancel_algorithm(cx, reason)
             },
+            UnderlyingSource::WebTransportReceive(transport, stream_id) => {
+                // <https://w3c.github.io/webtransport/#webtransportreceivestream-create>
+                // cancelAlgorithm: abort receiving on the stream with reason.
+                Some(Ok(
+                    transport.cancel_receive_stream(cx, global, *stream_id, reason)
+                ))
+            },
             _ => None,
         }
     }
@@ -248,6 +280,11 @@ impl UnderlyingSourceContainer {
             UnderlyingSource::Transform(stream, _) => {
                 // Return ! TransformStreamDefaultSourcePullAlgorithm(stream).
                 Some(stream.transform_stream_default_source_pull(cx, &self.global()))
+            },
+            UnderlyingSource::WebTransportDatagrams(transport) => {
+                // <https://w3c.github.io/webtransport/#pulldatagrams>
+                transport.pull_datagrams(cx);
+                Some(Ok(Promise::new_resolved(cx, &self.global(), ())))
             },
             _ => None,
         }

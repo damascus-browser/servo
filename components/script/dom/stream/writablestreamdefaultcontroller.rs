@@ -32,6 +32,7 @@ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::readablestreamdefaultcontroller::{EnqueuedValue, QueueWithSizes, ValueWithSize};
 use crate::dom::stream::writablestream::WritableStream;
 use crate::dom::types::{AbortController, AbortSignal, TransformStream};
+use crate::dom::webtransport::{WebTransport, WebTransportSink};
 use crate::realms::enter_auto_realm;
 
 impl js::gc::Rootable for CloseAlgorithmFulfillmentHandler {}
@@ -292,6 +293,8 @@ pub enum UnderlyingSinkType {
     },
     /// Algorithms supporting transform streams are implemented in Rust.
     Transform(Dom<TransformStream>, TracedPromise),
+    /// Algorithms writing to a WebTransport stream or to its datagrams are implemented in Rust.
+    WebTransport(Dom<WebTransport>, #[no_trace] WebTransportSink),
 }
 
 /// The type of sink algorithms we are using.
@@ -317,6 +320,8 @@ pub(crate) enum UnderlyingSinkTypeRef<'a> {
     },
     /// Algorithms supporting transform streams are implemented in Rust.
     Transform(&'a TransformStream, &'a RootedPromise),
+    /// Algorithms writing to a WebTransport stream or to its datagrams are implemented in Rust.
+    WebTransport(&'a WebTransport, WebTransportSink),
 }
 
 impl<'a> UnderlyingSinkTypeRef<'a> {
@@ -358,6 +363,9 @@ impl From<UnderlyingSinkTypeRef<'_>> for UnderlyingSinkType {
             },
             UnderlyingSinkTypeRef::Transform(stream, promise) => {
                 UnderlyingSinkType::Transform(Dom::from_ref(stream), promise.to_traced())
+            },
+            UnderlyingSinkTypeRef::WebTransport(transport, sink) => {
+                UnderlyingSinkType::WebTransport(Dom::from_ref(transport), sink)
             },
         }
     }
@@ -476,6 +484,7 @@ impl WritableStreamDefaultController {
             UnderlyingSinkType::Transform(_, _) => {
                 return;
             },
+            UnderlyingSinkType::WebTransport(..) => {},
         }
 
         // Set controller.[[strategySizeAlgorithm]] to undefined.
@@ -599,6 +608,7 @@ impl WritableStreamDefaultController {
                 // Let startAlgorithm be an algorithm that returns startPromise.
                 Ok(start_promise.root(cx))
             },
+            UnderlyingSinkType::WebTransport(..) => Ok(Promise::new_resolved(cx, global, ())),
         }
     }
 
@@ -661,6 +671,9 @@ impl WritableStreamDefaultController {
                 stream
                     .transform_stream_default_sink_abort_algorithm(cx, global, reason)
                     .expect("Transform stream default sink abort algorithm should not fail.")
+            },
+            UnderlyingSinkType::WebTransport(transport, sink) => {
+                transport.sink_abort(cx, global, *sink, reason)
             },
         };
 
@@ -746,6 +759,9 @@ impl WritableStreamDefaultController {
                     .transform_stream_default_sink_write_algorithm(cx, global, chunk)
                     .expect("Transform stream default sink write algorithm should not fail.")
             },
+            UnderlyingSinkType::WebTransport(transport, sink) => {
+                transport.sink_write(cx, global, *sink, chunk)
+            },
         }
     }
 
@@ -792,6 +808,9 @@ impl WritableStreamDefaultController {
                 stream
                     .transform_stream_default_sink_close_algorithm(cx, global)
                     .expect("Transform stream default sink close algorithm should not fail.")
+            },
+            UnderlyingSinkType::WebTransport(transport, sink) => {
+                transport.sink_close(cx, global, *sink)
             },
         }
     }

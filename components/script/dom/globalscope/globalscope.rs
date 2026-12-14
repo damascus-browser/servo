@@ -145,6 +145,7 @@ use crate::dom::types::{AbortSignal, MessageEvent};
 use crate::dom::webgpu::gpudevice::GPUDevice;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
+use crate::dom::webtransport::WebTransport;
 use crate::dom::window::{FontCspHandler, FontNetworkTimingHandler, Window};
 use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::dom::workletglobalscope::WorkletGlobalScope;
@@ -256,6 +257,9 @@ pub(crate) struct GlobalScope {
     /// Vector storing references of all eventsources.
     event_source_tracker: DOMTracker<EventSource>,
 
+    /// The `WebTransport` objects of this global, whose sessions end with it.
+    webtransport_tracker: DOMTracker<WebTransport>,
+
     /// Dependent AbortSignals that must be kept alive per
     /// <https://dom.spec.whatwg.org/#abort-signal-garbage-collection?
     abort_signal_dependents: DomRefCell<FxHashSet<Dom<AbortSignal>>>,
@@ -362,6 +366,8 @@ impl GlobalScope {
     pub(crate) fn tear_down(&self) {
         self.fetch_group_mut().terminate(self);
         self.close_event_sources();
+        self.webtransport_tracker
+            .for_each(|transport: DomRoot<WebTransport>| transport.context_cleanup());
         if let Some(window) = self.downcast::<Window>() &&
             let Some(cookie_store) = window.cookie_store()
         {
@@ -475,6 +481,7 @@ impl GlobalScope {
             permission_state_invocation_results: Default::default(),
             list_auto_close_worker: Default::default(),
             event_source_tracker: DOMTracker::new(),
+            webtransport_tracker: DOMTracker::new(),
             abort_signal_dependents: Default::default(),
             uncaught_rejections: Default::default(),
             consumed_rejections: Default::default(),
@@ -2068,6 +2075,10 @@ impl GlobalScope {
                 .control_sender
                 .send(DedicatedWorkerControlMsg::AnimationFrameProviderUnsupported);
         }
+    }
+
+    pub(crate) fn track_webtransport(&self, transport: &WebTransport) {
+        self.webtransport_tracker.track(transport);
     }
 
     pub(crate) fn track_event_source(&self, event_source: &EventSource) {

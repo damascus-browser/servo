@@ -928,7 +928,7 @@ pub(crate) struct ReadableStream {
 
 impl ReadableStream {
     /// <https://streams.spec.whatwg.org/#initialize-readable-stream>
-    fn new_inherited() -> ReadableStream {
+    pub(crate) fn new_inherited() -> ReadableStream {
         ReadableStream {
             reflector_: Reflector::new(),
             controller: RefCell::new(None),

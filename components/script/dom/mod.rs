@@ -360,6 +360,8 @@ pub(crate) mod webcodecs;
 pub(crate) use self::webcodecs::*;
 pub(crate) mod webrtc;
 pub(crate) use self::webrtc::*;
+pub(crate) mod webtransport;
+pub(crate) use self::webtransport::*;
 pub(crate) mod webvtt;
 pub(crate) use self::webvtt::*;
 pub(crate) mod window;
