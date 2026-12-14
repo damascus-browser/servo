@@ -7,3 +7,5 @@ pub(crate) mod animationeffect;
 pub(crate) mod animationtimeline;
 pub(crate) mod documenttimeline;
 pub(crate) mod keyframeeffect;
+pub(crate) mod scrolltimeline;
+pub(crate) mod viewtimeline;

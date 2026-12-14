@@ -154,6 +154,7 @@ use crate::dom::document::animation_manager::AnimationManager;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document::iframe_collection::IFrameCollection;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
+use crate::dom::document::viewtransition::ViewTransition;
 use crate::dom::document::websocket::WebSocket;
 use crate::dom::document_embedder_controls::DocumentEmbedderControls;
 use crate::dom::document_event_handler::DocumentEventHandler;
@@ -466,6 +467,7 @@ pub(crate) struct Document {
     #[ignore_malloc_size_of = "layout-owned cache"]
     query_container_sizes:
         std::sync::RwLock<FxHashMap<usize, euclid::default::Size2D<Option<app_units::Au>>>>,
+    active_view_transition: MutNullableDom<ViewTransition>,
     has_browsing_context: bool,
     is_html_document: bool,
     #[no_trace]
@@ -4471,6 +4473,7 @@ impl Document {
             // https://dom.spec.whatwg.org/#concept-document-encoding
             encoding: Cell::new(encoding),
             query_container_sizes: Default::default(),
+            active_view_transition: Default::default(),
             is_html_document: is_html_document == IsHTMLDocument::HTMLDocument,
             activity: Cell::new(activity),
             tag_map: DomRefCell::new(HashMapTracedValues::new_fx()),
@@ -5470,6 +5473,14 @@ impl Document {
                 Some((node.to_trusted_node_address(), restyle.0))
             })
             .collect()
+    }
+
+    pub(crate) fn clear_active_view_transition(&self, vt: &ViewTransition) {
+        if let Some(active) = self.active_view_transition.get() {
+            if std::ptr::eq(&*active, vt) {
+                self.active_view_transition.set(None);
+            }
+        }
     }
 
     pub(crate) fn advance_animation_timeline_for_testing(&self, delta: TimeDuration) {

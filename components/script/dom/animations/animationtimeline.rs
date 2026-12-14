@@ -5,11 +5,14 @@
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use script_bindings::num::Finite;
 use script_bindings::reflector::Reflector;
 use time::Duration;
 
 use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::types::{ScrollTimeline, ViewTimeline};
 
 /// <https://drafts.csswg.org/web-animations-1/#animationtimeline>
 #[dom_struct]
@@ -46,7 +49,13 @@ impl AnimationTimeline {
 
 impl AnimationTimelineMethods<crate::DomTypeHolder> for AnimationTimeline {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationtimeline-currenttime>
-    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
+    fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<Finite<f64>> {
+        if let Some(vt) = self.downcast::<ViewTimeline>() {
+            return vt.compute_view_progress(cx).and_then(Finite::new);
+        }
+        if let Some(st) = self.downcast::<ScrollTimeline>() {
+            return st.compute_scroll_progress(cx).and_then(Finite::new);
+        }
         Finite::new(self.current_time.get().as_seconds_f64() * 1000.0)
     }
 }

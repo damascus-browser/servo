@@ -254,3 +254,8 @@ partial interface Document {
   [Throws]
   static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
 };
+
+// Gated off until visual snapshot pseudo-elements (::view-transition-old/new) render (Fable P1-13).
+// partial interface Document {
+//   ViewTransition startViewTransition(optional (ViewTransitionUpdateCallback or StartViewTransitionOptions) callbackOptions = {});
+// };

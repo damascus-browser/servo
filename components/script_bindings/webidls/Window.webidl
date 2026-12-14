@@ -15,6 +15,8 @@
   [PutForwards=href, LegacyUnforgeable, CrossOriginReadable, CrossOriginWritable]
     readonly attribute Location location;
   readonly attribute History history;
+  // Gated off until Navigation API integrates with Servo session history & navigation (Fable P1-10).
+  // readonly attribute Navigation navigation;
   readonly attribute CustomElementRegistry customElements;
   //[Replaceable] readonly attribute BarProp locationbar;
   //[Replaceable] readonly attribute BarProp menubar;
