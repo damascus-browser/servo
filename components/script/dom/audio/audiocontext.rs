@@ -234,6 +234,9 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
         let trusted_promise = TrustedPromise::from(&promise);
         match self.context.audio_context_impl().lock().unwrap().close() {
             Some(_) => {
+                // The rendering thread is gone. Had it been waiting for a
+                // processor to render a quantum, that wait is over.
+                self.context.terminate_audio_worklet();
                 self.global()
                     .as_window()
                     .Document()

@@ -5,6 +5,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crossbeam_channel::Sender;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::reflector::reflect_dom_object;
@@ -19,6 +20,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::window::Window;
 use crate::dom::worklet::{SingleThreadWorkletThreadPool, Worklet};
 use crate::dom::workletglobalscope::{WorkletGlobalScopeInit, WorkletGlobalScopeType};
+use crate::messaging::MainThreadScriptMsg;
 
 /// <https://webaudio.github.io/web-audio-api/#AudioWorklet>
 #[dom_struct]
@@ -28,6 +30,11 @@ pub(crate) struct AudioWorklet {
     #[no_trace]
     #[ignore_malloc_size_of = "Arc"]
     shared: Arc<AudioWorkletShared>,
+    /// The script thread of this worklet, which the rendering thread reports a
+    /// processor to that hangs.
+    #[no_trace]
+    #[ignore_malloc_size_of = "channel"]
+    to_script_thread_sender: Sender<MainThreadScriptMsg>,
 }
 
 impl AudioWorklet {
@@ -52,6 +59,7 @@ impl AudioWorklet {
                     }),
                 ),
                 shared,
+                to_script_thread_sender: window.main_thread_script_chan().clone(),
             }),
             window,
         )
@@ -82,7 +90,18 @@ impl AudioWorklet {
                 .worklet
                 .worklet_thread_pool()
                 .executor(self.worklet.worklet_id()),
+            to_script_thread_sender: self.to_script_thread_sender.clone(),
         }
+    }
+
+    /// Stop the thread of the global scope, because the context was closed and
+    /// will never render again.
+    ///
+    /// The thread first performs the tasks which were queued so far, so that a
+    /// render quantum in flight is still rendered. A processor which is asked to
+    /// render afterwards is gone, which the rendering thread notices at once.
+    pub(crate) fn terminate(&self) {
+        self.worklet.terminate();
     }
 
     /// Queue the construction of a processor in the global scope.

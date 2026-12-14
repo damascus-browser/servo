@@ -10,6 +10,10 @@
 //! and blocks until the processor has rendered that quantum or until the context's
 //! budget for a quantum runs out.
 //!
+//! The processor is only called while the node is actively processing: once
+//! `process()` returned a falsy value, it is not called again before one of the
+//! inputs of the node is actively processing.
+//!
 //! <https://webaudio.github.io/web-audio-api/#AudioWorkletNode>
 
 use std::any::Any;
@@ -29,8 +33,10 @@ use crate::param::{Param, ParamRate, ParamType};
 /// An offline context has no deadline to meet, so that it always waits for the
 /// processor and the rendered buffer does not depend on timing. The limit only
 /// exists so that a processor which never returns does not block the rendering
-/// thread, and with it the control thread, forever.
-pub const OFFLINE_QUANTUM_BUDGET: Duration = Duration::from_secs(30);
+/// thread, and with it the control thread, forever. A processor which exceeds it
+/// has failed: it is never asked to render again, so that a rendering waits this
+/// long at most once for each node.
+pub const OFFLINE_QUANTUM_BUDGET: Duration = Duration::from_secs(5);
 
 /// How long a real-time rendering waits for the processor to render one quantum,
 /// before it plays silence for that quantum.
@@ -85,6 +91,13 @@ pub trait AudioWorkletProcessorHandle: Send {
     ///
     /// This must not block: the rendering thread does the waiting.
     fn process(&self, request: AudioWorkletProcessRequest, reply: Sender<AudioWorkletProcessReply>);
+
+    /// The processor did not render a quantum of an offline rendering within
+    /// [`OFFLINE_QUANTUM_BUDGET`]. It is never asked to render again, and the
+    /// node outputs silence from now on.
+    ///
+    /// This is called on the rendering thread and must not block.
+    fn timed_out(&self);
 }
 
 #[derive(MallocSizeOf)]
@@ -110,6 +123,15 @@ pub(crate) struct AudioWorkletNode {
     processor: Box<dyn AudioWorkletProcessorHandle>,
     /// How long to wait for the processor to render one quantum.
     quantum_budget: Duration,
+    /// Whether a processor which does not render a quantum within the budget has
+    /// failed, which is the case for an offline rendering. A real-time rendering
+    /// plays silence for the quantum and lets the processor catch up.
+    fail_on_timeout: bool,
+    /// <https://webaudio.github.io/web-audio-api/#active-source>
+    ///
+    /// The value that `process()` returned last, initially true. A processor whose
+    /// flag is false is only called while one of its inputs is actively processing.
+    active_source: bool,
     /// The reply of a quantum which was not rendered within the budget. No other
     /// quantum is requested until it arrives, and it is discarded when it does,
     /// since the quantum it was rendered for has already been played as silence.
@@ -122,7 +144,7 @@ impl AudioWorkletNode {
     pub fn new(
         options: AudioWorkletNodeOptions,
         channel_info: ChannelInfo,
-        quantum_budget: Duration,
+        is_offline: bool,
     ) -> Self {
         let params = options
             .params
@@ -143,7 +165,13 @@ impl AudioWorkletNode {
             output_channel_count: options.output_channel_count,
             params,
             processor: options.processor,
-            quantum_budget,
+            quantum_budget: if is_offline {
+                OFFLINE_QUANTUM_BUDGET
+            } else {
+                REAL_TIME_QUANTUM_BUDGET
+            },
+            fail_on_timeout: is_offline,
+            active_source: true,
             late_reply: None,
             failed: false,
         }
@@ -209,15 +237,17 @@ impl AudioWorkletNode {
             return true;
         };
         match late_reply.try_recv() {
-            Ok(AudioWorkletProcessReply::Rendered { .. }) => {
+            Ok(AudioWorkletProcessReply::Rendered { keep_alive, .. }) => {
                 // The processor caught up. Whatever it rendered was for a quantum
                 // which is over, the current one is requested anew.
                 self.late_reply = None;
+                self.active_source = keep_alive;
                 true
             },
             Ok(AudioWorkletProcessReply::Failed) | Err(TryRecvError::Disconnected) => {
                 self.late_reply = None;
                 self.failed = true;
+                self.active_source = false;
                 false
             },
             // The processor is still busy with an earlier quantum.
@@ -254,6 +284,17 @@ impl AudioNodeEngine for AudioWorkletNode {
             return Self::silence(&output_channel_counts);
         }
 
+        // <https://webaudio.github.io/web-audio-api/#actively-processing>
+        // An AudioWorkletNode is actively processing when its active source flag
+        // is true or any AudioNode connected to one of its inputs is actively
+        // processing. A node which is not actively processing outputs silence,
+        // and its processor is not called, until one of its inputs is actively
+        // processing again.
+        let has_active_input = inputs.iter().any(|input| !input.is_empty());
+        if !self.active_source && !has_active_input {
+            return Self::silence(&output_channel_counts);
+        }
+
         let (sender, receiver) = mpsc::channel();
         self.processor.process(
             AudioWorkletProcessRequest {
@@ -267,9 +308,25 @@ impl AudioNodeEngine for AudioWorkletNode {
         );
 
         let outputs = match receiver.recv_timeout(self.quantum_budget) {
-            Ok(AudioWorkletProcessReply::Rendered { outputs, .. }) => outputs,
+            Ok(AudioWorkletProcessReply::Rendered {
+                outputs,
+                keep_alive,
+            }) => {
+                // Set processor's active source flag to ToBoolean(callResult).
+                self.active_source = keep_alive;
+                outputs
+            },
             Ok(AudioWorkletProcessReply::Failed) | Err(RecvTimeoutError::Disconnected) => {
                 self.failed = true;
+                self.active_source = false;
+                return Self::silence(&output_channel_counts);
+            },
+            Err(RecvTimeoutError::Timeout) if self.fail_on_timeout => {
+                // Whatever the processor still renders is discarded along with
+                // the receiver.
+                self.failed = true;
+                self.active_source = false;
+                self.processor.timed_out();
                 return Self::silence(&output_channel_counts);
             },
             Err(RecvTimeoutError::Timeout) => {
@@ -282,7 +339,8 @@ impl AudioNodeEngine for AudioWorkletNode {
         for (index, count) in output_channel_counts.iter().enumerate() {
             let channels = outputs.get(index).map(Vec::as_slice).unwrap_or_default();
             let is_silent = channels.iter().all(|channel| {
-                channel.len() != FRAMES_PER_BLOCK_USIZE || channel.iter().all(|sample| *sample == 0.)
+                channel.len() != FRAMES_PER_BLOCK_USIZE ||
+                    channel.iter().all(|sample| *sample == 0.)
             });
             if is_silent {
                 chunk.blocks.push(Self::silent_block(*count));

@@ -29,7 +29,7 @@ use crate::panner_node::PannerNode;
 use crate::sink::{AudioSink, AudioSinkError};
 use crate::stereo_panner::StereoPannerNode;
 use crate::wave_shaper_node::WaveShaperNode;
-use crate::worklet_node::{AudioWorkletNode, OFFLINE_QUANTUM_BUDGET, REAL_TIME_QUANTUM_BUDGET};
+use crate::worklet_node::AudioWorkletNode;
 use crate::{AudioBackend, AudioStreamReader};
 
 pub type SinkEosCallback = Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>;
@@ -258,11 +258,8 @@ impl AudioRenderThread {
                 // An offline rendering waits for the processor, so that what it
                 // renders does not depend on timing. A real-time rendering can not
                 // afford to, and plays silence if the processor is too slow.
-                let quantum_budget = match self.sink {
-                    Sink::Offline(_) => OFFLINE_QUANTUM_BUDGET,
-                    Sink::RealTime(_) => REAL_TIME_QUANTUM_BUDGET,
-                };
-                Box::new(AudioWorkletNode::new(options, ch, quantum_budget))
+                let is_offline = matches!(self.sink, Sink::Offline(_));
+                Box::new(AudioWorkletNode::new(options, ch, is_offline))
             },
             _ => unimplemented!(),
         };
@@ -272,9 +269,11 @@ impl AudioRenderThread {
             self.graph.add_edge(listener, id.listener());
         }
         if is_dest || is_worklet {
-            // The processor of an AudioWorkletNode has to be called for every
-            // render quantum, whether or not the node is connected to the
-            // destination.
+            // An AudioWorkletNode is rendered whether or not it is connected to
+            // the destination, because its processor can have side effects. The
+            // node itself decides for each render quantum whether its processor
+            // is called, which it is not once the node stopped actively
+            // processing.
             self.graph.add_extra_dest(id);
         }
         Some(id)

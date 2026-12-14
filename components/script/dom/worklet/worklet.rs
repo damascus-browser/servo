@@ -100,6 +100,8 @@ pub(crate) struct Worklet {
     window: Dom<Window>,
     global_type: WorkletGlobalScopeType,
     droppable_field: DroppableField,
+    /// Whether [`Worklet::terminate`] was called.
+    terminated: Cell<bool>,
 }
 
 impl Worklet {
@@ -117,6 +119,26 @@ impl Worklet {
                 thread_pool: LazyCellWithBoxedInitializer::new(thread_pool_constructor),
                 is_thread_pool_initialized: Cell::new(false),
             },
+            terminated: Cell::new(false),
+        }
+    }
+
+    /// Remove the global scope of this worklet from its thread pool, and stop the
+    /// threads of the pool if they belong to this worklet alone. The worklet can
+    /// not be used afterwards: `addModule()` rejects.
+    ///
+    /// The tasks which were queued before are still performed. A task which is
+    /// queued afterwards is dropped without being run.
+    pub(crate) fn terminate(&self) {
+        if self.terminated.replace(true) {
+            return;
+        }
+        // A thread pool which was never used has no threads to stop yet, and
+        // will not get any.
+        if self.droppable_field.is_thread_pool_initialized.get() {
+            let thread_pool = self.droppable_field.thread_pool.clone();
+            thread_pool.exit_worklet(self.droppable_field.worklet_id);
+            thread_pool.quit();
         }
     }
 
@@ -176,6 +198,16 @@ impl WorkletMethods<crate::DomTypeHolder> for Worklet {
             },
         };
         debug!("Adding Worklet module {}.", module_url_record);
+
+        // The global scopes of a terminated worklet are gone, so that there is
+        // nothing left which could load the module.
+        if self.terminated.get() {
+            promise.reject_error(
+                realm,
+                Error::InvalidState(Some("The worklet was terminated".into())),
+            );
+            return promise;
+        }
 
         let global_scope = self.window.as_global_scope();
 
@@ -281,6 +313,11 @@ pub trait WorkletThreadPool: JSTraceable {
     /// A handle for scheduling [`WorkletTask`]s for the [`WorkletGlobalScope`]
     /// represented by the [`WorkletId`], which can be used from other threads.
     fn executor(&self, worklet_id: WorkletId) -> WorkletExecutor;
+    /// Ask the threads of this pool to quit, once they have performed the tasks
+    /// which are queued so far. Only a pool which belongs to a single worklet
+    /// does: the threads of a pool which is shared between worklets live as long
+    /// as the pool.
+    fn quit(&self) {}
 }
 
 /// The `StatelessWorkletThreadPool` executes the associated
@@ -472,7 +509,9 @@ impl WorkletThreadPool for StatelessWorkletThreadPool {
 /// The thread plays all three roles of the [`StatelessWorkletThreadPool`] at once,
 /// so it does not have another thread to hand garbage collection or script
 /// loading over to.
-#[derive(Clone, JSTraceable)]
+///
+/// The pool can not be cloned: dropping it stops the thread.
+#[derive(JSTraceable)]
 pub(crate) struct SingleThreadWorkletThreadPool {
     /// The channel to send data messages to the thread.
     #[no_trace]
@@ -570,6 +609,13 @@ impl WorkletThreadPool for SingleThreadWorkletThreadPool {
             cold_backup_sender: self.data_sender.clone(),
             control_sender: self.control_sender.clone(),
         }
+    }
+
+    fn quit(&self) {
+        // The message is queued behind the tasks which were scheduled so far.
+        // Everything behind it is dropped along with the receiver of the
+        // thread, and whoever waits for a reply of such a task is woken up.
+        let _ = self.data_sender.send(WorkletData::Quit);
     }
 }
 
@@ -886,6 +932,7 @@ impl WorkletThread {
     /// Fetch and invoke a worklet script.
     /// <https://html.spec.whatwg.org/multipage/#fetch-a-worklet-script-graph>
     #[allow(clippy::too_many_arguments)]
+    #[expect(unsafe_code)]
     fn fetch_and_invoke_a_worklet_script(
         &self,
         global_scope: &WorkletGlobalScope,

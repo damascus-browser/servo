@@ -121,6 +121,9 @@ pub(crate) struct BaseAudioContext {
     listener: MutNullableDom<AudioListener>,
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet>
     audio_worklet: MutNullableDom<AudioWorklet>,
+    /// Whether the thread of the audio worklet was stopped, or is not to be
+    /// started anymore, because this context was closed.
+    audio_worklet_terminated: Cell<bool>,
     /// Resume promises which are soon to be fulfilled by a queued task.
     in_flight_resume_promises_queue: DomRefCell<VecDeque<(BoxedSliceOfPromises, ErrorResult)>>,
     /// <https://webaudio.github.io/web-audio-api/#pendingresumepromises>
@@ -161,6 +164,7 @@ impl BaseAudioContext {
             destination: Default::default(),
             listener: Default::default(),
             audio_worklet: Default::default(),
+            audio_worklet_terminated: Cell::new(false),
             in_flight_resume_promises_queue: Default::default(),
             pending_resume_promises: Default::default(),
             decode_resolvers: Default::default(),
@@ -258,8 +262,23 @@ impl BaseAudioContext {
         self.state.set(state);
     }
 
+    /// Stop the thread of the audio worklet of this context, if it has one.
+    ///
+    /// This is for a context which was closed, whose rendering thread does not
+    /// render another quantum. The thread and the JS runtime of the worklet would
+    /// otherwise live until the `AudioWorklet` object is garbage collected.
+    pub(crate) fn terminate_audio_worklet(&self) {
+        self.audio_worklet_terminated.set(true);
+        if let Some(audio_worklet) = self.audio_worklet.get() {
+            audio_worklet.terminate();
+        }
+    }
+
     /// <https://webaudio.github.io/web-audio-api/#unloading-a-document>
     pub(crate) fn close_from_document_unload(&self, cx: &mut JSContext) {
+        // An OfflineAudioContext which is done rendering is not marked as closed.
+        self.terminate_audio_worklet();
+
         if self.state.get() == AudioContextState::Closed {
             return;
         }
@@ -358,8 +377,13 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
     fn AudioWorklet(&self, cx: &mut JSContext) -> DomRoot<AudioWorklet> {
         let global = self.global();
         let window = global.as_window();
-        self.audio_worklet
-            .or_init(|| AudioWorklet::new(cx, window, self.sample_rate))
+        let audio_worklet = self
+            .audio_worklet
+            .or_init(|| AudioWorklet::new(cx, window, self.sample_rate));
+        if self.audio_worklet_terminated.get() {
+            audio_worklet.terminate();
+        }
+        audio_worklet
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-currenttime>

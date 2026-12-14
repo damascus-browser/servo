@@ -14,10 +14,10 @@ use js::context::JSContext;
 use js::jsapi::{HandleValueArray, Heap, IsCallable, IsConstructor, JSObject, JSPROP_ENUMERATE};
 use js::jsval::{JSVal, ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{
-    Call, Construct1, JS_ClearPendingException, JS_DefineProperty, JS_FreezeObject,
-    JS_GetPendingException, JS_NewPlainObject, NewArrayObject,
+    Call, Construct1, JS_ClearPendingException, JS_DefineElement2, JS_DefineProperty,
+    JS_FreezeObject, JS_GetElement, JS_GetPendingException, JS_NewPlainObject, NewArrayObject1,
 };
-use js::rust::{HandleValue, ToBoolean};
+use js::rust::{HandleObject, HandleValue, MutableHandleObject, ToBoolean};
 use js::typedarray::{Float32, Float32Array};
 use script_bindings::callback::{HasCallbackHolder, RootedCallback};
 use script_bindings::cell::DomRefCell;
@@ -30,7 +30,7 @@ use servo_constellation_traits::{MessagePortImpl, StructuredSerializedData};
 use servo_media::audio::block::FRAMES_PER_BLOCK_USIZE;
 use servo_media::audio::worklet_node::{
     AudioWorkletParamOptions, AudioWorkletProcessReply, AudioWorkletProcessRequest,
-    AudioWorkletProcessorHandle,
+    AudioWorkletProcessorHandle, OFFLINE_QUANTUM_BUDGET,
 };
 use servo_url::{MutableOrigin, ServoUrl};
 
@@ -57,7 +57,10 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageport::MessagePort;
 use crate::dom::worklet::WorkletExecutor;
 use crate::dom::workletglobalscope::{WorkletGlobalScope, WorkletGlobalScopeInit};
+use crate::messaging::{CommonScriptMsg, MainThreadScriptMsg};
 use crate::realms::enter_auto_realm;
+use crate::runtime::script_runtime::ScriptThreadEventCategory;
+use crate::tasks::task_source::TaskSourceName;
 
 /// Identifies an `AudioWorkletProcessor`, and the `AudioWorkletNode` it belongs
 /// to, across the control thread, the rendering thread and the worklet thread.
@@ -113,6 +116,22 @@ pub(crate) struct AudioWorkletProcessorConstructionData {
 pub(crate) struct AudioWorkletProcessorConnection {
     pub(crate) id: AudioWorkletProcessorId,
     pub(crate) executor: WorkletExecutor,
+    /// The script thread of the `AudioWorkletNode`. A processor which hangs can
+    /// not report its own failure, so that the rendering thread does.
+    pub(crate) to_script_thread_sender: crossbeam_channel::Sender<MainThreadScriptMsg>,
+}
+
+impl AudioWorkletProcessorConnection {
+    /// Have the global scope forget the processor, which is never called again.
+    fn forget_processor(&self) {
+        let id = self.id;
+        self.executor
+            .schedule_a_worklet_task(Box::new(move |cx, global| {
+                if let Some(global) = global.downcast::<AudioWorkletGlobalScope>() {
+                    global.processors.safe_borrow_mut(cx.no_gc()).remove(&id);
+                }
+            }));
+    }
 }
 
 impl AudioWorkletProcessorHandle for AudioWorkletProcessorConnection {
@@ -133,19 +152,34 @@ impl AudioWorkletProcessorHandle for AudioWorkletProcessorConnection {
                 let _ = reply.send(result);
             }));
     }
+
+    fn timed_out(&self) {
+        // The worklet thread is busy, possibly forever. Whenever it is done, it
+        // drops the processor instead of calling it again.
+        self.forget_processor();
+        let id = self.id;
+        let message = format!(
+            "The AudioWorkletProcessor did not render a quantum within {} seconds",
+            OFFLINE_QUANTUM_BUDGET.as_secs()
+        );
+        let _ = self
+            .to_script_thread_sender
+            .send(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+                ScriptThreadEventCategory::WorkletEvent,
+                Box::new(task!(fire_processor_timeout_error: move |cx| {
+                    AudioWorkletNode::fire_processor_error(cx, id, message, String::new(), 0, 0);
+                })),
+                None,
+                TaskSourceName::DOMManipulation,
+            )));
+    }
 }
 
 impl Drop for AudioWorkletProcessorConnection {
     fn drop(&mut self) {
         // The node is no longer part of the audio graph, so that the processor
         // will never be called again.
-        let id = self.id;
-        self.executor
-            .schedule_a_worklet_task(Box::new(move |cx, global| {
-                if let Some(global) = global.downcast::<AudioWorkletGlobalScope>() {
-                    global.processors.safe_borrow_mut(cx.no_gc()).remove(&id);
-                }
-            }));
+        self.forget_processor();
     }
 }
 
@@ -193,8 +227,7 @@ pub(crate) struct AudioWorkletGlobalScope {
     processor_constructors: DomRefCell<HashMapTracedValues<String, Box<Heap<JSVal>>>>,
     /// The processors that were constructed and did not throw so far.
     #[ignore_malloc_size_of = "mozjs"]
-    processors:
-        DomRefCell<HashMapTracedValues<AudioWorkletProcessorId, Box<ConstructedProcessor>>>,
+    processors: DomRefCell<HashMapTracedValues<AudioWorkletProcessorId, Box<ConstructedProcessor>>>,
     /// The port of the
     /// <https://webaudio.github.io/web-audio-api/#pending-processor-construction-data>
     pending_processor_port: MutNullableDom<MessagePort>,
@@ -423,36 +456,92 @@ impl AudioWorkletGlobalScope {
 
     #[expect(unsafe_code)]
     /// Create the `sequence<sequence<Float32Array>>` that `process()` is called
-    /// with for its inputs or outputs, and push every `Float32Array` to `arrays`.
+    /// with for its inputs or outputs, and store it in `result`.
+    ///
+    /// Creating an array or freezing one can collect garbage, which moves the
+    /// objects that were created so far. Every object is therefore held by a
+    /// `Rooted` until it is an element of a rooted array. A `rooted_vec!` would
+    /// not do: the roots of the embedding are not traced by a minor collection,
+    /// which leaves the pointers to moved objects in such a vector dangling.
     fn new_port_arrays(
         cx: &mut JSContext,
         ports: &[Vec<Vec<f32>>],
-        arrays: &mut Vec<JSVal>,
-    ) -> Result<*mut JSObject, ErrorInfo> {
+        mut result: MutableHandleObject,
+    ) -> Result<(), ErrorInfo> {
         let failed = || Self::error("Failed to create the buffers of the processor");
-        rooted_vec!(let mut port_values);
-        for channels in ports {
-            rooted_vec!(let mut channel_values);
-            for samples in channels {
+        result.set(unsafe { NewArrayObject1(cx, ports.len()) });
+        if result.is_null() {
+            return Err(failed());
+        }
+        for (port_index, channels) in ports.iter().enumerate() {
+            rooted!(&in(cx) let port = unsafe { NewArrayObject1(cx, channels.len()) });
+            if port.is_null() {
+                return Err(failed());
+            }
+            for (channel_index, samples) in channels.iter().enumerate() {
                 rooted!(&in(cx) let mut array = ptr::null_mut::<JSObject>());
                 create_buffer_source::<Float32>(cx, samples, array.handle_mut())
                     .map_err(|_| failed())?;
-                channel_values.push(ObjectValue(array.get()));
-                arrays.push(ObjectValue(array.get()));
+                if !unsafe {
+                    JS_DefineElement2(
+                        cx,
+                        port.handle(),
+                        channel_index as u32,
+                        array.handle(),
+                        JSPROP_ENUMERATE as u32,
+                    )
+                } {
+                    return Err(failed());
+                }
             }
-            let channel_values = HandleValueArray::from(&channel_values);
-            rooted!(&in(cx) let port = unsafe { NewArrayObject(cx, &channel_values) });
-            if port.is_null() || !unsafe { JS_FreezeObject(cx, port.handle()) } {
+            if !unsafe { JS_FreezeObject(cx, port.handle()) } ||
+                !unsafe {
+                    JS_DefineElement2(
+                        cx,
+                        result.handle(),
+                        port_index as u32,
+                        port.handle(),
+                        JSPROP_ENUMERATE as u32,
+                    )
+                }
+            {
                 return Err(failed());
             }
-            port_values.push(ObjectValue(port.get()));
         }
-        let port_values = HandleValueArray::from(&port_values);
-        rooted!(&in(cx) let result = unsafe { NewArrayObject(cx, &port_values) });
-        if result.is_null() || !unsafe { JS_FreezeObject(cx, result.handle()) } {
+        if !unsafe { JS_FreezeObject(cx, result.handle()) } {
             return Err(failed());
         }
-        Ok(result.get())
+        Ok(())
+    }
+
+    #[expect(unsafe_code)]
+    /// Copy the samples out of the `Float32Array` at `ports[port_index][channel_index]`,
+    /// where `ports` was created by [`Self::new_port_arrays`]. The arrays which hold
+    /// the `Float32Array`s are frozen, so that it is the one that was put there.
+    ///
+    /// Returns `None` if the array does not hold a render quantum anymore, which
+    /// is the case if the processor detached or transferred its buffer.
+    fn read_port_array(
+        cx: &mut JSContext,
+        ports: HandleObject,
+        port_index: usize,
+        channel_index: usize,
+    ) -> Option<Vec<f32>> {
+        rooted!(&in(cx) let mut port = UndefinedValue());
+        if !unsafe { JS_GetElement(cx, ports, port_index as u32, port.handle_mut()) } ||
+            !port.is_object()
+        {
+            return None;
+        }
+        rooted!(&in(cx) let port = port.to_object());
+        rooted!(&in(cx) let mut array = UndefinedValue());
+        if !unsafe { JS_GetElement(cx, port.handle(), channel_index as u32, array.handle_mut()) } ||
+            !array.is_object()
+        {
+            return None;
+        }
+        let samples = Float32Array::from(array.to_object()).ok()?.to_vec()?;
+        (samples.len() == FRAMES_PER_BLOCK_USIZE).then_some(samples)
     }
 
     #[expect(unsafe_code)]
@@ -469,23 +558,17 @@ impl AudioWorkletGlobalScope {
         let failed = || Self::error("Failed to create the buffers of the processor");
         rooted!(&in(cx) let processor_object = processor.to_object());
 
-        // The arrays are created anew for every quantum, and they are kept alive
-        // by the arrays which hold them, which are rooted below.
-        let mut input_arrays = Vec::new();
-        rooted!(&in(cx) let inputs = Self::new_port_arrays(cx, &request.inputs, &mut input_arrays)?);
+        // The arrays are created anew for every quantum.
+        rooted!(&in(cx) let mut inputs = ptr::null_mut::<JSObject>());
+        Self::new_port_arrays(cx, &request.inputs, inputs.handle_mut())?;
 
         let silent_outputs: Vec<Vec<Vec<f32>>> = request
             .output_channel_counts
             .iter()
             .map(|count| vec![vec![0.; FRAMES_PER_BLOCK_USIZE]; *count as usize])
             .collect();
-        rooted_vec!(let mut output_arrays);
-        let mut created_output_arrays = Vec::new();
-        rooted!(&in(cx) let outputs =
-            Self::new_port_arrays(cx, &silent_outputs, &mut created_output_arrays)?);
-        for array in created_output_arrays {
-            output_arrays.push(array);
-        }
+        rooted!(&in(cx) let mut outputs = ptr::null_mut::<JSObject>());
+        Self::new_port_arrays(cx, &silent_outputs, outputs.handle_mut())?;
 
         // The parameters, keyed by the names of the parameter descriptors.
         rooted!(&in(cx) let parameters = unsafe { JS_NewPlainObject(cx) });
@@ -535,6 +618,9 @@ impl AudioWorkletGlobalScope {
             ));
         }
 
+        // Nothing collects garbage between the arguments being put in the vector
+        // and them being handed to the callee, which is all that the vector, whose
+        // values a minor collection does not update, can be relied on for.
         rooted_vec!(let mut arguments);
         arguments.push(ObjectValue(inputs.get()));
         arguments.push(ObjectValue(outputs.get()));
@@ -556,27 +642,24 @@ impl AudioWorkletGlobalScope {
 
         // Copy what the processor wrote to the buffers of its outputs. A buffer
         // which the processor detached is silent.
-        let mut output_arrays = output_arrays.iter();
-        let mut rendered = Vec::with_capacity(silent_outputs.len());
-        for channels in silent_outputs {
-            let mut rendered_channels = Vec::with_capacity(channels.len());
-            for mut samples in channels {
-                let array = output_arrays
-                    .next()
-                    .and_then(|value| Float32Array::from(value.to_object()).ok());
-                if let Some(written) = array.as_ref().and_then(|array| array.to_vec()) &&
-                    written.len() == FRAMES_PER_BLOCK_USIZE
+        let keep_alive = unsafe { ToBoolean(result.handle()) };
+        let mut rendered = silent_outputs;
+        for (port_index, channels) in rendered.iter_mut().enumerate() {
+            for (channel_index, samples) in channels.iter_mut().enumerate() {
+                if let Some(written) =
+                    Self::read_port_array(cx, outputs.handle(), port_index, channel_index)
                 {
-                    samples = written;
+                    *samples = written;
                 }
-                rendered_channels.push(samples);
             }
-            rendered.push(rendered_channels);
+        }
+        if JS_IsExceptionPending(cx) {
+            return Err(self.take_pending_exception(cx));
         }
 
         Ok(AudioWorkletProcessReply::Rendered {
             outputs: rendered,
-            keep_alive: unsafe { ToBoolean(result.handle()) },
+            keep_alive,
         })
     }
 }

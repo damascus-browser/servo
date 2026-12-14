@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use js::conversions::ToJSValConvertible;
 use js::jsval::UndefinedValue;
 use js::rust::HandleObject;
-use js::conversions::ToJSValConvertible;
 use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
 use script_bindings::weakref::WeakRef;
 use servo_media::audio::audio_node::{AudioNodeInit, AudioNodeType};
@@ -20,9 +20,7 @@ use servo_media::audio::param::{ParamRate, ParamType};
 use servo_media::audio::worklet_node::AudioWorkletNodeOptions as ServoMediaAudioWorkletNodeOptions;
 use stylo_atoms::Atom;
 
-use crate::dom::audio::audionode::{
-    AudioNode, AudioNodeOptionsHelper, MAX_CHANNEL_COUNT, UnwrappedAudioNodeOptions,
-};
+use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper, UnwrappedAudioNodeOptions};
 use crate::dom::audio::audioparam::AudioParam;
 use crate::dom::audio::audioparammap::AudioParamMap;
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
@@ -54,6 +52,9 @@ use crate::dom::messageport::MessagePort;
 use crate::dom::types::ErrorEvent;
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
+
+/// The most inputs, and the most outputs, that an `AudioWorkletNode` can have.
+const MAX_WORKLET_NODE_PORTS: u32 = 256;
 
 /// The source of the identifiers of the processors.
 static NEXT_PROCESSOR_ID: AtomicU64 = AtomicU64::new(1);
@@ -114,12 +115,9 @@ impl AudioWorkletNode {
         lineno: u32,
         column: u32,
     ) {
-        let Some(node) = NODES.with(|nodes| {
-            nodes
-                .borrow_mut()
-                .remove(&id)
-                .and_then(|node| node.root())
-        }) else {
+        let Some(node) =
+            NODES.with(|nodes| nodes.borrow_mut().remove(&id).and_then(|node| node.root()))
+        else {
             return;
         };
         let global = node.global();
@@ -184,7 +182,10 @@ impl AudioWorkletNodeMethods<crate::DomTypeHolder> for AudioWorkletNode {
                 // Step 3.1. If any value in outputChannelCount is zero or greater
                 // than the implementation's maximum number of channels, throw a
                 // NotSupportedError and abort the remaining steps.
-                if counts.iter().any(|count| AudioNode::channel_count_check(*count)) {
+                if counts
+                    .iter()
+                    .any(|count| AudioNode::channel_count_check(*count))
+                {
                     return Err(Error::NotSupported(Some(
                         "Output channel count not supported".into(),
                     )));
@@ -203,11 +204,16 @@ impl AudioWorkletNodeMethods<crate::DomTypeHolder> for AudioWorkletNode {
             // of the outputs is decided by the rendering thread.
             None => None,
         };
-        // The audio graph indexes its ports with a small integer.
-        if number_of_inputs > MAX_CHANNEL_COUNT || number_of_outputs > MAX_CHANNEL_COUNT {
-            return Err(Error::NotSupported(Some(
-                "Too many inputs or outputs".into(),
-            )));
+        // The specification does not limit the number of inputs and outputs. An
+        // implementation has to: every one of them costs a buffer on the rendering
+        // thread and an array in the worklet for each render quantum, so that
+        // content could otherwise exhaust memory with a single node. A count
+        // above the limit is not supported, which is reported like the other
+        // configurations that an implementation does not support.
+        if number_of_inputs > MAX_WORKLET_NODE_PORTS || number_of_outputs > MAX_WORKLET_NODE_PORTS {
+            return Err(Error::NotSupported(Some(format!(
+                "An AudioWorkletNode can not have more than {MAX_WORKLET_NODE_PORTS} inputs or outputs"
+            ))));
         }
 
         let node_options =
