@@ -21,8 +21,8 @@ use script_bindings::inheritance::Castable;
 use script_bindings::reflector::DomObject;
 use servo_media::ServoMedia;
 use servo_media::codec::{
-    AudioCodec, CodecConfig, CodecEvent, CodecEventSink, CodecInput, CodecOutput, MediaCodec,
-    VideoCodec,
+    AudioCodec, CodecConfig, CodecError, CodecEvent, CodecEventSink, CodecInput, CodecOutput,
+    MediaCodec, VideoCodec,
 };
 use stylo_atoms::Atom;
 
@@ -120,6 +120,11 @@ pub(crate) fn backend_supports(config: &CodecConfig) -> bool {
 /// alive until its work is done.
 const MAX_LIVE_CODECS: usize = 32;
 
+/// The same, including the implementations that the codecs let go of and that have not
+/// released their thread and pipeline yet. That normally takes next to no time, and is not
+/// waited for.
+const MAX_LIVE_AND_ENDING_CODECS: usize = 4 * MAX_LIVE_CODECS;
+
 /// The number of inputs that a codec implementation is given before it reported that it
 /// processed earlier ones. With that many inputs in flight the codec is saturated.
 const MAX_INPUTS_IN_FLIGHT: usize = 8;
@@ -133,20 +138,24 @@ type CodecSlot = RefCell<Option<Box<dyn MediaCodec>>>;
 
 thread_local! {
     /// The codec implementations of the globals of this thread, by the address of the
-    /// global.
-    static LIVE_CODECS: RefCell<HashMap<usize, Vec<Weak<CodecSlot>>>> = RefCell::default();
+    /// global: where each of them is kept, and what tells whether it still holds resources.
+    /// An implementation that was let go of can take a while to release its thread and
+    /// pipeline, and counts until it has.
+    static LIVE_CODECS: RefCell<HashMap<usize, Vec<(Weak<CodecSlot>, std::sync::Weak<()>)>>> =
+        RefCell::default();
 }
 
 fn global_key(global: &GlobalScope) -> usize {
     std::ptr::from_ref(global) as usize
 }
 
-/// Releases the codec implementations of the codecs of `global`, which stops their threads
-/// and pipelines and lets go of their interfaces. This is done when the global goes away:
-/// codecs with unfinished work would otherwise stay around for as long as the thread.
+/// Releases the codec implementations of the codecs of `global`, which makes them stop
+/// their threads and pipelines and let go of their interfaces, without waiting for that.
+/// This is done when the global goes away: codecs with unfinished work would otherwise stay
+/// around for as long as the thread.
 pub(crate) fn release_codecs_of_global(global: &GlobalScope) {
     let slots = LIVE_CODECS.with_borrow_mut(|codecs| codecs.remove(&global_key(global)));
-    for slot in slots.into_iter().flatten() {
+    for (slot, _) in slots.into_iter().flatten() {
         let codec = slot.upgrade().and_then(|slot| slot.borrow_mut().take());
         drop(codec);
     }
@@ -300,8 +309,18 @@ fn ensure_codec<T: CodecHost + 'static>(host: &T) -> Result<(), Error> {
     let key = global_key(&host.global());
     let has_room = LIVE_CODECS.with_borrow_mut(|codecs| {
         let codecs = codecs.entry(key).or_default();
-        codecs.retain(|slot| slot.upgrade().is_some_and(|slot| slot.borrow().is_some()));
-        codecs.len() < MAX_LIVE_CODECS
+        codecs.retain(|(_, resources)| resources.strong_count() > 0);
+        let in_use = codecs
+            .iter()
+            .filter(|(slot, resources)| {
+                slot.upgrade().is_some_and(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|codec| codec.resources().ptr_eq(resources))
+                })
+            })
+            .count();
+        in_use < MAX_LIVE_CODECS && codecs.len() < MAX_LIVE_AND_ENDING_CODECS
     });
     if !has_room {
         return Err(Error::QuotaExceeded {
@@ -311,16 +330,23 @@ fn ensure_codec<T: CodecHost + 'static>(host: &T) -> Result<(), Error> {
     }
     let codec = ServoMedia::get()
         .create_codec(event_sink(host))
-        .map_err(|error| Error::NotSupported(Some(format!("{error:?}"))))?;
+        .map_err(|error| match error {
+            CodecError::TooManyCodecs => Error::QuotaExceeded {
+                quota: None,
+                requested: None,
+            },
+            error => Error::NotSupported(Some(format!("{error:?}"))),
+        })?;
     if let Some((config_id, config)) = core.config.borrow().as_ref() {
         codec.configure(*config_id, config.clone());
     }
+    let resources = codec.resources();
     *core.codec.borrow_mut() = Some(codec);
     LIVE_CODECS.with_borrow_mut(|codecs| {
         codecs
             .entry(key)
             .or_default()
-            .push(Rc::downgrade(&core.codec))
+            .push((Rc::downgrade(&core.codec), resources))
     });
     Ok(())
 }

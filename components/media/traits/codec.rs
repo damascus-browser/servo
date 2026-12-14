@@ -232,6 +232,8 @@ pub type CodecEventSink = Box<dyn Fn(CodecEvent) + Send + Sync>;
 pub enum CodecError {
     /// The backend has no codecs.
     NotSupported,
+    /// There are too many codecs already.
+    TooManyCodecs,
     Backend(String),
 }
 
@@ -244,4 +246,10 @@ pub trait MediaCodec: Send {
     /// Completes all inputs that were sent earlier, and then reports
     /// [`CodecEvent::FlushDone`] with `flush_id`.
     fn flush(&self, flush_id: u64);
+    /// Can be upgraded for as long as the codec holds system resources, such as threads.
+    /// Dropping a codec does not wait for those to be released, so that this can be the
+    /// case for some time after the codec was dropped.
+    fn resources(&self) -> std::sync::Weak<()> {
+        std::sync::Weak::new()
+    }
 }

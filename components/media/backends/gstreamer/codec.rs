@@ -12,10 +12,10 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use byte_slice_cast::*;
@@ -38,6 +38,10 @@ const TIMESTAMP_OFFSET: i64 = 100 * 365 * 24 * 3_600 * 1_000_000;
 /// How long a pipeline may go without any sign of progress, while it is waited for, before
 /// it is considered to be stuck.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the chunks of an encoder that are still missing are waited for, without any
+/// arriving, before its stream is ended.
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the progress of a pipeline is looked at while it is waited for.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -165,12 +169,31 @@ enum Command {
     Flush(u64),
 }
 
+/// The number of codecs of this process whose threads have not ended yet.
+static LIVE_CODECS: AtomicUsize = AtomicUsize::new(0);
+
+/// The number of codecs that a process can have, including the ones that were dropped and
+/// are still releasing their pipelines.
+const MAX_LIVE_CODECS: usize = 256;
+
+/// Owned by the thread of a codec, and dropped when the thread ends.
+struct LiveCodec {
+    /// What [`MediaCodec::resources`] refers to.
+    _resources: Arc<()>,
+}
+
+impl Drop for LiveCodec {
+    fn drop(&mut self) {
+        LIVE_CODECS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A [`MediaCodec`] backed by GStreamer elements.
 pub struct GStreamerCodec {
     /// `None` once the codec is being dropped.
     sender: Option<Sender<Command>>,
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    resources: Weak<()>,
 }
 
 impl Drop for GStreamerCodec {
@@ -178,25 +201,35 @@ impl Drop for GStreamerCodec {
         // Nothing is reported any more, which also makes the thread of the codec skip the
         // work that is still queued, and stop waiting for its pipeline.
         self.shared.failed.store(true, Ordering::Release);
-        // Without a sender, the thread ends as soon as it is done with its current command.
+        // Without a sender, the thread ends as soon as it is done with its current command
+        // and has stopped its pipeline. That can take as long as the element that is
+        // working needs for its current buffer, so the thread is not waited for: it is
+        // left to end on its own.
         self.sender.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
 impl GStreamerCodec {
     pub fn new(sink: CodecEventSink) -> Result<Self, CodecError> {
+        if LIVE_CODECS.fetch_add(1, Ordering::AcqRel) >= MAX_LIVE_CODECS {
+            LIVE_CODECS.fetch_sub(1, Ordering::AcqRel);
+            return Err(CodecError::TooManyCodecs);
+        }
+        let resources = Arc::new(());
+        let live_codec = LiveCodec {
+            _resources: resources.clone(),
+        };
         let (sender, receiver) = mpsc::channel();
         let shared = Arc::new(Shared {
             sink,
             failed: AtomicBool::new(false),
         });
         let worker_shared = shared.clone();
-        let thread = thread::Builder::new()
+        thread::Builder::new()
             .name("WebCodecs".to_owned())
             .spawn(move || {
+                // Dropped last, when the pipeline of the worker is gone as well.
+                let _live_codec = live_codec;
                 let shared = worker_shared.clone();
                 let worker = Worker {
                     shared: worker_shared,
@@ -204,7 +237,8 @@ impl GStreamerCodec {
                     active: None,
                 };
                 // Whatever goes wrong, the users of the codec have to hear about it: they
-                // are waiting for its events.
+                // are waiting for its events. (The pipeline of the worker is stopped when
+                // it is dropped, also while unwinding.)
                 if panic::catch_unwind(AssertUnwindSafe(move || worker.run(receiver))).is_err() {
                     shared.fail("The codec stopped unexpectedly".to_owned());
                 }
@@ -213,7 +247,7 @@ impl GStreamerCodec {
         Ok(Self {
             sender: Some(sender),
             shared,
-            thread: Some(thread),
+            resources: Arc::downgrade(&resources),
         })
     }
 
@@ -241,6 +275,10 @@ impl MediaCodec for GStreamerCodec {
 
     fn flush(&self, flush_id: u64) {
         self.send(Command::Flush(flush_id));
+    }
+
+    fn resources(&self) -> Weak<()> {
+        self.resources.clone()
     }
 }
 
@@ -345,6 +383,15 @@ struct ActivePipeline {
     /// Whether the pipeline has to be replaced by a new one for a key frame to be encoded
     /// when it is asked for.
     restarts_for_key_frames: bool,
+    /// Whether the chunks of all frames have to arrive before the stream is ended.
+    awaits_outputs: bool,
+}
+
+impl Drop for ActivePipeline {
+    fn drop(&mut self) {
+        // Without this the elements of the pipeline, and their threads, are never freed.
+        let _ = self.pipeline.set_state(gstreamer::State::Null);
+    }
 }
 
 impl ActivePipeline {
@@ -410,11 +457,9 @@ impl Worker {
             }
         }
         // The codec was dropped: stop without waiting for pending work, and without
-        // reporting anything further.
+        // reporting anything further. Dropping the pipeline stops it.
         self.shared.failed.store(true, Ordering::Release);
-        if let Some(active) = self.active.take() {
-            let _ = active.pipeline.set_state(gstreamer::State::Null);
-        }
+        self.active.take();
     }
 
     /// Completes the work of the active pipeline, if any, and disposes of it.
@@ -427,6 +472,24 @@ impl Worker {
                 .timeline
                 .ends_without_output
                 .store(true, Ordering::Release);
+        }
+        if active.awaits_outputs {
+            // The encoder of VideoToolbox can lose the frames that it is still working on
+            // when its stream ends. It encodes every frame without waiting for a later one,
+            // so the stream is only ended once the chunks of all frames have arrived.
+            let mut last_progress = (active.progress(), Instant::now());
+            while active.timeline.outputs.load(Ordering::Acquire) < active.frames &&
+                !self.shared.failed.load(Ordering::Acquire)
+            {
+                thread::sleep(POLL_INTERVAL);
+                let progress = active.progress();
+                if progress != last_progress.0 {
+                    last_progress = (progress, Instant::now());
+                } else if last_progress.1.elapsed() > OUTPUT_TIMEOUT {
+                    // The end of the stream is the last chance for the missing chunks.
+                    break;
+                }
+            }
         }
         if !self.shared.failed.load(Ordering::Acquire) && active.appsrc.end_of_stream().is_ok() {
             // Wait for the end of the stream to arrive at the end of the pipeline, for as
@@ -455,8 +518,14 @@ impl Worker {
                 self.shared
                     .fail("None of the chunks could be decoded".to_owned());
             }
+            if active.awaits_outputs &&
+                active.timeline.outputs.load(Ordering::Acquire) < active.frames
+            {
+                // Never lose frames silently.
+                self.shared
+                    .fail("The encoder did not encode all of the frames".to_owned());
+            }
         }
-        let _ = active.pipeline.set_state(gstreamer::State::Null);
     }
 
     fn process(&mut self, input: CodecInput) -> Result<(), String> {
@@ -690,10 +759,69 @@ impl BitReader<'_> {
     }
 }
 
-/// The uncompressed header of a VP9 frame. Returns `None` if the header is truncated.
-/// <https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.6-20160331-draft.pdf>
+/// The frames of a VP9 chunk: more than one if the chunk is a superframe, which ends with
+/// an index of the sizes of its frames. Returns `None` if the index is not valid.
+/// (Annex B of the specification of the bitstream.)
+fn vp9_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
+    let Some(marker) = data.last().copied().filter(|marker| marker & 0xe0 == 0xc0) else {
+        return Some(vec![data]);
+    };
+    let frame_count = usize::from(marker & 7) + 1;
+    let bytes_per_size = usize::from((marker >> 3) & 3) + 1;
+    let index_size = 2 + frame_count * bytes_per_size;
+    let index_start = data.len().checked_sub(index_size)?;
+    if data[index_start] != marker {
+        // Not an index: the last byte only looks like the marker of one.
+        return Some(vec![data]);
+    }
+    let mut frames = Vec::with_capacity(frame_count);
+    let mut rest = &data[..index_start];
+    for size in data[index_start + 1..data.len() - 1].chunks_exact(bytes_per_size) {
+        let size = size
+            .iter()
+            .rev()
+            .fold(0usize, |size, byte| size << 8 | usize::from(*byte));
+        let (frame, remainder) = rest.split_at_checked(size)?;
+        frames.push(frame);
+        rest = remainder;
+    }
+    Some(frames)
+}
+
+/// Looks at every frame of a VP9 chunk. Returns `None` if a header is truncated.
 fn inspect_vp9_chunk(data: &[u8], key: bool) -> Option<ChunkKind> {
+    let Some(frames) = vp9_frames(data) else {
+        return Some(ChunkKind::Invalid(
+            "The index of a VP9 superframe is not valid",
+        ));
+    };
+    let mut has_output = false;
+    for (index, frame) in frames.iter().enumerate() {
+        // A frame of one byte, or none, stands for a frame that is skipped.
+        if frame.len() <= 1 && frames.len() > 1 {
+            continue;
+        }
+        match inspect_vp9_frame(frame, key && index == 0)? {
+            ChunkKind::Invalid(reason) => return Some(ChunkKind::Invalid(reason)),
+            ChunkKind::WithOutput => has_output = true,
+            ChunkKind::WithoutOutput => {},
+        }
+    }
+    Some(if has_output {
+        ChunkKind::WithOutput
+    } else {
+        ChunkKind::WithoutOutput
+    })
+}
+
+/// The uncompressed header of a VP9 frame, as far as it says what the size of the frame
+/// is. Returns `None` if the header is truncated.
+/// <https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.6-20160331-draft.pdf>
+fn inspect_vp9_frame(data: &[u8], key: bool) -> Option<ChunkKind> {
     const INVALID: ChunkKind = ChunkKind::Invalid("A chunk is not a VP9 frame");
+    const UNSUPPORTED_SIZE: ChunkKind =
+        ChunkKind::Invalid("The size of a VP9 frame is not supported");
+    const SYNC_CODE: u32 = 0x498342;
     let mut bits = BitReader { data, position: 0 };
     if bits.read(2)? != 2 {
         return Some(INVALID);
@@ -712,11 +840,18 @@ fn inspect_vp9_chunk(data: &[u8], key: bool) -> Option<ChunkKind> {
     }
     let is_key_frame = bits.read(1)? == 0;
     let is_shown = bits.read(1)? == 1;
-    let _error_resilient_mode = bits.read(1)?;
+    let error_resilient_mode = bits.read(1)? == 1;
+    // frame_size()
+    let has_supported_size = |bits: &mut BitReader| {
+        let width = bits.read(16)? + 1;
+        let height = bits.read(16)? + 1;
+        Some(is_supported_frame_size(width, height))
+    };
     if is_key_frame {
-        if bits.read(24)? != 0x498342 {
+        if bits.read(24)? != SYNC_CODE {
             return Some(INVALID);
         }
+        // color_config()
         if profile >= 2 {
             let _ten_or_twelve_bit = bits.read(1)?;
         }
@@ -730,19 +865,62 @@ fn inspect_vp9_chunk(data: &[u8], key: bool) -> Option<ChunkKind> {
         } else if has_subsampling_bits {
             let _reserved = bits.read(1)?;
         }
-        let width = bits.read(16)? + 1;
-        let height = bits.read(16)? + 1;
-        if !is_supported_frame_size(width, height) {
-            return Some(ChunkKind::Invalid(
-                "The size of a VP9 frame is not supported",
-            ));
+        if !has_supported_size(&mut bits)? {
+            return Some(UNSUPPORTED_SIZE);
         }
-    } else if key {
-        return Some(ChunkKind::Invalid("A key chunk is not a VP9 key frame"));
+    } else {
+        if key {
+            return Some(ChunkKind::Invalid("A key chunk is not a VP9 key frame"));
+        }
+        let intra_only = !is_shown && bits.read(1)? == 1;
+        if !error_resilient_mode {
+            let _reset_frame_context = bits.read(2)?;
+        }
+        if intra_only {
+            if bits.read(24)? != SYNC_CODE {
+                return Some(INVALID);
+            }
+            if profile > 0 {
+                // color_config(), as for key frames.
+                if profile >= 2 {
+                    let _ten_or_twelve_bit = bits.read(1)?;
+                }
+                let color_space = bits.read(3)?;
+                if color_space != 7 {
+                    let _color_range = bits.read(1)?;
+                    if profile == 1 || profile == 3 {
+                        let _subsampling_and_reserved = bits.read(3)?;
+                    }
+                } else if profile == 1 || profile == 3 {
+                    let _reserved = bits.read(1)?;
+                }
+            }
+            let _refresh_frame_flags = bits.read(8)?;
+            if !has_supported_size(&mut bits)? {
+                return Some(UNSUPPORTED_SIZE);
+            }
+        } else {
+            let _refresh_frame_flags = bits.read(8)?;
+            for _ in 0..3 {
+                let _ref_frame_idx = bits.read(3)?;
+                let _ref_frame_sign_bias = bits.read(1)?;
+            }
+            // frame_size_with_refs(): the frame either has the size of one of its
+            // reference frames, which was looked at when that frame was decoded, or a
+            // size of its own.
+            let mut found_ref = false;
+            for _ in 0..3 {
+                if bits.read(1)? == 1 {
+                    found_ref = true;
+                    break;
+                }
+            }
+            if !found_ref && !has_supported_size(&mut bits)? {
+                return Some(UNSUPPORTED_SIZE);
+            }
+        }
     }
-    // A superframe consists of frames that are not shown, followed by one that is.
-    let is_superframe = data.last().is_some_and(|marker| marker & 0xe0 == 0xc0);
-    Some(if is_shown || is_superframe {
+    Some(if is_shown {
         ChunkKind::WithOutput
     } else {
         ChunkKind::WithoutOutput
@@ -1063,6 +1241,11 @@ fn build_pipeline(
         return Err("Could not start the codec".to_owned());
     }
 
+    let is_videotoolbox_encoder = matches!(
+        config,
+        CodecConfig::VideoEncoder(config)
+            if video_encoder_element(config.codec) == Some("vtenc_h264")
+    );
     Ok(ActivePipeline {
         pipeline,
         appsrc,
@@ -1078,11 +1261,8 @@ fn build_pipeline(
         frames: 0,
         // The encoder of VideoToolbox only starts the key frame that it is asked for one
         // frame later. The first frame of a stream is a key frame with every encoder.
-        restarts_for_key_frames: matches!(
-            config,
-            CodecConfig::VideoEncoder(config)
-                if video_encoder_element(config.codec) == Some("vtenc_h264")
-        ),
+        restarts_for_key_frames: is_videotoolbox_encoder,
+        awaits_outputs: is_videotoolbox_encoder,
     })
 }
 
@@ -1160,6 +1340,10 @@ fn video_encoder_elements(
             set_property(&encoder, "realtime", "true")?;
             set_property(&encoder, "allow-frame-reordering", "false")?;
             set_property(&encoder, "bitrate", &kilobits)?;
+            // With its default rate control the encoder goes by its quality setting alone,
+            // whatever the bitrate is. The constant bitrate mode is the one that uses the
+            // bitrate that is asked for.
+            set_property(&encoder, "rate-control", "cbr")?;
             set_property(&encoder, "max-keyframe-interval", KEY_FRAME_INTERVAL)?;
         },
         _ => {},
@@ -1438,6 +1622,7 @@ fn encoder_callbacks(
                         duration,
                     ),
                 };
+                timeline.outputs.fetch_add(1, Ordering::AcqRel);
                 let key = !buffer.flags().contains(gstreamer::BufferFlags::DELTA_UNIT);
                 (timestamp, frame_duration, key)
             };
