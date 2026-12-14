@@ -2081,6 +2081,18 @@ impl GlobalScope {
         self.webtransport_tracker.track(transport);
     }
 
+    /// How many `WebTransport` objects of this global are connecting or connected.
+    pub(crate) fn live_webtransport_count(&self) -> usize {
+        let mut count = 0;
+        self.webtransport_tracker
+            .for_each(|transport: DomRoot<WebTransport>| {
+                if !transport.is_closed_or_failed() {
+                    count += 1;
+                }
+            });
+        count
+    }
+
     pub(crate) fn track_event_source(&self, event_source: &EventSource) {
         self.event_source_tracker.track(event_source);
     }

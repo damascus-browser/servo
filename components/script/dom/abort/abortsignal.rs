@@ -33,6 +33,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::internalclosewatcher::InternalCloseWatcher;
 use crate::dom::readablestream::PipeTo;
 use crate::dom::request::Request;
+use crate::dom::webtransport::WebTransport;
 use crate::fetch::fetch::DeferredFetchRecordId;
 use crate::realms::enter_auto_realm;
 
@@ -54,6 +55,9 @@ pub(crate) enum AbortAlgorithm {
     FetchLater(#[no_trace] DeferredFetchRecordId),
     /// <https://html.spec.whatwg.org/multipage/#dom-closewatcher>
     CloseWatcher(#[conditional_malloc_size_of] Rc<InternalCloseWatcher>),
+    /// The steps added to the abort signal of the send stream with this transport-level id.
+    /// <https://w3c.github.io/webtransport/#webtransportsendstream-create>
+    WebTransportSendStream(Dom<WebTransport>, u64),
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -208,6 +212,11 @@ impl AbortSignal {
             },
             AbortAlgorithm::CloseWatcher(close_watcher) => {
                 close_watcher.destroy(cx.no_gc());
+            },
+            AbortAlgorithm::WebTransportSendStream(transport, stream_id) => {
+                rooted!(&in(cx) let mut reason = UndefinedValue());
+                reason.set(self.abort_reason.get());
+                transport.send_stream_abort_signaled(cx, global, *stream_id, reason.handle());
             },
         }
     }

@@ -452,6 +452,11 @@ impl WritableStreamDefaultController {
         self.underlying_sink_obj.set(*this_object);
     }
 
+    /// <https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-signal>
+    pub(crate) fn signal(&self) -> DomRoot<AbortSignal> {
+        self.abort_controller.signal()
+    }
+
     /// "Signal abort" call from <https://streams.spec.whatwg.org/#writable-stream-abort>
     pub(crate) fn signal_abort(&self, cx: &mut CurrentRealm, reason: SafeHandleValue) {
         self.abort_controller.signal_abort(cx, reason);

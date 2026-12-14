@@ -50,6 +50,16 @@ pub(crate) struct WebTransportDatagramDuplexStream {
     /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingdatagramsqueue-slot>
     #[ignore_malloc_size_of = "Instant"]
     incoming_queue: RefCell<VecDeque<(Vec<u8>, Instant)>>,
+    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingdatagramsqueue-slot>
+    #[ignore_malloc_size_of = "Instant"]
+    outgoing_queue: RefCell<VecDeque<(Vec<u8>, Instant)>>,
+    /// The datagrams written while the outgoing queue was full, in the order they were
+    /// written, each with the time it was written and the id of the transport's pending
+    /// operation that holds its write promise. Every writable of the session can have one.
+    #[ignore_malloc_size_of = "Instant"]
+    outgoing_blocked: RefCell<VecDeque<(u64, Vec<u8>, Instant)>>,
+    /// Whether a datagram is with the transport and has not been reported sent.
+    outgoing_in_flight: Cell<bool>,
     /// Whether the readable stream asked for a datagram while the queue was empty.
     /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingdatagramspullpromise-slot>
     pull_pending: Cell<bool>,
@@ -97,6 +107,9 @@ impl WebTransportDatagramDuplexStream {
                 readable: Dom::from_ref(&*readable),
                 writables: Default::default(),
                 incoming_queue: Default::default(),
+                outgoing_queue: Default::default(),
+                outgoing_blocked: Default::default(),
+                outgoing_in_flight: Cell::new(false),
                 pull_pending: Cell::new(false),
                 max_datagram_size: Cell::new(0),
                 incoming_max_age: Cell::new(None),
@@ -168,6 +181,78 @@ impl WebTransportDatagramDuplexStream {
         }
     }
 
+    /// Whether the outgoing queue has room under `outgoingMaxBufferedDatagrams`.
+    fn outgoing_has_room(&self) -> bool {
+        self.outgoing_queue.borrow().len() <
+            self.outgoing_max_buffered_datagrams.get().max(1) as usize
+    }
+
+    /// <https://w3c.github.io/webtransport/#writedatagrams>
+    ///
+    /// Queue a datagram for sending. Returns it when the queue is full: its write then waits,
+    /// see [`Self::block_outgoing`].
+    pub(crate) fn enqueue_outgoing(&self, datagram: Vec<u8>) -> Result<(), Vec<u8>> {
+        // A datagram does not overtake the ones that are already waiting for room.
+        if !self.outgoing_has_room() || !self.outgoing_blocked.borrow().is_empty() {
+            return Err(datagram);
+        }
+        self.outgoing_queue
+            .borrow_mut()
+            .push_back((datagram, Instant::now()));
+        Ok(())
+    }
+
+    /// Hold a datagram whose write is pending as operation `id` until the queue has room.
+    pub(crate) fn block_outgoing(&self, id: u64, datagram: Vec<u8>) {
+        self.outgoing_blocked
+            .borrow_mut()
+            .push_back((id, datagram, Instant::now()));
+    }
+
+    /// Move the datagram that has been held longest into the queue if there is room now, and
+    /// return the id of its pending operation, which is then complete.
+    pub(crate) fn admit_blocked_outgoing(&self) -> Option<u64> {
+        if !self.outgoing_has_room() {
+            return None;
+        }
+        let (id, datagram, written) = self.outgoing_blocked.borrow_mut().pop_front()?;
+        self.outgoing_queue
+            .borrow_mut()
+            .push_back((datagram, written));
+        Some(id)
+    }
+
+    /// <https://w3c.github.io/webtransport/#senddatagrams>
+    ///
+    /// Take the next datagram to send, dropping those that waited longer than
+    /// `outgoingMaxAge`. Returns `None` while one is still with the transport.
+    pub(crate) fn dequeue_outgoing(&self) -> Option<Vec<u8>> {
+        if self.outgoing_in_flight.get() {
+            return None;
+        }
+        let max_age = Duration::try_from_secs_f64(self.outgoing_max_age.get() / 1000.0)
+            .unwrap_or(Duration::MAX);
+        let mut queue = self.outgoing_queue.borrow_mut();
+        while let Some((datagram, written)) = queue.pop_front() {
+            if written.elapsed() <= max_age {
+                self.outgoing_in_flight.set(true);
+                return Some(datagram);
+            }
+        }
+        None
+    }
+
+    /// The transport reported the datagram it had as sent, or as dropped.
+    pub(crate) fn outgoing_sent(&self) {
+        self.outgoing_in_flight.set(false);
+    }
+
+    /// Forget the datagrams that were not sent, as the session is over.
+    fn clear_outgoing(&self) {
+        self.outgoing_queue.borrow_mut().clear();
+        self.outgoing_blocked.borrow_mut().clear();
+    }
+
     /// The writables, taken out of the set as the cleanup of the transport does.
     fn take_writables(&self) -> Vec<DomRoot<WebTransportDatagramsWritable>> {
         self.writables
@@ -180,6 +265,7 @@ impl WebTransportDatagramDuplexStream {
     /// Error both sides, as when the session fails.
     pub(crate) fn error(&self, cx: &mut JSContext, global: &GlobalScope, error: HandleValue) {
         self.incoming_queue.borrow_mut().clear();
+        self.clear_outgoing();
         for writable in self.take_writables() {
             if let Some(controller) = writable.upcast::<WritableStream>().get_controller() {
                 controller.error_if_needed(cx, error, global);
@@ -196,6 +282,7 @@ impl WebTransportDatagramDuplexStream {
     /// readable side.
     pub(crate) fn close(&self, cx: &mut JSContext, global: &GlobalScope, error: HandleValue) {
         self.incoming_queue.borrow_mut().clear();
+        self.clear_outgoing();
         for writable in self.take_writables() {
             if let Some(controller) = writable.upcast::<WritableStream>().get_controller() {
                 controller.error_if_needed(cx, error, global);

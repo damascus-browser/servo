@@ -6,10 +6,11 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::reflector::reflect_dom_object;
 
+use crate::dom::abort::abortsignal::AbortAlgorithm;
 use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::stream::countqueuingstrategy::extract_size_algorithm;
 use crate::dom::stream::writablestream::WritableStream;
@@ -50,6 +51,15 @@ impl WebTransportSendStream {
             size_algorithm,
         );
         controller.setup(cx, global, stream.upcast())?;
+        // Add steps to the controller's signal that abort the stream while a write or the
+        // close is pending. Without them an abort would wait for that operation, which a
+        // peer that does not read can hold up forever.
+        controller
+            .signal()
+            .add(&AbortAlgorithm::WebTransportSendStream(
+                Dom::from_ref(transport),
+                stream_id,
+            ));
         Ok(stream)
     }
 }

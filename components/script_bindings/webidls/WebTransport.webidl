@@ -70,5 +70,8 @@ dictionary WebTransportSendOptions {
 
 // https://w3c.github.io/webtransport/#dictdef-webtransportsendstreamoptions
 dictionary WebTransportSendStreamOptions : WebTransportSendOptions {
-  boolean waitUntilAvailable = false;
+  // Not implemented: the transport does not tell script how many streams the peer allows,
+  // so a stream is always created at once and its data waits for the peer's stream limit,
+  // as with waitUntilAvailable set.
+  // boolean waitUntilAvailable = false;
 };

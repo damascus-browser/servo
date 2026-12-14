@@ -82,6 +82,11 @@ pub type WebTransportEventSink = Box<dyn Fn(WebTransportSessionEvent) + Send + S
 
 /// Called once with the outcome of handing bytes to the transport. An error text is for
 /// logs only and is never shown to the page.
+///
+/// For stream data the transport calls it when the bytes are with the network stack, which
+/// can take as long as the peer takes to read: the page's write promise is pending until
+/// then, and that is the backpressure of the stream. The transport calls it with an error
+/// when the stream or the session ends first.
 pub type WebTransportSendCallback = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 /// One WebTransport session, as owned by a `WebTransport` object.

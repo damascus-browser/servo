@@ -65,6 +65,10 @@ const MAX_CLOSE_REASON_BYTES: usize = 1024;
 /// arrive over this limit are dropped instead of piling up without bound.
 const MAX_QUEUED_DATAGRAM_EVENTS: usize = 128;
 
+/// The most sessions, connecting or connected, one global may have. A page has no use for
+/// more, and each costs the embedder's network process a UDP socket.
+const MAX_SESSIONS_PER_GLOBAL: usize = 32;
+
 /// What the page is told when a session cannot be established or is lost. The reason the
 /// transport gives (which may say, for example, that a privacy rule blocked the host) stays
 /// in the logs.
@@ -321,6 +325,14 @@ impl WebTransport {
                     "Refused to connect: blocked by Content Security Policy".to_owned(),
                 );
             }
+        }
+
+        // This object is already among the global's live sessions.
+        if global.live_webtransport_count() > MAX_SESSIONS_PER_GLOBAL {
+            return self.queue_failure(
+                global,
+                "Too many WebTransport sessions in this context".to_owned(),
+            );
         }
 
         let Some(backend) = webtransport_backend() else {
@@ -845,14 +857,80 @@ impl WebTransport {
         }
     }
 
-    /// Remember `promise` until the session reports the outcome of an operation, and
-    /// return the callback that reports it.
-    fn register_pending_send(
+    /// <https://w3c.github.io/webtransport/#senddatagrams>
+    ///
+    /// Hand the next queued datagram to the session, one at a time, and complete the write
+    /// that was waiting for room in the queue.
+    fn send_datagrams(&self, cx: &mut JSContext) {
+        let Some(datagrams) = self.datagrams.get() else {
+            return;
+        };
+        loop {
+            let admitted = datagrams.admit_blocked_outgoing();
+            if let Some(id) = admitted {
+                self.finish_pending_send(cx, id, Ok(()));
+            }
+            let Some(datagram) = datagrams.dequeue_outgoing() else {
+                if admitted.is_some() {
+                    continue;
+                }
+                break;
+            };
+            let session = self.session.borrow();
+            let Some(session) = session.as_ref() else {
+                datagrams.outgoing_sent();
+                break;
+            };
+            let transport = Trusted::new(self);
+            let task_source: SendableTaskSource = self
+                .global()
+                .task_manager()
+                .networking_task_source()
+                .to_sendable();
+            // Datagrams are unreliable: one the session could not send is dropped.
+            session.send_datagram(
+                datagram,
+                Box::new(move |_result| {
+                    task_source.queue(task!(webtransport_datagram_sent: move |cx| {
+                        let transport = transport.root();
+                        if let Some(datagrams) = transport.datagrams.get() {
+                            datagrams.outgoing_sent();
+                        }
+                        transport.send_datagrams(cx);
+                    }));
+                }),
+            );
+        }
+    }
+
+    /// The steps a send stream adds to the abort signal of its controller.
+    /// <https://w3c.github.io/webtransport/#webtransportsendstream-create>
+    pub(crate) fn send_stream_abort_signaled(
         &self,
-        promise: &RootedPromise,
-        sink: WebTransportSink,
-        fin: bool,
-    ) -> WebTransportSendCallback {
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        stream_id: u64,
+        reason: HandleValue,
+    ) {
+        let sink = WebTransportSink::Stream(stream_id);
+        // If stream.[[PendingOperation]] is null, abort these steps: the stream's abort
+        // algorithm runs at once.
+        let pending = self
+            .pending_sends
+            .borrow()
+            .0
+            .values()
+            .any(|send| send.sink == sink);
+        if !pending {
+            return;
+        }
+        // Abort stream with reason, and reject the pending operation with reason. The write
+        // or close that was pending no longer holds up the abort of the stream.
+        let _ = self.sink_abort(cx, global, sink, reason);
+    }
+
+    /// Remember `promise` as a pending operation and return its id.
+    fn add_pending_send(&self, promise: &RootedPromise, sink: WebTransportSink, fin: bool) -> u64 {
         let id = self.next_send_id.get();
         self.next_send_id.set(id + 1);
         self.pending_sends.borrow_mut().0.insert(
@@ -863,6 +941,18 @@ impl WebTransport {
                 fin,
             },
         );
+        id
+    }
+
+    /// Remember `promise` until the session reports the outcome of an operation, and
+    /// return the callback that reports it.
+    fn register_pending_send(
+        &self,
+        promise: &RootedPromise,
+        sink: WebTransportSink,
+        fin: bool,
+    ) -> WebTransportSendCallback {
+        let id = self.add_pending_send(promise, sink, fin);
         let transport = Trusted::new(self);
         let task_source: SendableTaskSource = self
             .global()
@@ -971,8 +1061,22 @@ impl WebTransport {
                     promise.resolve_native(cx, &());
                     return promise;
                 }
-                let done = self.register_pending_send(&promise, sink, false);
-                session.send_datagram(bytes, done);
+                let Some(datagrams) = self.datagrams.get() else {
+                    promise.resolve_native(cx, &());
+                    return promise;
+                };
+                match datagrams.enqueue_outgoing(bytes) {
+                    // The datagram is queued: the write is done.
+                    Ok(()) => promise.resolve_native(cx, &()),
+                    // The queue holds outgoingMaxBufferedDatagrams datagrams: the write
+                    // stays pending until one of them is sent or expires.
+                    Err(bytes) => {
+                        let id = self.add_pending_send(&promise, sink, false);
+                        datagrams.block_outgoing(id, bytes);
+                    },
+                }
+                drop(session);
+                self.send_datagrams(cx);
             },
             WebTransportSink::Stream(stream_id) => {
                 let done = self.register_pending_send(&promise, sink, false);
