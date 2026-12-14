@@ -123,6 +123,24 @@ pub(crate) fn run_with_targeted_style_query<R>(f: impl FnOnce() -> R) -> Option<
         .then_some(result)
 }
 
+static OPFS_ROOT_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+
+/// Configure the sandboxed root directory used for the Origin Private File System (OPFS).
+pub fn set_opfs_root_dir(path: std::path::PathBuf) {
+    if let Ok(mut guard) = OPFS_ROOT_DIR.write() {
+        *guard = Some(path);
+    }
+}
+
+pub(crate) fn opfs_root_dir() -> std::path::PathBuf {
+    if let Ok(guard) = OPFS_ROOT_DIR.read() &&
+        let Some(path) = guard.as_ref()
+    {
+        return path.clone();
+    }
+    std::env::temp_dir().join("damascus-opfs")
+}
+
 /// Pure-Rust W3C ClearKey FIPS-197 AES-128-CTR CENC sample decryption helper.
 pub fn clearkey_decrypt_cenc_sample(key: &[u8; 16], iv: &[u8], data: &[u8]) -> Vec<u8> {
     dom::media::clearkey::decrypt_cenc_sample(key, iv, data)
