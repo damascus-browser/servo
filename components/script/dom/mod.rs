@@ -356,6 +356,8 @@ pub(crate) mod webgpu;
 pub(crate) use self::webgpu::*;
 pub(crate) mod webcrypto;
 pub(crate) use self::webcrypto::*;
+pub(crate) mod webcodecs;
+pub(crate) use self::webcodecs::*;
 pub(crate) mod webrtc;
 pub(crate) use self::webrtc::*;
 pub(crate) mod webvtt;

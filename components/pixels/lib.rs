@@ -5,6 +5,7 @@
 mod cur_decoder;
 mod decoding;
 mod snapshot;
+mod straight_alpha;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
 pub use snapshot::*;
+pub use straight_alpha::*;
 use webrender_api::units::DeviceIntSize;
 use webrender_api::{
     ImageDescriptor, ImageDescriptorFlags, ImageFormat as WebRenderImageFormat, ImageKey,

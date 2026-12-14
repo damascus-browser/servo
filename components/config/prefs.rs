@@ -257,6 +257,8 @@ pub struct Preferences {
     // feature: Web Animations | #36950 | Web/API/Web_Animations_API
     pub dom_web_animations_enabled: bool,
     /// Enable WebGL2 APIs.
+    /// Damascus: enable the WebCodecs API (<https://w3c.github.io/webcodecs/>).
+    pub dom_webcodecs_enabled: bool,
     // feature: WebGL2 | #41394 | Web/API/WebGL2RenderingContext
     pub dom_webgl2_enabled: bool,
     // feature: WebRTC | #41396 | Web/API/WebRTC_API
@@ -538,6 +540,7 @@ impl Preferences {
                 cfg!(target_env = "ohos"),
             dom_transient_activation_duration_ms: 5000,
             dom_web_animations_enabled: false,
+            dom_webcodecs_enabled: false,
             dom_webgl2_enabled: false,
             dom_webgpu_enabled: false,
             dom_webgpu_wgpu_backend: String::new(),
