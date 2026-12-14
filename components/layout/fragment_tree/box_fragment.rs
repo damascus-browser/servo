@@ -248,6 +248,13 @@ impl BoxFragment {
         specific_layout_info: Option<SpecificLayoutInfo>,
         writing_mode: WritingMode,
     ) -> Self {
+        let style_box = style.get_box();
+        if style_box.container_type.is_size_container_type() {
+            crate::layout_impl::note_layout_saw_query_container();
+        }
+        if !style_box.anchor_name.value.0.is_empty() {
+            crate::layout_impl::note_layout_saw_anchor_name();
+        }
         let rare_data = BoxFragmentRareData::new(specific_layout_info);
         let children = children.into_physical_fragments(
             writing_mode,

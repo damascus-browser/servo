@@ -5,6 +5,7 @@
 #[expect(clippy::module_inception, reason = "The interface name is CSS")]
 pub(crate) mod css;
 pub(crate) mod cssconditionrule;
+pub(crate) mod csscontainerrule;
 pub(crate) mod cssfontfacedescriptors;
 pub(crate) mod cssfontfacerule;
 pub(crate) mod cssfontfeaturevaluesmap;
@@ -23,6 +24,7 @@ pub(crate) mod csspositiontryrule;
 pub(crate) mod csspropertyrule;
 pub(crate) mod cssrule;
 pub(crate) mod cssrulelist;
+pub(crate) mod cssstartingstylerule;
 pub(crate) mod cssstyledeclaration;
 pub(crate) mod cssstyleproperties;
 pub(crate) mod cssstylerule;

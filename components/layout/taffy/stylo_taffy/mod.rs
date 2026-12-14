@@ -7,7 +7,7 @@
 mod convert;
 mod wrapper;
 
-pub(crate) use wrapper::TaffyStyloStyle;
+pub(crate) use wrapper::{SubgridInheritedTracks, TaffyStyloStyle};
 
 /// Private module of type aliases so we can refer to stylo types with nicer names
 mod stylo {
