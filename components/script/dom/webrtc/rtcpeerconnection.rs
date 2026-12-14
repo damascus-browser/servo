@@ -73,6 +73,10 @@ pub(crate) struct RTCPeerConnection {
     current_local_description: MutNullableDom<RTCSessionDescription>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-currentremotedescription>
     current_remote_description: MutNullableDom<RTCSessionDescription>,
+    /// Pending remote ICE candidates received before `setRemoteDescription` completes.
+    #[ignore_malloc_size_of = "servo_media"]
+    #[no_trace]
+    pending_ice_candidates: DomRefCell<Vec<IceCandidate>>,
 
     // Helps track state changes between the time createOffer/createAnswer
     // is called and resolved
@@ -175,6 +179,7 @@ impl RTCPeerConnection {
             ice_gathering_state: Cell::new(RTCIceGatheringState::New),
             current_local_description: MutNullableDom::new(None),
             current_remote_description: MutNullableDom::new(None),
+            pending_ice_candidates: DomRefCell::new(Vec::new()),
             offer_answer_generation: Cell::new(0),
             offer_promises: DomRefCell::new(vec![]),
             answer_promises: DomRefCell::new(vec![]),
@@ -186,7 +191,7 @@ impl RTCPeerConnection {
         cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-    ) -> DomRoot<RTCPeerConnection> {
+    ) -> Fallible<DomRoot<RTCPeerConnection>> {
         let peer_connection = reflect_weak_referenceable_dom_object_with_proto(
             cx,
             Rc::new(RTCPeerConnection::new_inherited()),
@@ -194,9 +199,16 @@ impl RTCPeerConnection {
             proto,
         );
         let signaller = peer_connection.make_signaller();
-        *peer_connection.controller.safe_borrow_mut(cx) =
-            Some(ServoMedia::get().create_webrtc(signaller));
-        peer_connection
+        let controller = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ServoMedia::get().create_webrtc(signaller)
+        }))
+        .map_err(|_| {
+            Error::Operation(Some(
+                "WebRTC backend unavailable (missing GStreamer webrtcbin/libnice plugin)".into(),
+            ))
+        })?;
+        *peer_connection.controller.safe_borrow_mut(cx) = Some(controller);
+        Ok(peer_connection)
     }
 
     /// <https://w3c.github.io/webrtc-pc/#set-the-configuration>
@@ -587,7 +599,7 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         // an UnknownError with the message attribute set to an appropriate description.
 
         // Step 2. Let connection be a newly created RTCPeerConnection object.
-        let connection = RTCPeerConnection::new(cx, window, proto);
+        let connection = RTCPeerConnection::new(cx, window, proto)?;
 
         // TODO:
         // Step 3. Let connection have a [[DocumentOrigin]] internal slot, initialized to the
@@ -721,14 +733,19 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         // XXXManishearth this should be enqueued
         // https://w3c.github.io/webrtc-pc/#enqueue-an-operation
 
-        self.controller
+        let ice = IceCandidate {
+            sdp_mline_index: candidate.sdpMLineIndex.unwrap() as u32,
+            candidate: candidate.candidate.to_string(),
+        };
+        if self.current_remote_description.get().is_none() {
+            self.pending_ice_candidates.borrow_mut().push(ice);
+        } else if let Some(controller) = self
+            .controller
             .safe_borrow_mut(current_realm.no_gc())
             .as_ref()
-            .unwrap()
-            .add_ice_candidate(IceCandidate {
-                sdp_mline_index: candidate.sdpMLineIndex.unwrap() as u32,
-                candidate: candidate.candidate.to_string(),
-            });
+        {
+            controller.add_ice_candidate(ice);
+        }
 
         // XXXManishearth add_ice_candidate should have a callback
         p.resolve_native(current_realm, &());
@@ -881,6 +898,15 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
                             desc.sdp,
                         );
                         this.current_remote_description.set(Some(&desc));
+                        let queued: Vec<IceCandidate> =
+                            this.pending_ice_candidates.borrow_mut().drain(..).collect();
+                        if !queued.is_empty() &&
+                            let Some(controller) = this.controller.borrow().as_ref()
+                        {
+                            for candidate in queued {
+                                controller.add_ice_candidate(candidate);
+                            }
+                        }
                         trusted_promise.root(current_realm).resolve_native(current_realm, &())
                     }));
                 }),
