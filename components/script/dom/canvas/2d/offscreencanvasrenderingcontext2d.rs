@@ -178,6 +178,16 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
         self.context.ShadowColor()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    fn Filter(&self) -> DOMString {
+        self.context.Filter()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    fn SetFilter(&self, value: DOMString) {
+        self.context.SetFilter(value)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-shadowcolor>
     fn SetShadowColor(&self, cx: &mut JSContext, value: DOMString) {
         self.context.SetShadowColor(cx, value)
@@ -228,6 +238,17 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
     ) -> Fallible<DomRoot<CanvasGradient>> {
         self.context
             .CreateRadialGradient(cx, x0, y0, r0, x1, y1, r1)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createconicgradient>
+    fn CreateConicGradient(
+        &self,
+        cx: &mut JSContext,
+        start_angle: Finite<f64>,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> DomRoot<CanvasGradient> {
+        self.context.CreateConicGradient(cx, start_angle, x, y)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createpattern>

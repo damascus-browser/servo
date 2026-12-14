@@ -142,6 +142,9 @@ pub(super) struct CanvasContextState {
     text_align: CanvasTextAlign,
     text_baseline: CanvasTextBaseline,
     direction: CanvasDirection,
+    filter: String,
+    #[no_trace]
+    parsed_filters: Vec<CanvasFilterOp>,
     /// The number of clips pushed onto the context while in this state.
     /// When restoring old state, same number of clips will be popped to restore state.
     clips_pushed: usize,
@@ -172,6 +175,8 @@ impl CanvasContextState {
             text_align: CanvasTextAlign::Start,
             text_baseline: CanvasTextBaseline::Alphabetic,
             direction: CanvasDirection::Inherit,
+            filter: String::from("none"),
+            parsed_filters: Vec::new(),
             line_dash: Vec::new(),
             line_dash_offset: 0.0,
             clips_pushed: 0,
@@ -1160,13 +1165,14 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fillrect>
     pub(super) fn fill_rect(&self, x: f64, y: f64, width: f64, height: f64) {
         if let Some(rect) = self.create_drawable_rect(x, y, width, height) {
-            let style = self.state.borrow().fill_style.to_fill_or_stroke_style();
+            let state = self.state.borrow();
+            let style = state.filtered_style(&state.fill_style);
             self.send_canvas_command(CanvasCommand::FillRect(
                 rect,
                 style,
-                self.state.borrow().shadow_options(),
-                self.state.borrow().composition_options(),
-                self.state.borrow().transform,
+                state.filtered_shadow_options(),
+                state.filtered_composition_options(),
+                state.transform,
             ));
         }
     }
@@ -1184,15 +1190,32 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokerect>
     pub(super) fn stroke_rect(&self, x: f64, y: f64, width: f64, height: f64) {
         if let Some(rect) = self.create_drawable_rect(x, y, width, height) {
-            let style = self.state.borrow().stroke_style.to_fill_or_stroke_style();
+            let state = self.state.borrow();
+            let style = state.filtered_style(&state.stroke_style);
             self.send_canvas_command(CanvasCommand::StrokeRect(
                 rect,
                 style,
-                self.state.borrow().line_options(),
-                self.state.borrow().shadow_options(),
-                self.state.borrow().composition_options(),
-                self.state.borrow().transform,
+                state.line_options(),
+                state.filtered_shadow_options(),
+                state.filtered_composition_options(),
+                state.transform,
             ));
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    pub(super) fn filter(&self) -> DOMString {
+        DOMString::from(self.state.borrow().filter.as_str())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    pub(super) fn set_filter(&self, value: DOMString) {
+        let raw = value.to_string();
+        let trimmed = raw.trim();
+        if let Some((canonical, ops)) = parse_canvas_filter_list(trimmed) {
+            let mut state = self.state.borrow_mut();
+            state.filter = canonical;
+            state.parsed_filters = ops;
         }
     }
 
@@ -1389,6 +1412,25 @@ impl CanvasState {
                 Vec::new(),
             )),
         ))
+    }
+
+    pub(super) fn create_conic_gradient(
+        &self,
+        global: &GlobalScope,
+        cx: &mut JSContext,
+        start_angle: Finite<f64>,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> DomRoot<CanvasGradient> {
+        CanvasGradient::new(
+            global,
+            cx,
+            CanvasGradientStyle::Conic {
+                start_angle: *start_angle,
+                x: *x,
+                y: *y,
+            },
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createpattern>
@@ -3058,4 +3100,317 @@ fn calculate_derived_offscreen_font_size(
         used_size: size,
         keyword_info: keyword_info.unwrap_or_else(KeywordInfo::none),
     })
+}
+
+/// Parsed CSS Filter Effects Level 1 operation for `CanvasRenderingContext2D.filter`.
+#[derive(Clone, Debug, MallocSizeOf)]
+enum CanvasFilterOp {
+    Blur(f64),
+    Brightness(f64),
+    Contrast(f64),
+    Grayscale(f64),
+    Invert(f64),
+    Opacity(f64),
+    Saturate(f64),
+    Sepia(f64),
+    HueRotate(f64),
+    DropShadow { dx: f64, dy: f64, blur: f64 },
+    Url,
+}
+
+impl CanvasContextState {
+    fn filtered_style(&self, style: &CanvasFillOrStrokeStyle) -> FillOrStrokeStyle {
+        let base = style.to_fill_or_stroke_style();
+        if self.parsed_filters.is_empty() {
+            return base;
+        }
+        match base {
+            FillOrStrokeStyle::Color(color) => {
+                FillOrStrokeStyle::Color(apply_canvas_color_filters(color, &self.parsed_filters))
+            },
+            other => other,
+        }
+    }
+
+    fn filtered_composition_options(&self) -> CompositionOptions {
+        let mut opts = self.composition_options();
+        for op in &self.parsed_filters {
+            if let CanvasFilterOp::Opacity(amount) = *op {
+                opts.alpha *= amount.clamp(0.0, 1.0);
+            }
+        }
+        opts
+    }
+
+    fn filtered_shadow_options(&self) -> ShadowOptions {
+        let mut opts = self.shadow_options();
+        for op in &self.parsed_filters {
+            if let CanvasFilterOp::DropShadow { dx, dy, blur } = *op {
+                opts.offset_x = dx;
+                opts.offset_y = dy;
+                opts.blur = blur;
+            }
+        }
+        opts
+    }
+}
+
+fn apply_canvas_color_filters(color: AbsoluteColor, ops: &[CanvasFilterOp]) -> AbsoluteColor {
+    let srgb = color.to_color_space(ColorSpace::Srgb);
+    let mut r = srgb.components.0.clamp(0.0, 1.0);
+    let mut g = srgb.components.1.clamp(0.0, 1.0);
+    let mut b = srgb.components.2.clamp(0.0, 1.0);
+    let a = srgb.alpha.clamp(0.0, 1.0);
+
+    for op in ops {
+        match *op {
+            CanvasFilterOp::Brightness(amount) => {
+                let k = amount as f32;
+                r = (r * k).clamp(0.0, 1.0);
+                g = (g * k).clamp(0.0, 1.0);
+                b = (b * k).clamp(0.0, 1.0);
+            },
+            CanvasFilterOp::Contrast(amount) => {
+                let k = amount as f32;
+                r = ((r - 0.5) * k + 0.5).clamp(0.0, 1.0);
+                g = ((g - 0.5) * k + 0.5).clamp(0.0, 1.0);
+                b = ((b - 0.5) * k + 0.5).clamp(0.0, 1.0);
+            },
+            CanvasFilterOp::Grayscale(amount) => {
+                let t = (amount as f32).clamp(0.0, 1.0);
+                let inv = 1.0 - t;
+                let nr = (0.2126 + 0.7874 * inv) * r + (0.7152 - 0.7152 * inv) * g + (0.0722 - 0.0722 * inv) * b;
+                let ng = (0.2126 - 0.2126 * inv) * r + (0.7152 + 0.2848 * inv) * g + (0.0722 - 0.0722 * inv) * b;
+                let nb = (0.2126 - 0.2126 * inv) * r + (0.7152 - 0.7152 * inv) * g + (0.0722 + 0.9278 * inv) * b;
+                r = nr.clamp(0.0, 1.0);
+                g = ng.clamp(0.0, 1.0);
+                b = nb.clamp(0.0, 1.0);
+            },
+            CanvasFilterOp::Invert(amount) => {
+                let t = (amount as f32).clamp(0.0, 1.0);
+                r = (r * (1.0 - t) + (1.0 - r) * t).clamp(0.0, 1.0);
+                g = (g * (1.0 - t) + (1.0 - g) * t).clamp(0.0, 1.0);
+                b = (b * (1.0 - t) + (1.0 - b) * t).clamp(0.0, 1.0);
+            },
+            CanvasFilterOp::Saturate(amount) => {
+                let s = amount as f32;
+                let nr = (0.213 + 0.787 * s) * r + (0.715 - 0.715 * s) * g + (0.072 - 0.072 * s) * b;
+                let ng = (0.213 - 0.213 * s) * r + (0.715 + 0.285 * s) * g + (0.072 - 0.072 * s) * b;
+                let nb = (0.213 - 0.213 * s) * r + (0.715 - 0.715 * s) * g + (0.072 + 0.928 * s) * b;
+                r = nr.clamp(0.0, 1.0);
+                g = ng.clamp(0.0, 1.0);
+                b = nb.clamp(0.0, 1.0);
+            },
+            CanvasFilterOp::Sepia(amount) => {
+                let t = (amount as f32).clamp(0.0, 1.0);
+                let inv = 1.0 - t;
+                let nr = (0.393 + 0.607 * inv) * r + (0.769 - 0.769 * inv) * g + (0.189 - 0.189 * inv) * b;
+                let ng = (0.349 - 0.349 * inv) * r + (0.686 + 0.314 * inv) * g + (0.168 - 0.168 * inv) * b;
+                let nb = (0.272 - 0.272 * inv) * r + (0.534 - 0.534 * inv) * g + (0.131 + 0.869 * inv) * b;
+                r = nr.clamp(0.0, 1.0);
+                g = ng.clamp(0.0, 1.0);
+                b = nb.clamp(0.0, 1.0);
+            },
+            CanvasFilterOp::HueRotate(rad) => {
+                let c = (rad as f32).cos();
+                let s = (rad as f32).sin();
+                let nr = (0.213 + c * 0.787 - s * 0.213) * r +
+                    (0.715 - c * 0.715 - s * 0.715) * g +
+                    (0.072 - c * 0.072 + s * 0.928) * b;
+                let ng = (0.213 - c * 0.213 + s * 0.143) * r +
+                    (0.715 + c * 0.285 + s * 0.140) * g +
+                    (0.072 - c * 0.072 - s * 0.283) * b;
+                let nb = (0.213 - c * 0.213 - s * 0.787) * r +
+                    (0.715 - c * 0.715 + s * 0.715) * g +
+                    (0.072 + c * 0.928 + s * 0.072) * b;
+                r = nr.clamp(0.0, 1.0);
+                g = ng.clamp(0.0, 1.0);
+                b = nb.clamp(0.0, 1.0);
+            },
+            CanvasFilterOp::Blur(_) |
+            CanvasFilterOp::Opacity(_) |
+            CanvasFilterOp::DropShadow { .. } |
+            CanvasFilterOp::Url => {},
+        }
+    }
+
+    AbsoluteColor::new(ColorSpace::Srgb, r, g, b, a)
+}
+
+fn parse_non_negative_px(arg: &str) -> Option<f64> {
+    let s = arg.trim();
+    if s.is_empty() {
+        return Some(0.0);
+    }
+    let (num_str, factor) = if let Some(n) = s.strip_suffix("px") {
+        (n, 1.0)
+    } else if let Some(n) = s.strip_suffix("rem") {
+        (n, 16.0)
+    } else if let Some(n) = s.strip_suffix("em") {
+        (n, 16.0)
+    } else if let Some(n) = s.strip_suffix("pt") {
+        (n, 96.0 / 72.0)
+    } else if let Some(n) = s.strip_suffix("mm") {
+        (n, 96.0 / 25.4)
+    } else if let Some(n) = s.strip_suffix("cm") {
+        (n, 96.0 / 2.54)
+    } else if let Some(n) = s.strip_suffix("in") {
+        (n, 96.0)
+    } else if s == "0" {
+        ("0", 1.0)
+    } else {
+        return None;
+    };
+    let val: f64 = num_str.trim().parse().ok()?;
+    if val.is_finite() && val >= 0.0 {
+        Some(val * factor)
+    } else {
+        None
+    }
+}
+
+fn parse_signed_px(arg: &str) -> Option<f64> {
+    let s = arg.trim();
+    let (num_str, factor) = if let Some(n) = s.strip_suffix("px") {
+        (n, 1.0)
+    } else if s == "0" {
+        ("0", 1.0)
+    } else {
+        return None;
+    };
+    let val: f64 = num_str.trim().parse().ok()?;
+    val.is_finite().then_some(val * factor)
+}
+
+fn parse_number_or_percentage(arg: &str, default: f64) -> Option<f64> {
+    let s = arg.trim();
+    if s.is_empty() {
+        return Some(default);
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let v: f64 = pct.trim().parse().ok()?;
+        (v.is_finite() && v >= 0.0).then_some(v / 100.0)
+    } else {
+        let v: f64 = s.parse().ok()?;
+        (v.is_finite() && v >= 0.0).then_some(v)
+    }
+}
+
+fn parse_angle_radians(arg: &str) -> Option<f64> {
+    let s = arg.trim();
+    if s.is_empty() || s == "0" {
+        return Some(0.0);
+    }
+    let (num, factor) = if let Some(n) = s.strip_suffix("deg") {
+        (n, std::f64::consts::PI / 180.0)
+    } else if let Some(n) = s.strip_suffix("rad") {
+        (n, 1.0)
+    } else if let Some(n) = s.strip_suffix("grad") {
+        (n, std::f64::consts::PI / 200.0)
+    } else if let Some(n) = s.strip_suffix("turn") {
+        (n, std::f64::consts::TAU)
+    } else {
+        return None;
+    };
+    let v: f64 = num.trim().parse().ok()?;
+    v.is_finite().then_some(v * factor)
+}
+
+/// Parse a CSS `<filter-value-list>` or `"none"` per HTML Canvas 2D & Filter Effects Level 1.
+fn parse_canvas_filter_list(input: &str) -> Option<(String, Vec<CanvasFilterOp>)> {
+    if input.is_empty() {
+        return None;
+    }
+    if input.eq_ignore_ascii_case("none") {
+        return Some((String::from("none"), Vec::new()));
+    }
+
+    let mut ops = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && bytes[i] != b'(' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'(' {
+            return None;
+        }
+        let func_name = input[name_start..i].to_ascii_lowercase();
+        i += 1; // skip '('
+        let arg_start = i;
+        let mut depth = 1usize;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {},
+            }
+            if depth > 0 {
+                i += 1;
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let arg = input[arg_start..i].trim();
+        i += 1; // skip ')'
+
+        let op = match func_name.as_str() {
+            "blur" => CanvasFilterOp::Blur(parse_non_negative_px(arg)?),
+            "brightness" => CanvasFilterOp::Brightness(parse_number_or_percentage(arg, 1.0)?),
+            "contrast" => CanvasFilterOp::Contrast(parse_number_or_percentage(arg, 1.0)?),
+            "grayscale" => {
+                CanvasFilterOp::Grayscale(parse_number_or_percentage(arg, 1.0)?.min(1.0))
+            },
+            "invert" => CanvasFilterOp::Invert(parse_number_or_percentage(arg, 1.0)?.min(1.0)),
+            "opacity" => CanvasFilterOp::Opacity(parse_number_or_percentage(arg, 1.0)?.min(1.0)),
+            "saturate" => CanvasFilterOp::Saturate(parse_number_or_percentage(arg, 1.0)?),
+            "sepia" => CanvasFilterOp::Sepia(parse_number_or_percentage(arg, 1.0)?.min(1.0)),
+            "hue-rotate" => CanvasFilterOp::HueRotate(parse_angle_radians(arg)?),
+            "drop-shadow" => {
+                let tokens: Vec<&str> = arg.split_whitespace().collect();
+                if tokens.len() < 2 {
+                    return None;
+                }
+                let mut lengths = Vec::new();
+                for tok in &tokens {
+                    if let Some(px) = parse_signed_px(tok) {
+                        lengths.push(px);
+                    }
+                }
+                if lengths.len() < 2 || lengths.len() > 3 {
+                    return None;
+                }
+                let blur = lengths.get(2).copied().unwrap_or(0.0);
+                if blur < 0.0 {
+                    return None;
+                }
+                CanvasFilterOp::DropShadow {
+                    dx: lengths[0],
+                    dy: lengths[1],
+                    blur,
+                }
+            },
+            "url" => {
+                if arg.is_empty() {
+                    return None;
+                }
+                CanvasFilterOp::Url
+            },
+            _ => return None,
+        };
+        ops.push(op);
+    }
+
+    if ops.is_empty() {
+        return None;
+    }
+    Some((input.to_owned(), ops))
 }
