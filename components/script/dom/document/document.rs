@@ -501,6 +501,9 @@ pub(crate) struct Document {
     anchors: MutNullableDom<HTMLCollection>,
     applets: MutNullableDom<HTMLCollection>,
     children: MutNullableDom<HTMLCollection>,
+    picture_in_picture_element: MutNullableDom<crate::dom::html::htmlvideoelement::HTMLVideoElement>,
+    picture_in_picture_window:
+        MutNullableDom<crate::dom::media::pictureinpicturewindow::PictureInPictureWindow>,
     /// Information about the `<iframes>` in this [`Document`].
     iframes: IFrameCollection,
     /// Shared locks used for style attributes, author-origin stylesheets, and user and
@@ -4540,6 +4543,8 @@ impl Document {
             anchors: Default::default(),
             applets: Default::default(),
             children: Default::default(),
+            picture_in_picture_element: Default::default(),
+            picture_in_picture_window: Default::default(),
             iframes: IFrameCollection::new(),
             shared_style_locks,
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
@@ -4674,6 +4679,78 @@ impl Document {
 
     pub(crate) fn window_detached(&self) -> bool {
         self.window_detached.get()
+    }
+
+    /// Enters Picture-in-Picture mode for `video`, firing `leavepictureinpicture` on any
+    /// previously active PiP video and queueing `enterpictureinpicture` on `video`.
+    pub(crate) fn enter_picture_in_picture(
+        &self,
+        cx: &mut JSContext,
+        video: &crate::dom::html::htmlvideoelement::HTMLVideoElement,
+    ) -> DomRoot<crate::dom::media::pictureinpicturewindow::PictureInPictureWindow> {
+        if let Some(prev) = self.picture_in_picture_element.get() {
+            if &*prev == video &&
+                let Some(existing_win) = self.picture_in_picture_window.get()
+            {
+                return existing_win;
+            }
+            if let Some(prev_win) = self.picture_in_picture_window.take() {
+                let trusted_prev = Trusted::new(&*prev);
+                let trusted_win = Trusted::new(&*prev_win);
+                self.owner_global()
+                    .task_manager()
+                    .media_element_task_source()
+                    .queue(task!(pip_switch_leave_event: move |cx| {
+                        let prev = trusted_prev.root();
+                        let prev_win = trusted_win.root();
+                        let event =
+                            crate::dom::media::pictureinpictureevent::PictureInPictureEvent::new(
+                                cx,
+                                &prev.global(),
+                                Atom::from("leavepictureinpicture"),
+                                true,
+                                false,
+                                &prev_win,
+                            );
+                        event
+                            .upcast::<Event>()
+                            .fire(cx, prev.upcast::<EventTarget>());
+                    }));
+            }
+        }
+        let width = video.get_video_width().unwrap_or(640) as i32;
+        let height = video.get_video_height().unwrap_or(360) as i32;
+        let pip_win = crate::dom::media::pictureinpicturewindow::PictureInPictureWindow::new(
+            cx,
+            &self.global(),
+            width,
+            height,
+        );
+        self.picture_in_picture_element.set(Some(video));
+        self.picture_in_picture_window.set(Some(&pip_win));
+
+        let trusted_video = Trusted::new(video);
+        let trusted_win = Trusted::new(&*pip_win);
+        self.owner_global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(pip_enter_event: move |cx| {
+                let video = trusted_video.root();
+                let pip_win = trusted_win.root();
+                let event =
+                    crate::dom::media::pictureinpictureevent::PictureInPictureEvent::new(
+                        cx,
+                        &video.global(),
+                        Atom::from("enterpictureinpicture"),
+                        true,
+                        false,
+                        &pip_win,
+                    );
+                event
+                    .upcast::<Event>()
+                    .fire(cx, video.upcast::<EventTarget>());
+            }));
+        pip_win
     }
 
     /// Returns a policy value that should be used for fetches initiated by this document.
@@ -7072,6 +7149,55 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn Applets(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         self.applets
             .or_init(|| HTMLCollection::always_empty(cx, &self.window, self.upcast()))
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-document-pictureinpictureenabled>
+    fn PictureInPictureEnabled(&self) -> bool {
+        true
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-document-pictureinpictureelement>
+    fn GetPictureInPictureElement(&self) -> Option<DomRoot<Element>> {
+        self.picture_in_picture_element
+            .get()
+            .map(DomRoot::upcast)
+    }
+
+    /// <https://w3c.github.io/picture-in-picture/#dom-document-exitpictureinpicture>
+    fn ExitPictureInPicture(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        let p = crate::dom::Promise::new_in_realm(cx);
+        let Some(video) = self.picture_in_picture_element.take() else {
+            p.reject_error(
+                cx,
+                Error::InvalidState(Some(
+                    "There is no Picture-in-Picture element in this document".into(),
+                )),
+            );
+            return p;
+        };
+        let pip_window = self.picture_in_picture_window.take();
+        if let Some(pip_window) = pip_window {
+            let trusted_video = Trusted::new(&*video);
+            let trusted_win = Trusted::new(&*pip_window);
+            self.owner_global()
+                .task_manager()
+                .media_element_task_source()
+                .queue(task!(pip_leave_event: move |cx| {
+                    let video = trusted_video.root();
+                    let pip_window = trusted_win.root();
+                    let event = crate::dom::media::pictureinpictureevent::PictureInPictureEvent::new(
+                        cx,
+                        &video.global(),
+                        Atom::from("leavepictureinpicture"),
+                        true,
+                        false,
+                        &pip_window,
+                    );
+                    event.upcast::<Event>().fire(cx, video.upcast::<EventTarget>());
+                }));
+        }
+        p.resolve_native(cx, &());
+        p
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-location>
