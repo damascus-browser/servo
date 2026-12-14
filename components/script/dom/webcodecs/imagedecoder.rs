@@ -3,8 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use dom_struct::dom_struct;
@@ -75,6 +77,31 @@ fn decoder_mime_type(type_: &str) -> Option<&'static str> {
         .map(|(_, decoder_type)| *decoder_type)
 }
 
+type DecodeJob = Box<dyn FnOnce() + Send>;
+
+/// Hands `job` to the thread that decodes the images of all the `ImageDecoder`s of this
+/// process, one after the other: however many decoders there are, they share one thread,
+/// and only one image is being decoded at any time. Returns false if there is no such
+/// thread, in which case `job` is dropped.
+fn queue_decode_job(job: DecodeJob) -> bool {
+    static QUEUE: OnceLock<Option<Sender<DecodeJob>>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<DecodeJob>();
+            thread::Builder::new()
+                .name("ImageDecoder".to_owned())
+                .spawn(move || {
+                    for job in receiver {
+                        job();
+                    }
+                })
+                .ok()
+                .map(|_| sender)
+        })
+        .as_ref()
+        .is_some_and(|sender| sender.send(job).is_ok())
+}
+
 /// One decoded frame of the image.
 struct DecodedFrame {
     resource: Arc<VideoFrameBuffer>,
@@ -119,7 +146,7 @@ impl ImageDecoder {
         &self.tracks
     }
 
-    /// Decodes `data` on a separate thread, and then establishes the tracks of the image.
+    /// Decodes `data` off the script thread, and then establishes the tracks of the image.
     fn decode_image_data(&self, data: Vec<u8>) {
         let this = Trusted::new(self);
         let expected_type = decoder_mime_type(&self.type_.to_string());
@@ -128,19 +155,30 @@ impl ImageDecoder {
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        let spawned = thread::Builder::new()
-            .name("ImageDecoder".to_owned())
-            .spawn(move || {
-                // The encoded data has to be an image of the type that was given to the
-                // constructor.
-                let image = decode_straight_alpha(&data)
-                    .filter(|image| Some(image.mime_type) == expected_type);
-                task_source.queue(task!(image_decoder_establish_tracks: move |cx| {
-                    this.root().establish_tracks(cx, image);
+        let queued = queue_decode_job(Box::new(move || {
+            // The encoded data has to be an image of the type that was given to the
+            // constructor. Whatever happens while decoding, the decoder has to hear about
+            // the outcome: its promises are waiting for it.
+            let image = panic::catch_unwind(AssertUnwindSafe(|| decode_straight_alpha(&data)))
+                .ok()
+                .flatten()
+                .filter(|image| Some(image.mime_type) == expected_type);
+            task_source.queue(task!(image_decoder_establish_tracks: move |cx| {
+                this.root().establish_tracks(cx, image);
+            }));
+        }));
+        if !queued {
+            warn!("Could not start the ImageDecoder thread");
+            let this = Trusted::new(self);
+            self.global()
+                .task_manager()
+                .dom_manipulation_task_source()
+                .queue(task!(image_decoder_no_thread: move |cx| {
+                    this.root().close_decoder(
+                        cx,
+                        Error::Operation(Some("the image can not be decoded now".to_owned())),
+                    );
                 }));
-            });
-        if spawned.is_err() {
-            warn!("Could not spawn the ImageDecoder thread");
         }
     }
 

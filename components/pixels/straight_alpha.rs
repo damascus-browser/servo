@@ -16,6 +16,18 @@ use image::{AnimationDecoder, DynamicImage, ImageDecoder};
 use crate::decoding::{DefaultImageDecoder, ImageFormat, ServoImageDecoder};
 use crate::{Repeat, detect_image_format};
 
+/// The largest number of bytes that the decoded frames of one image may take up together.
+/// Images that need more are not decoded.
+pub const MAX_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The largest number of frames of an animated image. Images with more are not decoded.
+pub const MAX_DECODED_FRAMES: usize = 10_000;
+
+/// The number of bytes of a decoded RGBA frame with the given dimensions.
+fn frame_bytes((width, height): (u32, u32)) -> u64 {
+    u64::from(width) * u64::from(height) * 4
+}
+
 /// One decoded frame of a [`StraightAlphaImage`].
 pub struct StraightAlphaFrame {
     pub width: u32,
@@ -54,9 +66,22 @@ fn mime_type(format: &ImageFormat) -> &'static str {
 }
 
 /// Decodes every frame of the image in `buffer` to RGBA pixels that are not premultiplied.
+///
+/// Returns `None` if the image can not be decoded, or if its frames would take up more than
+/// [`MAX_DECODED_BYTES`] or are more than [`MAX_DECODED_FRAMES`]: the dimensions that the
+/// header of the image declares are checked before anything is allocated for them.
 pub fn decode_straight_alpha(buffer: &[u8]) -> Option<StraightAlphaImage> {
     let format = detect_image_format(buffer).ok()?;
     let mime_type = mime_type(&format);
+    // The size that the header of the image declares: every frame is at most that large.
+    let declared_size =
+        DefaultImageDecoder::make_decoder(detect_image_format(buffer).ok()?, buffer)
+            .ok()?
+            .decoder()
+            .dimensions();
+    if frame_bytes(declared_size) > MAX_DECODED_BYTES {
+        return None;
+    }
     let image_decoder = DefaultImageDecoder::make_decoder(format, buffer).ok()?;
 
     if !image_decoder.is_animated() {
@@ -85,22 +110,28 @@ pub fn decode_straight_alpha(buffer: &[u8]) -> Option<StraightAlphaImage> {
         LoopCount::Finite(count) => Repeat::Finite(count),
         LoopCount::Infinite => Repeat::Infinite,
     };
-    // This uses `map_while`, because the first non-decodable frame seems to send the frame
-    // iterator into an infinite loop. See <https://github.com/image-rs/image/issues/2442>.
-    let frames: Vec<StraightAlphaFrame> = animated_decoder
-        .into_frames()
-        .map_while(|frame| {
-            let frame = frame.ok()?;
-            let delay = Duration::from(frame.delay());
-            let rgba = frame.into_buffer();
-            Some(StraightAlphaFrame {
-                width: rgba.width(),
-                height: rgba.height(),
-                delay: Some(delay),
-                rgba: rgba.into_vec(),
-            })
-        })
-        .collect();
+    let mut frames = Vec::new();
+    let mut decoded_bytes = 0u64;
+    // This stops at the first frame that can not be decoded, because such a frame seems to
+    // send the frame iterator into an infinite loop. See
+    // <https://github.com/image-rs/image/issues/2442>.
+    for frame in animated_decoder.into_frames() {
+        let Ok(frame) = frame else {
+            break;
+        };
+        let delay = Duration::from(frame.delay());
+        let rgba = frame.into_buffer();
+        decoded_bytes += frame_bytes(rgba.dimensions());
+        if decoded_bytes > MAX_DECODED_BYTES || frames.len() >= MAX_DECODED_FRAMES {
+            return None;
+        }
+        frames.push(StraightAlphaFrame {
+            width: rgba.width(),
+            height: rgba.height(),
+            delay: Some(delay),
+            rgba: rgba.into_vec(),
+        });
+    }
     if frames.is_empty() {
         return None;
     }

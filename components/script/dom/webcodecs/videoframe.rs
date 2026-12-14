@@ -74,20 +74,20 @@ fn planes(format: VideoPixelFormat) -> &'static [PlaneDescription] {
         VideoPixelFormat::I422 => &[LUMA, CHROMA_422, CHROMA_422],
         VideoPixelFormat::I444 => &[LUMA, LUMA, LUMA],
         VideoPixelFormat::NV12 => &[LUMA, CHROMA_INTERLEAVED_420],
-        VideoPixelFormat::RGBA
-        | VideoPixelFormat::RGBX
-        | VideoPixelFormat::BGRA
-        | VideoPixelFormat::BGRX => &[PACKED_RGB],
+        VideoPixelFormat::RGBA |
+        VideoPixelFormat::RGBX |
+        VideoPixelFormat::BGRA |
+        VideoPixelFormat::BGRX => &[PACKED_RGB],
     }
 }
 
 fn is_rgb_format(format: VideoPixelFormat) -> bool {
     matches!(
         format,
-        VideoPixelFormat::RGBA
-            | VideoPixelFormat::RGBX
-            | VideoPixelFormat::BGRA
-            | VideoPixelFormat::BGRX
+        VideoPixelFormat::RGBA |
+            VideoPixelFormat::RGBX |
+            VideoPixelFormat::BGRA |
+            VideoPixelFormat::BGRX
     )
 }
 
@@ -151,10 +151,10 @@ impl VideoFrameBuffer {
 
     /// The pixels of `rect`, as the planes of a frame of the size of `rect`.
     pub(crate) fn cropped(&self, rect: PixelRect) -> Option<Vec<u8>> {
-        if rect.x == 0
-            && rect.y == 0
-            && rect.width == self.coded_width
-            && rect.height == self.coded_height
+        if rect.x == 0 &&
+            rect.y == 0 &&
+            rect.width == self.coded_width &&
+            rect.height == self.coded_height
         {
             return Some(self.data.clone());
         }
@@ -172,7 +172,14 @@ impl VideoFrameBuffer {
     }
 
     /// Converts the whole coded area of this buffer to one of the RGB formats.
-    fn convert_to_rgb(&self, target: VideoPixelFormat, color_space: ColorSpace) -> Vec<u8> {
+    /// `alpha_discarded` says that the frame which refers to this buffer has no alpha
+    /// channel, whatever the format of the buffer is: its pixels are opaque.
+    fn convert_to_rgb(
+        &self,
+        target: VideoPixelFormat,
+        color_space: ColorSpace,
+        alpha_discarded: bool,
+    ) -> Vec<u8> {
         debug_assert!(is_rgb_format(target));
         let width = self.coded_width as usize;
         let height = self.coded_height as usize;
@@ -190,7 +197,7 @@ impl VideoFrameBuffer {
                 if source_is_bgr != swap_red_and_blue {
                     destination.swap(0, 2);
                 }
-                if opaque || source_is_opaque {
+                if opaque || source_is_opaque || alpha_discarded {
                     destination[3] = 255;
                 }
             }
@@ -212,7 +219,7 @@ impl VideoFrameBuffer {
         } else {
             (16.0, 255.0 / 219.0, 255.0 / 224.0)
         };
-        let has_alpha = self.format == VideoPixelFormat::I420A;
+        let has_alpha = self.format == VideoPixelFormat::I420A && !alpha_discarded;
 
         for y in 0..height {
             for x in 0..width {
@@ -415,8 +422,8 @@ fn compute_layout_and_allocation_size(
         min_allocation_size = min_allocation_size.max(plane_end);
         // Step 7.17 and 7.18. If this plane overlaps an earlier plane, return a TypeError.
         for (earlier_index, earlier) in computed_layouts.iter().enumerate() {
-            if plane_end <= earlier.destination_offset
-                || end_offsets[earlier_index] <= destination_offset
+            if plane_end <= earlier.destination_offset ||
+                end_offsets[earlier_index] <= destination_offset
             {
                 continue;
             }
@@ -455,9 +462,9 @@ fn copy_planes(
         let source_plane_offset =
             VideoFrameBuffer::plane_offset(format, coded_width, coded_height, index);
         for row in 0..plane.source_height {
-            let source_offset = source_plane_offset
-                + (plane.source_top + row) * source_stride
-                + plane.source_left_bytes;
+            let source_offset = source_plane_offset +
+                (plane.source_top + row) * source_stride +
+                plane.source_left_bytes;
             let destination_offset = plane.destination_offset + row * plane.destination_stride;
             destination[destination_offset..destination_offset + plane.source_width_bytes]
                 .copy_from_slice(&source[source_offset..source_offset + plane.source_width_bytes]);
@@ -716,9 +723,8 @@ impl VideoFrame {
             if rect
                 .y
                 .checked_add(rect.height)
-                .is_none_or(|bottom| bottom > coded_height)
-                || rect
-                    .x
+                .is_none_or(|bottom| bottom > coded_height) ||
+                rect.x
                     .checked_add(rect.width)
                     .is_none_or(|right| right > coded_width)
             {
@@ -1260,9 +1266,15 @@ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
         // Step 6. If options.format is equal to one of RGBA, RGBX, BGRA, BGRX, convert the
         // frame to that format, using the frame's colour space.
         // The opaque equivalent of a planar format shares the layout of its leading planes.
+        // A frame whose alpha was discarded refers to a resource that still has the alpha
+        // channel: its pixels are opaque all the same.
+        let alpha_discarded = self.format.get() != resource.format;
         let converted;
-        let source_data: &[u8] = if is_rgb_format(format) && format != resource.format {
-            converted = resource.convert_to_rgb(format, self.color_space.color_space());
+        let source_data: &[u8] = if is_rgb_format(format) &&
+            (format != resource.format || alpha_discarded)
+        {
+            converted =
+                resource.convert_to_rgb(format, self.color_space.color_space(), alpha_discarded);
             &converted
         } else {
             &resource.data
@@ -1273,9 +1285,9 @@ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
         let mut plane_layouts = Vec::with_capacity(combined_layout.computed_layouts.len());
         // Step 8. Copy the rows of every plane, as described by its computed layout, into
         // destination.
-        with_buffer_source_bytes_mut(&mut destination, cx.no_gc(), |bytes| {
+        let copied = with_buffer_source_bytes_mut(&mut destination, cx.no_gc(), |bytes| {
             if bytes.len() < combined_layout.allocation_size {
-                return;
+                return false;
             }
             copy_planes(
                 source_data,
@@ -1285,7 +1297,16 @@ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
                 &combined_layout,
                 bytes,
             );
+            true
         });
+        if !copied {
+            // The bytes of the destination are not accessible: it is detached.
+            promise.reject_error(
+                cx,
+                Error::Type(c"destination is detached or too small".to_owned()),
+            );
+            return promise;
+        }
         for plane in &combined_layout.computed_layouts {
             plane_layouts.push(PlaneLayout {
                 offset: plane.destination_offset as u32,
