@@ -29,6 +29,7 @@ use crate::panner_node::PannerNode;
 use crate::sink::{AudioSink, AudioSinkError};
 use crate::stereo_panner::StereoPannerNode;
 use crate::wave_shaper_node::WaveShaperNode;
+use crate::worklet_node::{AudioWorkletNode, OFFLINE_QUANTUM_BUDGET, REAL_TIME_QUANTUM_BUDGET};
 use crate::{AudioBackend, AudioStreamReader};
 
 pub type SinkEosCallback = Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>;
@@ -209,6 +210,7 @@ impl AudioRenderThread {
     fn create_node(&mut self, node_type: AudioNodeInit, ch: ChannelInfo) -> Option<NodeId> {
         let mut needs_listener = false;
         let mut is_dest = false;
+        let mut is_worklet = false;
         let node: Box<dyn AudioNodeEngine> = match node_type {
             AudioNodeInit::AnalyserNode(sender) => Box::new(AnalyserNode::new(sender, ch)),
             AudioNodeInit::AudioBufferSourceNode(options) => {
@@ -251,6 +253,17 @@ impl AudioRenderThread {
             AudioNodeInit::WaveShaperNode(options) => Box::new(WaveShaperNode::new(options, ch)),
             AudioNodeInit::MediaElementSourceNode => Box::new(MediaElementSourceNode::new(ch)),
             AudioNodeInit::IIRFilterNode(options) => Box::new(IIRFilterNode::new(options, ch)),
+            AudioNodeInit::AudioWorkletNode(options) => {
+                is_worklet = true;
+                // An offline rendering waits for the processor, so that what it
+                // renders does not depend on timing. A real-time rendering can not
+                // afford to, and plays silence if the processor is too slow.
+                let quantum_budget = match self.sink {
+                    Sink::Offline(_) => OFFLINE_QUANTUM_BUDGET,
+                    Sink::RealTime(_) => REAL_TIME_QUANTUM_BUDGET,
+                };
+                Box::new(AudioWorkletNode::new(options, ch, quantum_budget))
+            },
             _ => unimplemented!(),
         };
         let id = self.graph.add_node(node);
@@ -258,7 +271,10 @@ impl AudioRenderThread {
             let listener = self.graph.listener_id().output(0);
             self.graph.add_edge(listener, id.listener());
         }
-        if is_dest {
+        if is_dest || is_worklet {
+            // The processor of an AudioWorkletNode has to be called for every
+            // render quantum, whether or not the node is connected to the
+            // destination.
             self.graph.add_extra_dest(id);
         }
         Some(id)

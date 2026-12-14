@@ -23,6 +23,9 @@ pub enum ParamType {
     Up(ParamDir),
     Orientation(ParamDir),
     Offset,
+    /// A parameter of an `AudioWorkletNode`, identified by its index in the
+    /// processor's `parameterDescriptors`.
+    Worklet(u32),
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, MallocSizeOf)]
@@ -240,6 +243,10 @@ impl Param {
             computed_value = self.default_value;
         }
         computed_value.clamp(self.val_range.0, self.val_range.1)
+    }
+
+    pub fn rate(&self) -> ParamRate {
+        self.kind
     }
 
     pub fn set_rate(&mut self, rate: ParamRate) {

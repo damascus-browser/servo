@@ -1,0 +1,323 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! The audio graph side of an `AudioWorkletNode`.
+//!
+//! The node's `AudioWorkletProcessor` is a script object that lives on a worklet
+//! thread, not on the rendering thread. For every render quantum the engine hands
+//! the processor a request holding the inputs and the computed parameter values,
+//! and blocks until the processor has rendered that quantum or until the context's
+//! budget for a quantum runs out.
+//!
+//! <https://webaudio.github.io/web-audio-api/#AudioWorkletNode>
+
+use std::any::Any;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::Duration;
+
+use malloc_size_of_derive::MallocSizeOf;
+
+use crate::audio_node::{
+    AudioNodeEngine, AudioNodeType, BlockInfo, ChannelInfo, ChannelInterpretation,
+};
+use crate::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE, Tick};
+use crate::param::{Param, ParamRate, ParamType};
+
+/// How long an offline rendering waits for the processor to render one quantum.
+///
+/// An offline context has no deadline to meet, so that it always waits for the
+/// processor and the rendered buffer does not depend on timing. The limit only
+/// exists so that a processor which never returns does not block the rendering
+/// thread, and with it the control thread, forever.
+pub const OFFLINE_QUANTUM_BUDGET: Duration = Duration::from_secs(30);
+
+/// How long a real-time rendering waits for the processor to render one quantum,
+/// before it plays silence for that quantum.
+pub const REAL_TIME_QUANTUM_BUDGET: Duration = Duration::from_millis(50);
+
+/// One `AudioParam` of an `AudioWorkletNode`, in the order of the processor's
+/// `parameterDescriptors`.
+///
+/// <https://webaudio.github.io/web-audio-api/#dictdef-audioparamdescriptor>
+#[derive(Clone, Copy, Debug, MallocSizeOf)]
+pub struct AudioWorkletParamOptions {
+    pub default_value: f32,
+    pub min_value: f32,
+    pub max_value: f32,
+    pub rate: ParamRate,
+}
+
+/// The data handed to `AudioWorkletProcessor.process()` for one render quantum.
+pub struct AudioWorkletProcessRequest {
+    /// The first frame of the quantum.
+    pub frame: u64,
+    /// The context time at the start of the quantum, in seconds.
+    pub time: f64,
+    /// For each input, the samples of each of its channels. An input that has no
+    /// actively processing connection has no channels.
+    pub inputs: Vec<Vec<Vec<f32>>>,
+    /// The number of channels of each output.
+    pub output_channel_counts: Vec<u8>,
+    /// For each parameter, either one value per frame, or a single value if the
+    /// parameter is k-rate.
+    pub params: Vec<Vec<f32>>,
+}
+
+/// The result of `AudioWorkletProcessor.process()` for one render quantum.
+pub enum AudioWorkletProcessReply {
+    /// The processor rendered the quantum.
+    Rendered {
+        /// For each output, the samples of each of its channels.
+        outputs: Vec<Vec<Vec<f32>>>,
+        /// The value returned by `process()`.
+        keep_alive: bool,
+    },
+    /// The processor does not exist, failed to be constructed, or threw. It is
+    /// never asked to render again and the node outputs silence from now on.
+    Failed,
+}
+
+/// The connection from the rendering thread to the `AudioWorkletProcessor`.
+pub trait AudioWorkletProcessorHandle: Send {
+    /// Ask the processor to render one quantum. The result has to be sent to
+    /// `reply`. Dropping `reply` without an answer means that the processor is gone.
+    ///
+    /// This must not block: the rendering thread does the waiting.
+    fn process(&self, request: AudioWorkletProcessRequest, reply: Sender<AudioWorkletProcessReply>);
+}
+
+#[derive(MallocSizeOf)]
+pub struct AudioWorkletNodeOptions {
+    pub number_of_inputs: u32,
+    pub number_of_outputs: u32,
+    /// The number of channels of each output. If absent, a node with one input
+    /// and one output outputs as many channels as its input has, and any other
+    /// node has mono outputs.
+    pub output_channel_count: Option<Vec<u8>>,
+    pub params: Vec<AudioWorkletParamOptions>,
+    #[ignore_malloc_size_of = "trait object"]
+    pub processor: Box<dyn AudioWorkletProcessorHandle>,
+}
+
+#[derive(AudioNodeCommon)]
+pub(crate) struct AudioWorkletNode {
+    channel_info: ChannelInfo,
+    number_of_inputs: u32,
+    number_of_outputs: u32,
+    output_channel_count: Option<Vec<u8>>,
+    params: Vec<Param>,
+    processor: Box<dyn AudioWorkletProcessorHandle>,
+    /// How long to wait for the processor to render one quantum.
+    quantum_budget: Duration,
+    /// The reply of a quantum which was not rendered within the budget. No other
+    /// quantum is requested until it arrives, and it is discarded when it does,
+    /// since the quantum it was rendered for has already been played as silence.
+    late_reply: Option<Receiver<AudioWorkletProcessReply>>,
+    /// Whether the processor is gone or threw.
+    failed: bool,
+}
+
+impl AudioWorkletNode {
+    pub fn new(
+        options: AudioWorkletNodeOptions,
+        channel_info: ChannelInfo,
+        quantum_budget: Duration,
+    ) -> Self {
+        let params = options
+            .params
+            .iter()
+            .map(|param_options| {
+                let mut param = match param_options.rate {
+                    ParamRate::ARate => Param::new(param_options.default_value),
+                    ParamRate::KRate => Param::new_krate(param_options.default_value),
+                };
+                param.set_range((param_options.min_value, param_options.max_value));
+                param
+            })
+            .collect();
+        Self {
+            channel_info,
+            number_of_inputs: options.number_of_inputs,
+            number_of_outputs: options.number_of_outputs,
+            output_channel_count: options.output_channel_count,
+            params,
+            processor: options.processor,
+            quantum_budget,
+            late_reply: None,
+            failed: false,
+        }
+    }
+
+    /// Compute the values of every parameter for this quantum.
+    ///
+    /// This has to happen for every quantum, including the ones for which the
+    /// processor is not called, because the automation timelines are a function
+    /// of time.
+    fn compute_params(&mut self, info: &BlockInfo) -> Vec<Vec<f32>> {
+        self.params
+            .iter_mut()
+            .map(|param| match param.rate() {
+                ParamRate::KRate => {
+                    param.update(info, Tick(0));
+                    vec![param.value()]
+                },
+                ParamRate::ARate => (0..FRAMES_PER_BLOCK_USIZE)
+                    .map(|tick| {
+                        param.update(info, Tick(tick as u64));
+                        param.value()
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-audioworkletnodeoptions-outputchannelcount>
+    fn output_channel_counts(&self, inputs: &[Vec<Vec<f32>>]) -> Vec<u8> {
+        if let Some(ref counts) = self.output_channel_count {
+            return counts.clone();
+        }
+        if self.number_of_inputs == 1 && self.number_of_outputs == 1 {
+            // The output follows the computed number of channels of the input.
+            return vec![inputs[0].len().max(1) as u8];
+        }
+        vec![1; self.number_of_outputs as usize]
+    }
+
+    fn silence(output_channel_counts: &[u8]) -> Chunk {
+        let mut chunk = Chunk::default();
+        for count in output_channel_counts {
+            chunk.blocks.push(Self::silent_block(*count));
+        }
+        chunk
+    }
+
+    /// A block of `channels` channels of silence, which stays recognizable as
+    /// silence by the nodes it is handed to.
+    fn silent_block(channels: u8) -> Block {
+        let mut block = Block::default();
+        block.mix(channels, ChannelInterpretation::Discrete);
+        block
+    }
+
+    /// Whether the processor may be asked to render this quantum.
+    fn processor_is_available(&mut self) -> bool {
+        if self.failed {
+            return false;
+        }
+        let Some(late_reply) = self.late_reply.as_ref() else {
+            return true;
+        };
+        match late_reply.try_recv() {
+            Ok(AudioWorkletProcessReply::Rendered { .. }) => {
+                // The processor caught up. Whatever it rendered was for a quantum
+                // which is over, the current one is requested anew.
+                self.late_reply = None;
+                true
+            },
+            Ok(AudioWorkletProcessReply::Failed) | Err(TryRecvError::Disconnected) => {
+                self.late_reply = None;
+                self.failed = true;
+                false
+            },
+            // The processor is still busy with an earlier quantum.
+            Err(TryRecvError::Empty) => false,
+        }
+    }
+}
+
+impl AudioNodeEngine for AudioWorkletNode {
+    fn node_type(&self) -> AudioNodeType {
+        AudioNodeType::AudioWorkletNode
+    }
+
+    fn process(&mut self, inputs: Chunk, info: &BlockInfo) -> Chunk {
+        debug_assert!(inputs.len() == self.number_of_inputs as usize);
+
+        let params = self.compute_params(info);
+        let inputs: Vec<Vec<Vec<f32>>> = inputs
+            .blocks
+            .iter()
+            .map(|block| {
+                if block.is_silence() {
+                    // Nothing is actively processing on this input.
+                    return Vec::new();
+                }
+                (0..block.chan_count())
+                    .map(|channel| block.data_chan(channel).to_vec())
+                    .collect()
+            })
+            .collect();
+        let output_channel_counts = self.output_channel_counts(&inputs);
+
+        if !self.processor_is_available() {
+            return Self::silence(&output_channel_counts);
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        self.processor.process(
+            AudioWorkletProcessRequest {
+                frame: info.frame.0,
+                time: info.time,
+                inputs,
+                output_channel_counts: output_channel_counts.clone(),
+                params,
+            },
+            sender,
+        );
+
+        let outputs = match receiver.recv_timeout(self.quantum_budget) {
+            Ok(AudioWorkletProcessReply::Rendered { outputs, .. }) => outputs,
+            Ok(AudioWorkletProcessReply::Failed) | Err(RecvTimeoutError::Disconnected) => {
+                self.failed = true;
+                return Self::silence(&output_channel_counts);
+            },
+            Err(RecvTimeoutError::Timeout) => {
+                self.late_reply = Some(receiver);
+                return Self::silence(&output_channel_counts);
+            },
+        };
+
+        let mut chunk = Chunk::default();
+        for (index, count) in output_channel_counts.iter().enumerate() {
+            let channels = outputs.get(index).map(Vec::as_slice).unwrap_or_default();
+            let is_silent = channels.iter().all(|channel| {
+                channel.len() != FRAMES_PER_BLOCK_USIZE || channel.iter().all(|sample| *sample == 0.)
+            });
+            if is_silent {
+                chunk.blocks.push(Self::silent_block(*count));
+                continue;
+            }
+            let mut block = Block::empty();
+            for channel in 0..*count as usize {
+                match channels.get(channel) {
+                    Some(samples) if samples.len() == FRAMES_PER_BLOCK_USIZE => {
+                        block.push_chan(samples)
+                    },
+                    _ => block.push_chan(&[0.; FRAMES_PER_BLOCK_USIZE]),
+                }
+            }
+            chunk.blocks.push(block);
+        }
+        chunk
+    }
+
+    fn input_count(&self) -> u32 {
+        self.number_of_inputs
+    }
+
+    fn output_count(&self) -> u32 {
+        self.number_of_outputs
+    }
+
+    fn get_param(&mut self, id: ParamType) -> &mut Param {
+        match id {
+            ParamType::Worklet(index) => &mut self.params[index as usize],
+            _ => panic!("Unknown param {:?} for AudioWorkletNode", id),
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}

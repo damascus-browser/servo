@@ -26,6 +26,7 @@ use crate::panner_node::{PannerNodeMessage, PannerNodeOptions};
 use crate::param::{Param, ParamRate, ParamType, UserAutomationEvent};
 use crate::stereo_panner::StereoPannerOptions;
 use crate::wave_shaper_node::{WaveShaperNodeMessage, WaveShaperNodeOptions};
+use crate::worklet_node::AudioWorkletNodeOptions;
 
 /// Information required to construct an audio node
 #[derive(MallocSizeOf)]
@@ -51,6 +52,7 @@ pub enum AudioNodeInit {
     ScriptProcessorNode,
     StereoPannerNode(StereoPannerOptions),
     WaveShaperNode(WaveShaperNodeOptions),
+    AudioWorkletNode(AudioWorkletNodeOptions),
 }
 
 /// Type of AudioNodeEngine.
@@ -82,6 +84,7 @@ pub enum AudioNodeType {
     ScriptProcessorNode,
     StereoPannerNode,
     WaveShaperNode,
+    AudioWorkletNode,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, MallocSizeOf)]
