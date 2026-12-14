@@ -149,6 +149,8 @@ pub(crate) fn create_a_new_browsing_context_and_document(
             details.opener,
             details.frame_name,
             details.frame_element,
+            // The initial about:blank document is never cross-origin isolated.
+            false,
         );
 
         script_thread.post_create_realm(cx, details.new_pipeline_id, &window);

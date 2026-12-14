@@ -308,6 +308,11 @@ pub(crate) struct GlobalScope {
     /// Is considered in a secure context
     inherited_secure_context: Option<bool>,
 
+    /// Whether this global is cross-origin isolated (COOP `same-origin` + COEP `require-corp` /
+    /// `credentialless` on a potentially trustworthy origin), gating `SharedArrayBuffer`, `Atomics`,
+    /// and WebAssembly shared-memory threads.
+    cross_origin_isolated: Cell<bool>,
+
     /// Whether or not to unminify all encountered JavaScript source and write the result to disk.
     unminify_javascript: bool,
 
@@ -472,6 +477,7 @@ impl GlobalScope {
             console_group_stack: DomRefCell::new(Vec::new()),
             console_count_map: Default::default(),
             inherited_secure_context,
+            cross_origin_isolated: Cell::new(false),
             unminify_javascript,
             byte_length_queuing_strategy_size_function: OnceCell::new(),
             count_queuing_strategy_size_function: OnceCell::new(),
@@ -3004,6 +3010,15 @@ impl GlobalScope {
                 top_level_creation_url.is_potentially_trustworthy()
             },
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
+    pub(crate) fn is_cross_origin_isolated(&self) -> bool {
+        self.cross_origin_isolated.get()
+    }
+
+    pub(crate) fn set_cross_origin_isolated(&self, isolated: bool) {
+        self.cross_origin_isolated.set(isolated);
     }
 
     /// <https://www.w3.org/TR/CSP/#get-csp-of-object>

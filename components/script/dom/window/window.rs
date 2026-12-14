@@ -2444,6 +2444,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.as_global_scope().is_secure_context()
     }
 
+    fn CrossOriginIsolated(&self) -> bool {
+        self.as_global_scope().is_cross_origin_isolated()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-nameditem>
     fn NamedGetter(&self, cx: &mut JSContext, name: DOMString) -> Option<NamedPropertyValue> {
         if name.is_empty() {
@@ -4307,6 +4311,7 @@ impl Window {
         inherited_secure_context: Option<bool>,
         inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
         weak_script_thread: Weak<ScriptThread>,
+        cross_origin_isolated: bool,
     ) -> DomRoot<Self> {
         let error_reporter = CSSErrorReporter {
             pipelineid: pipeline_id,
@@ -4411,6 +4416,9 @@ impl Window {
             close_watcher_manager: CloseWatcherManager::new(),
         });
 
+        win.globalscope
+            .set_cross_origin_isolated(cross_origin_isolated);
+        script_bindings::interface::set_next_global_shared_memory_enabled(cross_origin_isolated);
         WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
     }
 

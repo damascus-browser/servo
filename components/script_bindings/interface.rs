@@ -133,6 +133,16 @@ impl InterfaceConstructorBehavior {
 /// A trace hook.
 pub(crate) type TraceHook = unsafe extern "C" fn(trc: *mut JSTracer, obj: *mut JSObject);
 
+thread_local! {
+    static NEXT_GLOBAL_SHARED_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Configures whether the next global realm created on this thread enables SpiderMonkey's
+/// `SharedArrayBuffer`, `Atomics`, and WebAssembly shared-memory threads (gated on COOP+COEP).
+pub fn set_next_global_shared_memory_enabled(enabled: bool) {
+    NEXT_GLOBAL_SHARED_MEMORY.with(|cell| cell.set(enabled));
+}
+
 /// Create a global object with the given class.
 pub(crate) unsafe fn create_global_object<D: DomTypes>(
     cx: &mut js::context::JSContext,
@@ -145,10 +155,12 @@ pub(crate) unsafe fn create_global_object<D: DomTypes>(
 ) {
     assert!(rval.is_null());
 
+    let shared_memory_and_atomics =
+        NEXT_GLOBAL_SHARED_MEMORY.with(|cell| cell.replace(false));
     let mut options = RealmOptions::default();
     options.creationOptions_.traceGlobal_ = Some(trace);
-    options.creationOptions_.sharedMemoryAndAtomics_ = false;
-    if use_system_compartment {
+    options.creationOptions_.sharedMemoryAndAtomics_ = shared_memory_and_atomics;
+    if use_system_compartment || shared_memory_and_atomics {
         options.creationOptions_.compSpec_ = CompartmentSpecifier::NewCompartmentAndZone;
         options.creationOptions_.__bindgen_anon_1.comp_ = std::ptr::null_mut();
     } else {
