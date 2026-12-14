@@ -3,8 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use content_security_policy as csp;
 use dom_struct::dom_struct;
@@ -18,6 +20,7 @@ use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_objec
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::buffer_source::get_buffer_source_slice;
+use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
 use crate::dom::bindings::codegen::Bindings::ReadableStreamBinding::ReadableStreamType;
 use crate::dom::bindings::codegen::Bindings::WebTransportBinding::{
     WebTransportCloseInfo, WebTransportCongestionControl, WebTransportMethods, WebTransportOptions,
@@ -36,7 +39,9 @@ use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::csp::GlobalCspReporting;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::stream::countqueuingstrategy::extract_size_algorithm;
 use crate::dom::stream::readablestream::ReadableStream;
+use crate::dom::stream::readablestreamdefaultcontroller::ReadableStreamDefaultController;
 use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
 use crate::dom::stream::writablestream::WritableStream;
 use crate::dom::webtransport::backend::{
@@ -54,6 +59,17 @@ use crate::tasks::task_source::SendableTaskSource;
 /// The longest close reason sent to the peer, in bytes.
 /// <https://w3c.github.io/webtransport/#dom-webtransport-close>
 const MAX_CLOSE_REASON_BYTES: usize = 1024;
+
+/// The most datagrams that may wait in the task queue for this object to handle them.
+/// Datagrams are unreliable: while the script thread is too busy to keep up, the ones that
+/// arrive over this limit are dropped instead of piling up without bound.
+const MAX_QUEUED_DATAGRAM_EVENTS: usize = 128;
+
+/// What the page is told when a session cannot be established or is lost. The reason the
+/// transport gives (which may say, for example, that a privacy rule blocked the host) stays
+/// in the logs.
+const SESSION_NOT_ESTABLISHED: &str = "The WebTransport session could not be established";
+const SESSION_LOST: &str = "The WebTransport session was lost";
 
 /// Which writable side of a session an underlying sink writes to.
 #[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
@@ -118,6 +134,20 @@ pub(crate) struct WebTransport {
     receive_streams: DomRefCell<HashMapTracedValues<u64, Dom<WebTransportReceiveStream>>>,
     /// Stream requests waiting for the session to be established.
     pending_stream_requests: DomRefCell<Vec<PendingStreamRequest>>,
+    /// Bidirectional streams the peer opened that the page has not pulled out of
+    /// `incomingBidirectionalStreams` yet. The transport only announces streams within the
+    /// credit it was granted, which bounds this queue.
+    pending_incoming_bidirectional: DomRefCell<VecDeque<Dom<WebTransportBidirectionalStream>>>,
+    /// The same for `incomingUnidirectionalStreams`.
+    pending_incoming_unidirectional: DomRefCell<VecDeque<Dom<WebTransportReceiveStream>>>,
+    /// Whether `incomingBidirectionalStreams` asked for a stream while none was waiting.
+    incoming_bidirectional_pull_pending: Cell<bool>,
+    /// The same for `incomingUnidirectionalStreams`.
+    incoming_unidirectional_pull_pending: Cell<bool>,
+    /// The number of datagram events queued for this object and not handled yet.
+    #[no_trace]
+    #[conditional_malloc_size_of]
+    queued_datagram_events: Arc<AtomicUsize>,
     /// Operations handed to the session and not yet acknowledged, by operation id.
     pending_sends: DomRefCell<HashMapTracedValues<u64, PendingSend>>,
     next_send_id: Cell<u64>,
@@ -145,6 +175,11 @@ impl WebTransport {
             send_streams: DomRefCell::new(HashMapTracedValues::new()),
             receive_streams: DomRefCell::new(HashMapTracedValues::new()),
             pending_stream_requests: Default::default(),
+            pending_incoming_bidirectional: Default::default(),
+            pending_incoming_unidirectional: Default::default(),
+            incoming_bidirectional_pull_pending: Cell::new(false),
+            incoming_unidirectional_pull_pending: Cell::new(false),
+            queued_datagram_events: Arc::new(AtomicUsize::new(0)),
             pending_sends: DomRefCell::new(HashMapTracedValues::new()),
             next_send_id: Cell::new(0),
             session: RefCell::new(None),
@@ -175,23 +210,29 @@ impl WebTransport {
             WebTransportDatagramDuplexStream::new(cx, global, &transport, byte_datagrams)?;
         transport.datagrams.set(Some(&datagrams));
         // Let incomingBidirectionalStreams and incomingUnidirectionalStreams be new
-        // ReadableStreams.
-        let incoming_bidirectional = ReadableStream::new_with_external_underlying_source(
-            cx,
-            global,
-            UnderlyingSourceType::WebTransportIncomingStreams,
-        )?;
-        transport
-            .incoming_bidirectional_streams
-            .set(Some(&incoming_bidirectional));
-        let incoming_unidirectional = ReadableStream::new_with_external_underlying_source(
-            cx,
-            global,
-            UnderlyingSourceType::WebTransportIncomingStreams,
-        )?;
-        transport
-            .incoming_unidirectional_streams
-            .set(Some(&incoming_unidirectional));
+        // ReadableStreams, set up with pullAlgorithm set to pullBidirectionalStreamAlgorithm
+        // (pullUnidirectionalStreamAlgorithm), and highWaterMark set to 0.
+        for bidirectional in [true, false] {
+            let incoming = ReadableStream::new_with_proto(cx, global, None);
+            let size_algorithm = extract_size_algorithm(cx, &QueuingStrategy::empty());
+            let controller = ReadableStreamDefaultController::new(
+                cx,
+                global,
+                UnderlyingSourceType::WebTransportIncomingStreams(&transport, bidirectional),
+                0.0,
+                size_algorithm,
+            );
+            controller.setup(cx, &incoming)?;
+            if bidirectional {
+                transport
+                    .incoming_bidirectional_streams
+                    .set(Some(&incoming));
+            } else {
+                transport
+                    .incoming_unidirectional_streams
+                    .set(Some(&incoming));
+            }
+        }
         global.track_webtransport(&transport);
         Ok(transport)
     }
@@ -202,23 +243,37 @@ impl WebTransport {
             Trusted::new(self),
             global.task_manager().networking_task_source().to_sendable(),
         ));
+        let queued_datagrams = self.queued_datagram_events.clone();
         Box::new(move |event| {
             let Ok(guard) = target.lock() else {
                 return;
             };
+            let is_datagram = matches!(event, WebTransportSessionEvent::Datagram(_));
+            if is_datagram &&
+                queued_datagrams.fetch_add(1, Ordering::AcqRel) >= MAX_QUEUED_DATAGRAM_EVENTS
+            {
+                // The script thread is not keeping up: drop the datagram.
+                queued_datagrams.fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
             let transport = guard.0.clone();
+            let queued_datagrams = queued_datagrams.clone();
             guard.1.queue(task!(webtransport_session_event: move |cx| {
+                if is_datagram {
+                    queued_datagrams.fetch_sub(1, Ordering::AcqRel);
+                }
                 transport.root().handle_event(cx, event);
             }));
         })
     }
 
     /// Queue a task that fails the session, for failures found before a session exists.
+    /// `message` is shown to the page: it must only say what the page could know anyway.
     fn queue_failure(&self, global: &GlobalScope, message: String) {
         let transport = Trusted::new(self);
         global.task_manager().networking_task_source().queue(
             task!(webtransport_connect_failed: move |cx| {
-                transport.root().handle_event(cx, WebTransportSessionEvent::Failed { message });
+                transport.root().fail(cx, &message);
             }),
         );
     }
@@ -298,6 +353,26 @@ impl WebTransport {
         error.to_jsval(cx, rval);
     }
 
+    /// Fail the session with a `WebTransportError` that carries `message`.
+    fn fail(&self, cx: &mut JSContext, message: &str) {
+        let global = self.global();
+        let mut realm = enter_auto_realm(cx, &*global);
+        let cx = &mut realm.current_realm();
+        if matches!(self.state.get(), State::Closed | State::Failed) {
+            return;
+        }
+        rooted!(&in(cx) let mut error = UndefinedValue());
+        self.new_error(
+            cx,
+            &global,
+            message,
+            WebTransportErrorSource::Session,
+            None,
+            error.handle_mut(),
+        );
+        self.cleanup(cx, &global, error.handle(), None);
+    }
+
     /// React to something the session reported.
     fn handle_event(&self, cx: &mut JSContext, event: WebTransportSessionEvent) {
         let global = self.global();
@@ -348,18 +423,10 @@ impl WebTransport {
                 let Some(stream) = stream else {
                     return;
                 };
-                let stream = stream.upcast::<ReadableStream>();
-                if !stream.is_readable() {
-                    return;
-                }
-                if !data.is_empty() {
-                    stream.enqueue_native(cx, data);
-                }
-                if fin {
-                    // The peer sent FIN: close the stream once its bytes are read.
-                    self.receive_streams.borrow_mut().0.remove(&stream_id);
-                    stream.controller_close_native(cx);
-                }
+                // The bytes wait in the stream until the page reads them. Credit goes back
+                // to the transport for what a waiting read took at once.
+                let handed_over = stream.receive(cx, data, fin);
+                self.after_receive_stream_progress(stream_id, &stream, handed_over);
             },
             WebTransportSessionEvent::StreamReset { stream_id, code } => {
                 let stream = self.receive_streams.borrow_mut().0.remove(&stream_id);
@@ -375,6 +442,7 @@ impl WebTransport {
                     Some(code),
                     error.handle_mut(),
                 );
+                stream.discard_buffered();
                 stream
                     .upcast::<ReadableStream>()
                     .get_byte_controller()
@@ -421,11 +489,18 @@ impl WebTransport {
                 }
             },
             WebTransportSessionEvent::Failed { message } => {
+                // The transport's reason is not for the page.
+                log::warn!("WebTransport session failed: {message}");
+                let message = if self.state.get() == State::Connecting {
+                    SESSION_NOT_ESTABLISHED
+                } else {
+                    SESSION_LOST
+                };
                 rooted!(&in(cx) let mut error = UndefinedValue());
                 self.new_error(
                     cx,
                     &global,
-                    &message,
+                    message,
                     WebTransportErrorSource::Session,
                     None,
                     error.handle_mut(),
@@ -435,7 +510,84 @@ impl WebTransport {
         }
     }
 
-    /// The peer opened a stream: wrap it and enqueue it in the matching incoming stream.
+    /// Return credit to the transport for `handed_over` bytes of a receive stream that the
+    /// page took, and forget the stream once all of it was delivered.
+    fn after_receive_stream_progress(
+        &self,
+        stream_id: u64,
+        stream: &WebTransportReceiveStream,
+        handed_over: usize,
+    ) {
+        if stream.is_finished() {
+            self.receive_streams.borrow_mut().0.remove(&stream_id);
+        } else if handed_over > 0 &&
+            let Some(session) = self.session.borrow().as_ref()
+        {
+            session.grant_stream_credit(stream_id, handed_over.try_into().unwrap_or(u32::MAX));
+        }
+    }
+
+    /// The pull algorithm of a receive stream.
+    /// <https://w3c.github.io/webtransport/#webtransportreceivestream-create>
+    pub(crate) fn pull_receive_stream(&self, cx: &mut JSContext, stream_id: u64) {
+        let stream = self
+            .receive_streams
+            .borrow()
+            .0
+            .get(&stream_id)
+            .map(|stream| DomRoot::from_ref(&**stream));
+        if let Some(stream) = stream {
+            let handed_over = stream.pull(cx);
+            self.after_receive_stream_progress(stream_id, &stream, handed_over);
+        }
+    }
+
+    /// The pull algorithm of `incomingBidirectionalStreams` and of
+    /// `incomingUnidirectionalStreams`: hand the page the next stream the peer opened, or
+    /// remember that it is waiting for one.
+    /// <https://w3c.github.io/webtransport/#pullbidirectionalstream>
+    /// <https://w3c.github.io/webtransport/#pullunidirectionalstream>
+    pub(crate) fn pull_incoming_stream(&self, cx: &mut JSContext, bidirectional: bool) {
+        let (incoming, pull_pending) = if bidirectional {
+            (
+                self.incoming_bidirectional_streams.get(),
+                &self.incoming_bidirectional_pull_pending,
+            )
+        } else {
+            (
+                self.incoming_unidirectional_streams.get(),
+                &self.incoming_unidirectional_pull_pending,
+            )
+        };
+        let Some(incoming) = incoming.filter(|incoming| incoming.is_readable()) else {
+            return;
+        };
+        rooted!(&in(cx) let mut chunk = UndefinedValue());
+        let found = if bidirectional {
+            let stream = self.pending_incoming_bidirectional.borrow_mut().pop_front();
+            stream.map(|stream| DomRoot::from_ref(&*stream).to_jsval(cx, chunk.handle_mut()))
+        } else {
+            let stream = self
+                .pending_incoming_unidirectional
+                .borrow_mut()
+                .pop_front();
+            stream.map(|stream| DomRoot::from_ref(&*stream).to_jsval(cx, chunk.handle_mut()))
+        };
+        if found.is_none() {
+            pull_pending.set(true);
+            return;
+        }
+        pull_pending.set(false);
+        let _ = incoming
+            .get_default_controller()
+            .enqueue(cx, chunk.handle());
+        // The page took a stream: the transport may announce one more.
+        if let Some(session) = self.session.borrow().as_ref() {
+            session.grant_incoming_stream_credit(bidirectional, 1);
+        }
+    }
+
+    /// The peer opened a stream: wrap it and queue it for the matching incoming stream.
     fn handle_incoming_stream(
         &self,
         cx: &mut JSContext,
@@ -453,8 +605,7 @@ impl WebTransport {
             .borrow_mut()
             .0
             .insert(stream_id, Dom::from_ref(&*receive));
-        rooted!(&in(cx) let mut chunk = UndefinedValue());
-        let incoming = if bidirectional {
+        let pull_pending = if bidirectional {
             let Ok(send) = WebTransportSendStream::new(cx, global, self, stream_id) else {
                 return;
             };
@@ -463,18 +614,19 @@ impl WebTransport {
                 .0
                 .insert(stream_id, Dom::from_ref(&*send));
             let stream = WebTransportBidirectionalStream::new(cx, global, &receive, &send);
-            stream.to_jsval(cx, chunk.handle_mut());
-            self.incoming_bidirectional_streams.get()
+            self.pending_incoming_bidirectional
+                .borrow_mut()
+                .push_back(Dom::from_ref(&*stream));
+            self.incoming_bidirectional_pull_pending.get()
         } else {
-            receive.to_jsval(cx, chunk.handle_mut());
-            self.incoming_unidirectional_streams.get()
+            self.pending_incoming_unidirectional
+                .borrow_mut()
+                .push_back(Dom::from_ref(&*receive));
+            self.incoming_unidirectional_pull_pending.get()
         };
-        if let Some(incoming) = incoming &&
-            incoming.is_readable()
-        {
-            let _ = incoming
-                .get_default_controller()
-                .enqueue(cx, chunk.handle());
+        // If the page is waiting for a stream, hand it over now.
+        if pull_pending {
+            self.pull_incoming_stream(cx, bidirectional);
         }
     }
 
@@ -615,7 +767,10 @@ impl WebTransport {
             }
         }
         // For each stream in receiveStreams, error the stream with error.
+        self.pending_incoming_bidirectional.borrow_mut().clear();
+        self.pending_incoming_unidirectional.borrow_mut().clear();
         for stream in receive_streams {
+            stream.discard_buffered();
             stream
                 .upcast::<ReadableStream>()
                 .get_byte_controller()
@@ -735,11 +890,13 @@ impl WebTransport {
             // Datagrams are unreliable: one that could not be sent is dropped, not an error.
             (Ok(()), _) | (Err(_), WebTransportSink::Datagrams) => promise.resolve_native(cx, &()),
             (Err(message), WebTransportSink::Stream(_)) => {
+                // The transport's reason is not for the page.
+                log::warn!("WebTransport stream write failed: {message}");
                 rooted!(&in(cx) let mut error = UndefinedValue());
                 self.new_error(
                     cx,
                     &global,
-                    &message,
+                    "The data could not be sent on the stream",
                     WebTransportErrorSource::Stream,
                     None,
                     error.handle_mut(),
@@ -884,7 +1041,9 @@ impl WebTransport {
         reason: HandleValue,
     ) -> RootedPromise {
         // Remove stream from transport.[[ReceiveStreams]].
-        self.receive_streams.borrow_mut().0.remove(&stream_id);
+        if let Some(stream) = self.receive_streams.borrow_mut().0.remove(&stream_id) {
+            stream.discard_buffered();
+        }
         // Let code be reason's streamErrorCode if reason is a WebTransportError, and 0
         // otherwise. Send STOP_SENDING with code.
         let code = Self::abort_code(cx, reason);

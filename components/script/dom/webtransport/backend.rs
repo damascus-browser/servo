@@ -44,8 +44,17 @@ pub enum WebTransportSessionEvent {
     /// A datagram arrived.
     Datagram(Vec<u8>),
     /// The peer opened a stream.
+    ///
+    /// Flow control: the backend announces a bounded number of streams of each kind and
+    /// then waits for [`WebTransportSession::grant_incoming_stream_credit`], leaving further
+    /// streams unaccepted so that the transport's stream limit pushes back on the peer.
     IncomingStream { stream_id: u64, bidirectional: bool },
     /// Bytes arrived on a stream. `fin` marks the end of the stream.
+    ///
+    /// Flow control: the backend delivers a bounded number of bytes per stream and then
+    /// stops reading the stream until [`WebTransportSession::grant_stream_credit`] returns
+    /// credit, so that the transport's flow control pushes back on the peer. Script holds
+    /// what it was given until the page reads it, and returns credit as the page does.
     StreamData {
         stream_id: u64,
         data: Vec<u8>,
@@ -57,14 +66,17 @@ pub enum WebTransportSessionEvent {
     StreamStopped { stream_id: u64, code: u32 },
     /// The session ended in an orderly way.
     Closed { code: u32, reason: String },
-    /// The session failed, or could not be established.
+    /// The session failed, or could not be established. `message` is for the embedder's
+    /// and the engine's logs: script never shows it to the page, which only learns that
+    /// the session failed.
     Failed { message: String },
 }
 
 /// Receives the events of one session. May be called from any thread.
 pub type WebTransportEventSink = Box<dyn Fn(WebTransportSessionEvent) + Send + Sync>;
 
-/// Called once with the outcome of handing bytes to the transport.
+/// Called once with the outcome of handing bytes to the transport. An error text is for
+/// logs only and is never shown to the page.
 pub type WebTransportSendCallback = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 /// One WebTransport session, as owned by a `WebTransport` object.
@@ -86,6 +98,12 @@ pub trait WebTransportSession: Send {
     fn reset_stream(&self, stream_id: u64, code: u32);
     /// Abort receiving on a stream (STOP_SENDING).
     fn stop_sending(&self, stream_id: u64, code: u32);
+    /// The page consumed `bytes` bytes of a stream: the transport may deliver that many
+    /// more. See the flow control notes on [`WebTransportSessionEvent::StreamData`].
+    fn grant_stream_credit(&self, stream_id: u64, bytes: u32);
+    /// The page took `count` streams out of the incoming streams of one kind: the transport
+    /// may announce that many more. See [`WebTransportSessionEvent::IncomingStream`].
+    fn grant_incoming_stream_credit(&self, bidirectional: bool, count: u32);
     /// Send a datagram.
     fn send_datagram(&self, payload: Vec<u8>, done: WebTransportSendCallback);
     /// Close the session. No event is reported for a close made here.

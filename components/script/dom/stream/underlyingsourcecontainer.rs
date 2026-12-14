@@ -39,7 +39,7 @@ enum UnderlyingSource {
     TeeByte(Dom<ByteTeeUnderlyingSource>),
     WebTransportReceive(Dom<WebTransport>, u64),
     WebTransportDatagrams(Dom<WebTransport>),
-    WebTransportIncomingStreams,
+    WebTransportIncomingStreams(Dom<WebTransport>, bool),
 }
 
 impl UnderlyingSource {
@@ -72,8 +72,11 @@ impl From<UnderlyingSourceType<'_>> for UnderlyingSource {
             UnderlyingSourceType::WebTransportDatagrams(transport) => {
                 UnderlyingSource::WebTransportDatagrams(Dom::from_ref(transport))
             },
-            UnderlyingSourceType::WebTransportIncomingStreams => {
-                UnderlyingSource::WebTransportIncomingStreams
+            UnderlyingSourceType::WebTransportIncomingStreams(transport, bidirectional) => {
+                UnderlyingSource::WebTransportIncomingStreams(
+                    Dom::from_ref(transport),
+                    bidirectional,
+                )
             },
         }
     }
@@ -110,9 +113,10 @@ pub(crate) enum UnderlyingSourceType<'a> {
     /// The readable side of a WebTransport session's datagrams.
     /// <https://w3c.github.io/webtransport/#datagram-duplex-stream-create>
     WebTransportDatagrams(&'a WebTransport),
-    /// A stream of the streams a WebTransport peer has opened; chunks are pushed as they
-    /// arrive, and there is nothing to pull or cancel.
-    WebTransportIncomingStreams,
+    /// The streams a WebTransport peer has opened, bidirectional ones when the flag is set
+    /// and unidirectional ones otherwise.
+    /// <https://w3c.github.io/webtransport/#pullbidirectionalstream>
+    WebTransportIncomingStreams(&'a WebTransport, bool),
 }
 
 impl UnderlyingSourceType<'_> {
@@ -126,7 +130,7 @@ impl UnderlyingSourceType<'_> {
                 UnderlyingSourceType::Transfer(_) |
                 UnderlyingSourceType::WebTransportReceive(..) |
                 UnderlyingSourceType::WebTransportDatagrams(_) |
-                UnderlyingSourceType::WebTransportIncomingStreams
+                UnderlyingSourceType::WebTransportIncomingStreams(..)
         )
     }
 }
@@ -284,6 +288,18 @@ impl UnderlyingSourceContainer {
             UnderlyingSource::WebTransportDatagrams(transport) => {
                 // <https://w3c.github.io/webtransport/#pulldatagrams>
                 transport.pull_datagrams(cx);
+                Some(Ok(Promise::new_resolved(cx, &self.global(), ())))
+            },
+            UnderlyingSource::WebTransportReceive(transport, stream_id) => {
+                // <https://w3c.github.io/webtransport/#webtransportreceivestream-create>
+                // pullAlgorithm: pull bytes from the stream.
+                transport.pull_receive_stream(cx, *stream_id);
+                Some(Ok(Promise::new_resolved(cx, &self.global(), ())))
+            },
+            UnderlyingSource::WebTransportIncomingStreams(transport, bidirectional) => {
+                // <https://w3c.github.io/webtransport/#pullbidirectionalstream>
+                // <https://w3c.github.io/webtransport/#pullunidirectionalstream>
+                transport.pull_incoming_stream(cx, *bidirectional);
                 Some(Ok(Promise::new_resolved(cx, &self.global(), ())))
             },
             _ => None,
