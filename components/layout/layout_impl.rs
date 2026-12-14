@@ -39,8 +39,8 @@ use layout_api::{
     LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
     OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
-    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress,
-    with_layout_state,
+    ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry, SegmentGranularity,
+    TrustedNodeAddress, with_layout_state,
 };
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
@@ -113,7 +113,8 @@ use crate::query::{
     process_current_css_zoom_query, process_effective_overflow_query,
     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
     process_resolved_font_style_query, process_resolved_style_request,
-    process_scroll_container_query, process_targeted_computed_style_request,
+    process_scroll_container_query, process_scroll_timeline_geometry_query,
+    process_targeted_computed_style_request,
 };
 use crate::selection::PositionInInlineFormattingContext;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
@@ -708,6 +709,35 @@ impl Layout for LayoutThread {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
             process_effective_overflow_query(node)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_scroll_timeline_geometry(
+        &self,
+        source: Option<TrustedNodeAddress>,
+        subject: Option<TrustedNodeAddress>,
+    ) -> Option<ScrollTimelineGeometry> {
+        with_layout_state(|| {
+            let fragment_tree = self.fragment_tree.borrow().clone()?;
+            let viewport_writing_mode = self.box_tree.borrow().as_ref()?.writing_mode();
+            let source = source.map(|node| unsafe { ServoLayoutNode::new(&node) });
+            let subject = subject.map(|node| unsafe { ServoLayoutNode::new(&node) });
+            let pipeline_id = self.id.into();
+            process_scroll_timeline_geometry_query(
+                self,
+                &fragment_tree,
+                source,
+                subject,
+                viewport_writing_mode,
+                |fragment_id| {
+                    let external_scroll_id = match fragment_id {
+                        Some(fragment_id) => ExternalScrollId(fragment_id, pipeline_id),
+                        None => self.id.root_scroll_id(),
+                    };
+                    self.scroll_offset(external_scroll_id).unwrap_or_default()
+                },
+            )
         })
     }
 

@@ -12,11 +12,11 @@ use std::sync::Arc;
 use app_units::Au;
 use bitflags::bitflags;
 use embedder_traits::UntrustedNodeAddress;
-use euclid::{Point2D, Rect, Size2D};
+use euclid::{Point2D, Rect, Size2D, Vector2D};
 use layout_api::{
     AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
     LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, ScrollContainerQueryFlags,
-    ScrollContainerResponse,
+    ScrollContainerResponse, ScrollTimelineGeometry,
 };
 use paint_api::display_list::ScrollTree;
 use script::layout_dom::ServoLayoutNode;
@@ -50,7 +50,7 @@ use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
 use style::values::specified::box_::DisplayInside;
 use style_traits::{CSSPixel, ParsingMode, ToCss};
-use webrender_api::units::LayoutPixel;
+use webrender_api::units::{LayoutPixel, LayoutVector2D};
 
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
@@ -1663,6 +1663,93 @@ pub(crate) fn transform_f32_rectangle(
             transform.outer_transformed_rect(&rect_to_transform)
         },
     }
+}
+
+/// Gather the geometry that script needs to evaluate a scroll or view progress timeline
+/// from the fragment tree of the most recent layout.
+///
+/// <https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-progress>
+/// <https://drafts.csswg.org/scroll-animations-1/#view-timeline-progress>
+pub(crate) fn process_scroll_timeline_geometry_query(
+    layout_thread: &LayoutThread,
+    fragment_tree: &FragmentTree,
+    source: Option<ServoLayoutNode<'_>>,
+    subject: Option<ServoLayoutNode<'_>>,
+    viewport_writing_mode: WritingMode,
+    scroll_offset_for_fragment_id: impl Fn(Option<u64>) -> LayoutVector2D,
+) -> Option<ScrollTimelineGeometry> {
+    // The scrollport is the padding box of an element that is a scroll container, or
+    // the initial containing block in the case of the viewport.
+    let (scrollport, scrolling_area, writing_mode, scroll_offset) = match source {
+        Some(source) => source.with_fragments(|fragments| {
+            let fragment = fragments.first()?;
+            let box_fragment = fragment.retrieve_box_fragment()?;
+            let (writing_mode, fragment_id) = {
+                let style = box_fragment.style();
+                // > If the source of a ScrollTimeline is an element whose principal box does
+                // > not exist or is not a scroll container, [...] the timeline is inactive.
+                if !style.establishes_scroll_container(box_fragment.base.flags) {
+                    return None;
+                }
+                (
+                    style.writing_mode,
+                    box_fragment.base.tag?.to_display_list_fragment_id(),
+                )
+            };
+            Some((
+                box_fragment.cumulative_padding_box_rect(layout_thread.into()),
+                fragment.scrolling_area(layout_thread),
+                writing_mode,
+                scroll_offset_for_fragment_id(Some(fragment_id)),
+            ))
+        })?,
+        None => (
+            fragment_tree.initial_containing_block,
+            fragment_tree
+                .scrollable_overflow()
+                .union(&fragment_tree.initial_containing_block),
+            viewport_writing_mode,
+            scroll_offset_for_fragment_id(None),
+        ),
+    };
+
+    let subject_rect = subject.and_then(|subject| {
+        subject.with_fragments(|fragments| {
+            let mut rects = fragments
+                .iter()
+                .filter_map(|fragment| {
+                    fragment.cumulative_box_area_rect(BoxAreaType::Border, layout_thread.into())
+                })
+                .peekable();
+            rects.peek()?;
+            let first = rects.next()?;
+            let union = rects.fold(first, |union, rect| union.union(&rect));
+            Some(Rect::new(
+                Point2D::new(
+                    (union.origin.x - scrollport.origin.x).to_f32_px(),
+                    (union.origin.y - scrollport.origin.y).to_f32_px(),
+                ),
+                Size2D::new(union.size.width.to_f32_px(), union.size.height.to_f32_px()),
+            ))
+        })
+    });
+
+    // The scrolling area always contains the scrollport, so what is left over is the
+    // distance that can be scrolled.
+    let scrolling_area = scrolling_area.union(&scrollport);
+    Some(ScrollTimelineGeometry {
+        scroll_offset: Vector2D::new(scroll_offset.x, scroll_offset.y),
+        scrollport_size: Size2D::new(
+            scrollport.size.width.to_f32_px(),
+            scrollport.size.height.to_f32_px(),
+        ),
+        scroll_range: Size2D::new(
+            (scrolling_area.size.width - scrollport.size.width).to_f32_px(),
+            (scrolling_area.size.height - scrollport.size.height).to_f32_px(),
+        ),
+        writing_mode,
+        subject_rect,
+    })
 }
 
 pub(crate) fn process_effective_overflow_query(node: ServoLayoutNode<'_>) -> Option<AxesOverflow> {

@@ -3568,8 +3568,38 @@ impl Document {
             );
         }
 
+        // Scroll and view progress timelines are sampled here, once per rendering update.
+        // Sampling before the reflow picks up any scrolling since the last frame, so that
+        // the animated styles are produced by a single restyle in the common case.
+        //
+        // Documents without animations on such timelines skip all of this.
+        let has_progress_timeline_animations =
+            self.animation_manager.has_progress_timeline_animations();
+        if has_progress_timeline_animations {
+            self.animation_manager
+                .sample_progress_timelines(cx.no_gc(), &self.window);
+        }
+
         let (reflow_phases, statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
-        let phases = phases.union(reflow_phases);
+        let mut phases = phases.union(reflow_phases);
+
+        // <https://drafts.csswg.org/scroll-animations-1/#avoiding-cycles>
+        // > If any scroll progress timeline's named timeline ranges were changed by the
+        // > style and layout update, or any progress timeline's current time changed, [...]
+        // > re-run the style and layout update [once].
+        //
+        // The reflow may have changed the layout that timelines depend on, or created
+        // animations that have never been sampled. Sample again, and restyle a second
+        // time if anything changed. This is only done once, so that an animation which
+        // changes the layout it depends on cannot cause a loop.
+        if (has_progress_timeline_animations ||
+            self.animation_manager.has_progress_timeline_animations()) &&
+            self.animation_manager
+                .sample_progress_timelines(cx.no_gc(), &self.window)
+        {
+            let (reflow_phases, _) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
+            phases = phases.union(reflow_phases);
+        }
 
         self.window().paint_api().update_epoch(
             self.webview_id(),

@@ -27,15 +27,17 @@ use servo_base::id::PipelineId;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use style::animation::{
     Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
-    KeyframesIterationState, Transition,
+    KeyframesIterationState, ProgressTimelinePhase, ProgressTimelineSample, Transition,
 };
 use style::dom::OpaqueNode;
 use style::selector_parser::PseudoElement;
+use style::values::computed::{AnimationRangeEnd, AnimationRangeStart, AnimationTimeline};
 use stylo_atoms::Atom;
 use timers::TimerId;
 
 use crate::dom::NodeFlags;
 use crate::dom::animationevent::AnimationEvent;
+use crate::dom::animations::progresstimeline::ProgressTimeline;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
 use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::TransitionEventInit;
@@ -85,6 +87,11 @@ pub(crate) struct AnimationManager {
     /// The [`TimerId`] of the currently scheduled animated image update callback.
     #[no_trace]
     image_callback_timer_id: Cell<Option<TimerId>>,
+
+    /// Whether any animation of this document is driven by a scroll or view progress
+    /// timeline. Documents without such animations skip the sampling of progress
+    /// timelines entirely.
+    has_progress_timeline_animations: Cell<bool>,
 }
 
 impl AnimationManager {
@@ -98,6 +105,7 @@ impl AnimationManager {
             pending_events: Default::default(),
             timeline_value_at_last_dirty: Cell::new(0.0),
             image_callback_timer_id: Default::default(),
+            has_progress_timeline_animations: Cell::new(false),
         }
     }
 
@@ -115,6 +123,177 @@ impl AnimationManager {
         self.rooted_animation_nodes.borrow_mut().clear();
         self.rooted_image_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
+        self.has_progress_timeline_animations.set(false);
+    }
+
+    /// Whether any animation of this document is driven by a scroll or view progress
+    /// timeline, as of the most recent reflow.
+    pub(crate) fn has_progress_timeline_animations(&self) -> bool {
+        self.has_progress_timeline_animations.get()
+    }
+
+    /// Sample the scroll and view progress timelines of all of the animations that are
+    /// driven by one, using the scroll offsets and the geometry of the most recent layout.
+    /// Nodes whose animations have a new sample are marked as needing a restyle, which is
+    /// what applies the new progress to their computed style. Returns true if any sample
+    /// changed.
+    ///
+    /// This never forces a layout: it is run from "update the rendering" both before the
+    /// reflow, to pick up scrolling, and after it, to pick up changes to the layout.
+    ///
+    /// <https://drafts.csswg.org/scroll-animations-1/#avoiding-cycles>
+    pub(crate) fn sample_progress_timelines(&self, no_gc: &NoGC, window: &Window) -> bool {
+        if !self.has_progress_timeline_animations.get() {
+            return false;
+        }
+
+        // Evaluating a timeline queries layout, so that is done without holding the
+        // lock on the animation sets.
+        struct PendingSample {
+            key: AnimationSetKey,
+            index: usize,
+            node: DomRoot<Node>,
+            timeline: AnimationTimeline,
+            range_start: AnimationRangeStart,
+            range_end: AnimationRangeEnd,
+        }
+        let mut pending_samples = Vec::new();
+        {
+            let sets = self.sets.sets.read();
+            let rooted_nodes = self.rooted_animation_nodes.borrow();
+            for (key, set) in sets.iter() {
+                for (index, animation) in set.animations.iter().enumerate() {
+                    let Some(state) = animation.progress_timeline.as_ref() else {
+                        continue;
+                    };
+                    match animation.state {
+                        AnimationState::Canceled => continue,
+                        // A paused animation holds on to its current progress.
+                        AnimationState::Paused(_)
+                            if state.sample != ProgressTimelineSample::Unsampled =>
+                        {
+                            continue;
+                        },
+                        _ => {},
+                    }
+                    let Some(node) = rooted_nodes.get(&NoTrace(key.node)) else {
+                        continue;
+                    };
+                    pending_samples.push(PendingSample {
+                        key: key.clone(),
+                        index,
+                        node: DomRoot::from_ref(&**node),
+                        timeline: state.timeline.clone(),
+                        range_start: state.range_start.clone(),
+                        range_end: state.range_end.clone(),
+                    });
+                }
+            }
+        }
+
+        let new_samples: Vec<_> = pending_samples
+            .into_iter()
+            .map(|pending| {
+                let sample = ProgressTimeline::for_css_animation(
+                    no_gc,
+                    &pending.node,
+                    pending.key.pseudo_element.is_some(),
+                    &pending.timeline,
+                )
+                .and_then(|timeline| timeline.measure(window))
+                .map_or(ProgressTimelineSample::Inactive, |measurement| {
+                    measurement.sample(&pending.range_start, &pending.range_end)
+                });
+                (pending, sample)
+            })
+            .collect();
+
+        let mut changed_nodes = Vec::new();
+        {
+            let pipeline_id = window.pipeline_id();
+            let mut sets = self.sets.sets.write();
+            for (pending, sample) in new_samples {
+                let Some(animation) = sets
+                    .get_mut(&pending.key)
+                    .and_then(|set| set.animations.get_mut(pending.index))
+                else {
+                    continue;
+                };
+                let Some(state) = animation.progress_timeline.as_mut() else {
+                    continue;
+                };
+                // The animation at this index may have been replaced by one that uses a
+                // different timeline, which is sampled the next time around.
+                if state.timeline != pending.timeline || state.sample == sample {
+                    continue;
+                }
+
+                let old_phase = state.phase();
+                state.sample = sample;
+                let new_phase = state.phase();
+                self.add_events_for_progress_timeline_phase_change(
+                    &pending.key,
+                    animation,
+                    old_phase,
+                    new_phase,
+                    pipeline_id,
+                );
+                changed_nodes.push(pending.node);
+            }
+        }
+
+        let changed = !changed_nodes.is_empty();
+        for node in changed_nodes {
+            node.dirty(no_gc, NodeDamage::Style);
+        }
+        if !self.pending_events.borrow().is_empty() {
+            self.handle_animation_presence_or_pending_events_change(window);
+        }
+        changed
+    }
+
+    /// Queue the events for an animation whose progress timeline moved it from one phase
+    /// to another.
+    ///
+    /// <https://drafts.csswg.org/css-animations-2/#event-dispatch>
+    fn add_events_for_progress_timeline_phase_change(
+        &self,
+        key: &AnimationSetKey,
+        animation: &Animation,
+        old_phase: ProgressTimelinePhase,
+        new_phase: ProgressTimelinePhase,
+        pipeline_id: PipelineId,
+    ) {
+        use ProgressTimelinePhase::{Active, After, Before, Idle};
+        let event_types: &[TransitionOrAnimationEventType] = match (old_phase, new_phase) {
+            (Idle | Before, Active) => &[TransitionOrAnimationEventType::AnimationStart],
+            (Idle | Before, After) => &[
+                TransitionOrAnimationEventType::AnimationStart,
+                TransitionOrAnimationEventType::AnimationEnd,
+            ],
+            (Active, After) | (Active, Before) => &[TransitionOrAnimationEventType::AnimationEnd],
+            (After, Active) => &[TransitionOrAnimationEventType::AnimationStart],
+            (After, Before) => &[
+                TransitionOrAnimationEventType::AnimationStart,
+                TransitionOrAnimationEventType::AnimationEnd,
+            ],
+            (Active | Before | After, Idle) => &[TransitionOrAnimationEventType::AnimationCancel],
+            _ => &[],
+        };
+        for event_type in event_types {
+            // An animation on a progress timeline has no meaningful elapsed time in
+            // seconds, so events report zero.
+            self.pending_events
+                .borrow_mut()
+                .push(TransitionOrAnimationEvent {
+                    pipeline_id,
+                    event_type: event_type.clone(),
+                    node: key.node,
+                    pseudo_element: key.pseudo_element,
+                    property_or_animation_name: animation.name.clone(),
+                    elapsed_time: 0.,
+                });
+        }
     }
 
     // Mark all animations dirty, if they haven't been marked dirty since the
@@ -153,6 +332,10 @@ impl AnimationManager {
             // When necessary, iterate our running animations to the next iteration.
             if now > self.timeline_value_at_last_dirty.get() {
                 for animation in set.animations.iter_mut() {
+                    // Animations on a progress timeline do not advance with time.
+                    if animation.is_driven_by_progress_timeline() {
+                        continue;
+                    }
                     if animation.iterate_if_necessary(now) {
                         self.add_animation_event(
                             key,
@@ -229,6 +412,10 @@ impl AnimationManager {
         // a node.
         sets.retain(|_, state| !state.is_empty());
         let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
+        self.has_progress_timeline_animations.set(
+            sets.values()
+                .any(|state| state.has_progress_timeline_animations()),
+        );
 
         self.update_running_animations_presence(window, have_running_animations);
 
@@ -371,6 +558,9 @@ impl AnimationManager {
         pipeline_id: PipelineId,
     ) {
         for animation in set.animations.iter_mut() {
+            if animation.is_driven_by_progress_timeline() {
+                continue;
+            }
             if animation.state == AnimationState::Pending && animation.started_at <= now {
                 animation.state = AnimationState::Running;
                 self.add_animation_event(
@@ -407,6 +597,9 @@ impl AnimationManager {
         pipeline_id: PipelineId,
     ) {
         for animation in set.animations.iter_mut() {
+            if animation.is_driven_by_progress_timeline() {
+                continue;
+            }
             if animation.state == AnimationState::Running && animation.has_ended(now) {
                 animation.state = AnimationState::Finished;
                 self.add_animation_event(

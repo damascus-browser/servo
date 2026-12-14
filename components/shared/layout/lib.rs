@@ -37,7 +37,7 @@ pub use container_timing_record::ContainerTimingRecord;
 use embedder_traits::{
     NamedCursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
-use euclid::{Point2D, Rect};
+use euclid::{Point2D, Rect, Size2D, Vector2D};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
 pub use layout_damage::LayoutDamage;
@@ -434,6 +434,16 @@ pub trait Layout {
     )>;
     fn hit_test(&self, flags: HitTestFlags, point: LayoutPoint) -> HitTestResult;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
+    /// Query the geometry that is needed to evaluate a scroll or view progress timeline,
+    /// as of the most recent layout. `source` is the scroll container of the timeline,
+    /// where `None` stands for the viewport, and `subject` is the subject of a view
+    /// progress timeline. Returns `None` if `source` is not a scroll container or has no
+    /// box, in which case the timeline is inactive.
+    fn query_scroll_timeline_geometry(
+        &self,
+        source: Option<TrustedNodeAddress>,
+        subject: Option<TrustedNodeAddress>,
+    ) -> Option<ScrollTimelineGeometry>;
     fn stylist_mut(&mut self) -> &mut Stylist;
 
     /// Set whether the accessibility tree should be constructed for this Layout.
@@ -535,6 +545,27 @@ bitflags! {
         /// Whether or not to consider the original element's scroll box for the return value.
         const Inclusive = 1 << 1;
     }
+}
+
+/// The geometry of a scroll container, and optionally of a subject inside of it, that
+/// is needed to evaluate a scroll or view progress timeline. All values are in CSS pixels.
+///
+/// <https://drafts.csswg.org/scroll-animations-1/>
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollTimelineGeometry {
+    /// The current scroll offset of the scroll container.
+    pub scroll_offset: Vector2D<f32, CSSPixel>,
+    /// The size of the scrollport of the scroll container.
+    pub scrollport_size: Size2D<f32, CSSPixel>,
+    /// The distance that the scroll container can be scrolled in each axis.
+    pub scroll_range: Size2D<f32, CSSPixel>,
+    /// The writing mode of the scroll container, which maps the `block` and `inline`
+    /// axes of a timeline to physical ones.
+    pub writing_mode: WritingMode,
+    /// The border box of the subject of a view progress timeline, relative to the
+    /// origin of the scrollport when the scroll container is not scrolled. This is `None`
+    /// if no subject was requested or if the subject has no box.
+    pub subject_rect: Option<Rect<f32, CSSPixel>>,
 }
 
 #[derive(Clone, Copy, Debug, MallocSizeOf)]
