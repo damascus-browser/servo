@@ -72,6 +72,10 @@ pub(crate) struct RTCPeerConnection {
     ice_connection_state: Cell<RTCIceConnectionState>,
     signaling_state: Cell<RTCSignalingState>,
     data_channels: DomRefCell<FxHashMap<DataChannelId, Dom<RTCDataChannel>>>,
+    /// Pending remote ICE candidates received before `setRemoteDescription` completes.
+    #[ignore_malloc_size_of = "servo_media"]
+    #[no_trace]
+    pending_ice_candidates: DomRefCell<Vec<IceCandidate>>,
 }
 
 struct RTCSignaller {
@@ -170,6 +174,7 @@ impl RTCPeerConnection {
             ice_connection_state: Cell::new(RTCIceConnectionState::New),
             signaling_state: Cell::new(RTCSignalingState::Stable),
             data_channels: DomRefCell::new(FxHashMap::default()),
+            pending_ice_candidates: DomRefCell::new(Vec::new()),
         }
     }
 
@@ -178,7 +183,7 @@ impl RTCPeerConnection {
         window: &Window,
         proto: Option<HandleObject>,
         config: &RTCConfiguration,
-    ) -> DomRoot<RTCPeerConnection> {
+    ) -> Fallible<DomRoot<RTCPeerConnection>> {
         let this = reflect_weak_referenceable_dom_object_with_proto(
             cx,
             Rc::new(RTCPeerConnection::new_inherited()),
@@ -186,7 +191,15 @@ impl RTCPeerConnection {
             proto,
         );
         let signaller = this.make_signaller();
-        *this.controller.safe_borrow_mut(cx) = Some(ServoMedia::get().create_webrtc(signaller));
+        let controller = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ServoMedia::get().create_webrtc(signaller)
+        }))
+        .map_err(|_| {
+            Error::Operation(Some(
+                "WebRTC backend unavailable (missing GStreamer webrtcbin/libnice plugin)".into(),
+            ))
+        })?;
+        *this.controller.safe_borrow_mut(cx) = Some(controller);
         if let Some(ref servers) = config.iceServers &&
             let Some(server) = servers.first()
         {
@@ -200,14 +213,12 @@ impl RTCPeerConnection {
                     RTCBundlePolicy::Max_compat => BundlePolicy::MaxCompat,
                     RTCBundlePolicy::Max_bundle => BundlePolicy::MaxBundle,
                 };
-                this.controller
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .configure(String::from(server), policy);
+                if let Some(ctrl) = this.controller.borrow().as_ref() {
+                    ctrl.configure(String::from(server), policy);
+                }
             }
         }
-        this
+        Ok(this)
     }
 
     pub(crate) fn get_webrtc_controller(&self) -> &DomRefCell<Option<WebRtcController>> {
@@ -508,7 +519,7 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         proto: Option<HandleObject>,
         config: &RTCConfiguration,
     ) -> Fallible<DomRoot<RTCPeerConnection>> {
-        Ok(RTCPeerConnection::new(cx, window, proto, config))
+        RTCPeerConnection::new(cx, window, proto, config)
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-icecandidate
@@ -575,14 +586,19 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         // XXXManishearth this should be enqueued
         // https://w3c.github.io/webrtc-pc/#enqueue-an-operation
 
-        self.controller
+        let ice = IceCandidate {
+            sdp_mline_index: candidate.sdpMLineIndex.unwrap() as u32,
+            candidate: candidate.candidate.to_string(),
+        };
+        if self.remote_description.get().is_none() {
+            self.pending_ice_candidates.borrow_mut().push(ice);
+        } else if let Some(ctrl) = self
+            .controller
             .safe_borrow_mut(current_realm.no_gc())
             .as_ref()
-            .unwrap()
-            .add_ice_candidate(IceCandidate {
-                sdp_mline_index: candidate.sdpMLineIndex.unwrap() as u32,
-                candidate: candidate.candidate.to_string(),
-            });
+        {
+            ctrl.add_ice_candidate(ice);
+        }
 
         // XXXManishearth add_ice_candidate should have a callback
         p.resolve_native(current_realm, &());
@@ -714,6 +730,15 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
                             desc.sdp,
                         );
                         this.remote_description.set(Some(&desc));
+                        let queued: Vec<IceCandidate> =
+                            this.pending_ice_candidates.borrow_mut().drain(..).collect();
+                        if !queued.is_empty() &&
+                            let Some(ctrl) = this.controller.borrow().as_ref()
+                        {
+                            for cand in queued {
+                                ctrl.add_ice_candidate(cand);
+                            }
+                        }
                         trusted_promise.root(current_realm).resolve_native(current_realm, &())
                     }));
                 }),
