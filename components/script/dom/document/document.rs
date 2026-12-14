@@ -5996,6 +5996,18 @@ impl Document {
             .queue_simple_event(window.upcast::<EventTarget>(), event_name);
         global_scope.set_network_online_state_on_dedicated_workers(online);
     }
+
+    /// Internal Rust accessor for the document's browsing context window (unaffected by the
+    /// Plane A `defaultView` binding ban).
+    /// <https://html.spec.whatwg.org/multipage/#dom-document-defaultview>
+    #[allow(non_snake_case)]
+    pub(crate) fn GetDefaultView(&self) -> Option<DomRoot<Window>> {
+        if self.has_browsing_context {
+            Some(DomRoot::from_ref(&*self.window))
+        } else {
+            None
+        }
+    }
 }
 
 impl DocumentMethods<crate::DomTypeHolder> for Document {
@@ -7138,16 +7150,23 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-defaultview>
-    fn GetDefaultView(&self) -> Option<DomRoot<Window>> {
-        if self.has_browsing_context {
-            Some(DomRoot::from_ref(&*self.window))
-        } else {
-            None
+    fn GetDefaultViewForBindings(&self) -> Option<DomRoot<Window>> {
+        // ADR-0008 v2.1 Gate-0: Plane A defense-in-depth — hide the page WindowProxy from
+        // isolated userscripts via `document.defaultView`.
+        if crate::dom::userscripts::scripted_caller_is_isolated() {
+            return None;
         }
+        self.GetDefaultView()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-cookie>
     fn GetCookie(&self) -> Fallible<DOMString> {
+        // ADR-0008 v2.1 Gate-0: Plane A defense-in-depth — isolated userscripts cannot read
+        // `document.cookie` (returns empty string); main-world page JS is unaffected.
+        if crate::dom::userscripts::scripted_caller_is_isolated() {
+            return Ok(DOMString::new());
+        }
+
         if self.is_cookie_averse() {
             return Ok(DOMString::new());
         }
@@ -7170,6 +7189,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-cookie>
     fn SetCookie(&self, cookie: DOMString) -> ErrorResult {
+        // ADR-0008 v2.1 Gate-0: Plane A defense-in-depth — isolated userscripts cannot mutate
+        // `document.cookie` (silent no-op); main-world page JS is unaffected.
+        if crate::dom::userscripts::scripted_caller_is_isolated() {
+            return Ok(());
+        }
+
         if self.is_cookie_averse() {
             return Ok(());
         }

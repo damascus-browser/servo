@@ -70,7 +70,9 @@ interface HTMLInputElement : HTMLElement {
            attribute DOMString type;
   [CEReactions]
            attribute DOMString defaultValue;
-  [CEReactions, SetterThrows]
+  // `valueForBindings` lets the binding (not internal Rust callers such as form submission)
+  // apply the Plane A password/OTP read ban (ADR-0008 v2.1 Gate-0).
+  [CEReactions, SetterThrows, BinaryName="valueForBindings"]
            attribute [LegacyNullToEmptyString] DOMString value;
   [SetterThrows]
            attribute object? valueAsDate;

@@ -1456,39 +1456,25 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     make_atomic_setter!(SetType, "type");
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-value>
-    fn Value(&self) -> DOMString {
-        match self.value_mode() {
-            ValueMode::Value => self.internal_value.borrow().clone().root(),
-            ValueMode::Default => self
-                .upcast::<Element>()
-                .get_attribute_string_value(&local_name!("value"))
-                .map(|value| value.into())
-                .unwrap_or_default(),
-            ValueMode::DefaultOn => self
-                .upcast::<Element>()
-                .get_attribute_string_value(&local_name!("value"))
-                .map(|value| value.into())
-                .unwrap_or(DOMString::from_static("on")),
-            ValueMode::Filename => {
-                let mut path = DOMString::new();
-                match self.input_type().as_specific().get_files() {
-                    Some(ref fl) => match fl.Item(0) {
-                        Some(ref f) => {
-                            path.push_str("C:\\fakepath\\");
-                            path.push_str(&f.name().str());
-                            path
-                        },
-                        None => path,
-                    },
-                    None => path,
-                }
-            },
+    fn ValueForBindings(&self) -> DOMString {
+        // ADR-0008 v2.1 Gate-0: Plane A defense-in-depth — isolated userscripts cannot read
+        // password or `autocomplete="one-time-code"` input values; page JS is unaffected.
+        if crate::dom::userscripts::scripted_caller_is_isolated() &&
+            self.is_sensitive_credential_input()
+        {
+            return DOMString::new();
         }
+        self.Value()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-value>
-    fn SetValue(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
-        self.set_value(cx, value, false)
+    fn SetValueForBindings(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
+        if crate::dom::userscripts::scripted_caller_is_isolated() &&
+            self.is_sensitive_credential_input()
+        {
+            return Ok(());
+        }
+        self.SetValue(cx, value)
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-input-defaultvalue
@@ -1571,12 +1557,22 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-valueasnumber>
     fn ValueAsNumber(&self) -> f64 {
+        if crate::dom::userscripts::scripted_caller_is_isolated() &&
+            self.is_sensitive_credential_input()
+        {
+            return f64::NAN;
+        }
         self.convert_string_to_number(&self.Value().str())
             .unwrap_or(f64::NAN)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-valueasnumber>
     fn SetValueAsNumber(&self, cx: &mut JSContext, value: f64) -> ErrorResult {
+        if crate::dom::userscripts::scripted_caller_is_isolated() &&
+            self.is_sensitive_credential_input()
+        {
+            return Ok(());
+        }
         if value.is_infinite() {
             Err(Error::Type(c"value is not finite".to_owned()))
         } else if !self.does_value_as_number_apply() {
@@ -1947,6 +1943,60 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 }
 
 impl HTMLInputElement {
+    /// Returns `true` when this input holds a password or one-time-code credential that
+    /// Plane A isolated userscripts are banned from reading/writing via JS bindings
+    /// (ADR-0008 v2.1 Gate-0).
+    fn is_sensitive_credential_input(&self) -> bool {
+        if matches!(*self.input_type(), InputType::Password(_)) {
+            return true;
+        }
+        self.upcast::<Element>()
+            .get_attribute_string_value(&local_name!("autocomplete"))
+            .is_some_and(|val| {
+                val.split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("one-time-code"))
+            })
+    }
+
+    /// Internal Rust accessor for the input's live value (used by form submission, WebDriver,
+    /// and internal DOM algorithms; unaffected by the Plane A JS binding ban).
+    #[allow(non_snake_case)]
+    pub(crate) fn Value(&self) -> DOMString {
+        match self.value_mode() {
+            ValueMode::Value => self.internal_value.borrow().clone().root(),
+            ValueMode::Default => self
+                .upcast::<Element>()
+                .get_attribute_string_value(&local_name!("value"))
+                .map(|value| value.into())
+                .unwrap_or_default(),
+            ValueMode::DefaultOn => self
+                .upcast::<Element>()
+                .get_attribute_string_value(&local_name!("value"))
+                .map(|value| value.into())
+                .unwrap_or(DOMString::from_static("on")),
+            ValueMode::Filename => {
+                let mut path = DOMString::new();
+                match self.input_type().as_specific().get_files() {
+                    Some(ref fl) => match fl.Item(0) {
+                        Some(ref f) => {
+                            path.push_str("C:\\fakepath\\");
+                            path.push_str(&f.name().str());
+                            path
+                        },
+                        None => path,
+                    },
+                    None => path,
+                }
+            },
+        }
+    }
+
+    /// Internal Rust setter for the input's live value (unaffected by the Plane A JS binding ban).
+    #[allow(non_snake_case)]
+    pub(crate) fn SetValue(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
+        self.set_value(cx, value, false)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#constructing-the-form-data-set>
     /// Steps range from 5.1 to 5.10 (specific to HTMLInputElement)
     pub(crate) fn form_datums(

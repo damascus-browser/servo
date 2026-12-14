@@ -142,6 +142,9 @@ partial /*sealed*/ interface Document {
   undefined writeln((TrustedHTML or DOMString)... text);
 
   // user interaction
+  // `defaultViewForBindings` hides the page window from Plane A isolated callers only
+  // (ADR-0008 v2.1 Gate-0, defense in depth); internal Rust callers keep `GetDefaultView`.
+  [BinaryName="defaultViewForBindings"]
   readonly attribute Window?/*Proxy?*/ defaultView;
   boolean hasFocus();
   // [CEReactions]
