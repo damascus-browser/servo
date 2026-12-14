@@ -168,7 +168,7 @@ impl AudioWorkletProcessorHandle for AudioWorkletProcessorConnection {
         if self
             .interrupter
             .as_ref()
-            .is_some_and(|interrupter| interrupter.is_hung())
+            .is_some_and(|interrupter| interrupter.is_unresponsive())
         {
             // A script of the worklet did not return and could not be aborted.
             // Waiting for this processor would only stall the rendering again.
@@ -197,10 +197,11 @@ impl AudioWorkletProcessorHandle for AudioWorkletProcessorConnection {
             "The AudioWorkletProcessor did not render a quantum within {} seconds",
             OFFLINE_QUANTUM_BUDGET.as_secs()
         ));
-        // Abort the call, so that the worklet thread gets to render for the
-        // other nodes and to read its messages. If that does not work, the
-        // worklet is hung, and the processors of all of its nodes fail as soon
-        // as they are asked to render, rather than after a timeout of their own.
+        // Abort the script that the worklet thread is running, so that the thread
+        // gets to render for the other nodes and to read its messages. If that
+        // does not work, the thread is unresponsive, and the processors of all
+        // nodes of the worklet fail as soon as they are asked to render, rather
+        // than after a timeout of their own.
         if let Some(interrupter) = self.interrupter.as_ref() {
             interrupter.abort_hung_script(HUNG_SCRIPT_GRACE);
         }

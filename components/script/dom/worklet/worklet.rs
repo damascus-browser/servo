@@ -16,7 +16,7 @@ use std::cell::{self, Cell, RefCell, RefMut};
 use std::cmp::max;
 use std::collections::hash_map;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -344,15 +344,35 @@ pub trait WorkletThreadPool: JSTraceable {
 #[derive(Clone)]
 pub(crate) struct WorkletInterrupter(Arc<WorkletInterrupterState>);
 
+/// The thread numbers the messages that it handles, starting with 1. Each of the
+/// numbers below is written in one place only and never reset: a number which
+/// refers to a message that the thread is done with no longer means anything.
 struct WorkletInterrupterState {
     /// The worklet was terminated: every script is aborted from now on.
+    /// Set by [`WorkletInterrupter::terminate`].
     terminating: AtomicBool,
-    /// Somebody gave up waiting for the script that is running. The thread
-    /// clears the flag when it aborts that script, and whenever it is done with
-    /// a message, which both show that it is not hung.
-    hung: AtomicBool,
+    /// The number of the message that the thread started to handle last.
+    /// Written by the thread, in [`WorkletInterrupter::begin_message`].
+    started_message: AtomicU64,
+    /// The number of the message that the thread finished handling last.
+    /// Written by the thread, in [`WorkletInterrupter::end_message`].
+    finished_message: AtomicU64,
+    /// "Abort requested for message N": the interrupt callback aborts the script
+    /// which is running only while the thread is still handling this message.
+    /// Written in [`WorkletInterrupter::abort_hung_script`].
+    abort_requested_for_message: AtomicU64,
+    /// "Thread unresponsive": the thread did not finish this message within the
+    /// grace period after its script was asked to abort. The thread is
+    /// unresponsive for as long as it has not finished it.
+    /// Written in [`WorkletInterrupter::abort_hung_script`].
+    gave_up_on_message: AtomicU64,
     /// The context of the thread, once the thread has a runtime.
     context: Mutex<Option<ThreadSafeJSContext>>,
+    /// Whether the interrupt callback ignores requests to abort a message, so
+    /// that a test can observe a thread which is unresponsive. Only ever true in
+    /// a debug build with `SERVO_TEST_WORKLET_IGNORES_ABORT` set in the
+    /// environment of the process.
+    ignores_abort_requests: bool,
 }
 
 thread_local! {
@@ -365,8 +385,13 @@ impl WorkletInterrupter {
     fn new() -> WorkletInterrupter {
         WorkletInterrupter(Arc::new(WorkletInterrupterState {
             terminating: AtomicBool::new(false),
-            hung: AtomicBool::new(false),
+            started_message: AtomicU64::new(0),
+            finished_message: AtomicU64::new(0),
+            abort_requested_for_message: AtomicU64::new(0),
+            gave_up_on_message: AtomicU64::new(0),
             context: Mutex::new(None),
+            ignores_abort_requests: cfg!(debug_assertions) &&
+                std::env::var_os("SERVO_TEST_WORKLET_IGNORES_ABORT").is_some(),
         }))
     }
 
@@ -383,17 +408,30 @@ impl WorkletInterrupter {
         self.request_interrupt();
     }
 
-    /// Abort the script which is running, because whoever waits for it gave up,
-    /// and wait up to `grace` for the thread to do so.
+    /// Abort the script of the message that the thread is handling, because
+    /// whoever waits for it gave up, and wait up to `grace` for the thread to
+    /// be done with that message.
     ///
-    /// Returns whether the thread is responsive again. If it is not, it is
-    /// [hung](Self::is_hung) until it shows up.
+    /// The request names the message, so that it can not abort a script of a
+    /// later message if the thread gets done with this one on its own.
+    ///
+    /// Returns whether the thread is responsive. If it is not, it is
+    /// [unresponsive](Self::is_unresponsive) until it finishes the message.
     pub(crate) fn abort_hung_script(&self, grace: Duration) -> bool {
-        self.0.hung.store(true, Ordering::SeqCst);
+        let message = self.0.started_message.load(Ordering::SeqCst);
+        let finished = |this: &Self| this.0.finished_message.load(Ordering::SeqCst) >= message;
+        if finished(self) {
+            // The thread is between two messages.
+            return true;
+        }
+        self.0
+            .abort_requested_for_message
+            .store(message, Ordering::SeqCst);
         self.request_interrupt();
         let deadline = Instant::now() + grace;
-        while self.is_hung() {
+        while !finished(self) {
             if Instant::now() >= deadline {
+                self.0.gave_up_on_message.store(message, Ordering::SeqCst);
                 return false;
             }
             thread::sleep(Duration::from_millis(1));
@@ -401,20 +439,39 @@ impl WorkletInterrupter {
         true
     }
 
-    /// Whether a script was given up on and the thread did not show up since.
-    pub(crate) fn is_hung(&self) -> bool {
-        self.0.hung.load(Ordering::SeqCst)
+    /// Whether the thread was given up on and did not finish the message it
+    /// was handling since.
+    pub(crate) fn is_unresponsive(&self) -> bool {
+        self.0.finished_message.load(Ordering::SeqCst) <
+            self.0.gave_up_on_message.load(Ordering::SeqCst)
     }
 
-    /// Called by the thread when it is done with a message.
-    fn thread_is_responsive(&self) {
-        self.0.hung.store(false, Ordering::SeqCst);
+    /// Called by the thread when it starts to handle a message.
+    fn begin_message(&self) {
+        self.0.started_message.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Called by the thread when it is done with the message that it began.
+    fn end_message(&self) {
+        self.0.finished_message.store(
+            self.0.started_message.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
     }
 
     /// Called by the interrupt callback of the thread: whether to abort the
     /// script that is running.
     fn should_abort_script(&self) -> bool {
-        self.0.terminating.load(Ordering::SeqCst) || self.0.hung.swap(false, Ordering::SeqCst)
+        if self.0.terminating.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.0.ignores_abort_requests {
+            return false;
+        }
+        // The interrupt callback runs on the thread, in the middle of the
+        // message that the thread started last.
+        self.0.abort_requested_for_message.load(Ordering::SeqCst) ==
+            self.0.started_message.load(Ordering::SeqCst)
     }
 
     /// Make this the interrupter of the current thread, whose runtime has the
@@ -424,6 +481,15 @@ impl WorkletInterrupter {
         *self.0.context.lock().unwrap() = Some(context);
         INTERRUPTER.with(|interrupter| *interrupter.borrow_mut() = Some(self.clone()));
         unsafe { JS_AddInterruptCallback(cx, Some(worklet_interrupt_callback)) };
+    }
+
+    /// Run `f` with the interrupter of the current thread, if it has one.
+    fn with_current(f: impl FnOnce(&WorkletInterrupter)) {
+        INTERRUPTER.with(|interrupter| {
+            if let Some(interrupter) = interrupter.borrow().as_ref() {
+                f(interrupter);
+            }
+        });
     }
 }
 
@@ -923,6 +989,7 @@ impl WorkletThread {
         loop {
             // The handler for data messages
             let message = self.role.receiver.recv().unwrap();
+            WorkletInterrupter::with_current(WorkletInterrupter::begin_message);
             match message {
                 // The whole point of this thread pool is to perform tasks!
                 WorkletData::Task(id, task) => {
@@ -958,14 +1025,6 @@ impl WorkletThread {
                     return;
                 },
             }
-
-            // Whoever gave up on the script of this message can see that the
-            // thread is not hung.
-            INTERRUPTER.with(|interrupter| {
-                if let Some(interrupter) = interrupter.borrow().as_ref() {
-                    interrupter.thread_is_responsive();
-                }
-            });
 
             // Only process control messages if we're the cold backup,
             // otherwise if there are outstanding control messages,
@@ -1007,6 +1066,10 @@ impl WorkletThread {
                     let _ = self.hot_backup_sender.send(msg);
                 }
             }
+
+            // Everything that the message led to, the control messages and
+            // the microtasks included, is done.
+            WorkletInterrupter::with_current(WorkletInterrupter::end_message);
         }
     }
 
