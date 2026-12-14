@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use dom_struct::dom_struct;
@@ -79,24 +79,41 @@ fn decoder_mime_type(type_: &str) -> Option<&'static str> {
 
 type DecodeJob = Box<dyn FnOnce() + Send>;
 
-/// Hands `job` to the thread that decodes the images of all the `ImageDecoder`s of this
-/// process, one after the other: however many decoders there are, they share one thread,
-/// and only one image is being decoded at any time. Returns false if there is no such
-/// thread, in which case `job` is dropped.
+/// The number of threads that decode the images of the `ImageDecoder`s of this process.
+const DECODE_THREADS: usize = 4;
+
+/// Hands `job` to one of the few threads that decode the images of all the `ImageDecoder`s
+/// of this process: however many decoders there are, no more images than there are threads
+/// are being decoded at any time, and a slow image does not keep all others waiting.
+/// Returns false if there is no such thread, in which case `job` is dropped.
 fn queue_decode_job(job: DecodeJob) -> bool {
     static QUEUE: OnceLock<Option<Sender<DecodeJob>>> = OnceLock::new();
     QUEUE
         .get_or_init(|| {
             let (sender, receiver) = mpsc::channel::<DecodeJob>();
-            thread::Builder::new()
-                .name("ImageDecoder".to_owned())
-                .spawn(move || {
-                    for job in receiver {
-                        job();
-                    }
+            let receiver = Arc::new(Mutex::new(receiver));
+            let threads = (0..DECODE_THREADS)
+                .filter(|_| {
+                    let receiver = receiver.clone();
+                    thread::Builder::new()
+                        .name("ImageDecoder".to_owned())
+                        .spawn(move || {
+                            loop {
+                                // The lock is only held while waiting for a job.
+                                let job = match receiver.lock() {
+                                    Ok(receiver) => receiver.recv(),
+                                    Err(_) => return,
+                                };
+                                match job {
+                                    Ok(job) => job(),
+                                    Err(_) => return,
+                                }
+                            }
+                        })
+                        .is_ok()
                 })
-                .ok()
-                .map(|_| sender)
+                .count();
+            (threads > 0).then_some(sender)
         })
         .as_ref()
         .is_some_and(|sender| sender.send(job).is_ok())
