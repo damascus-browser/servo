@@ -27,7 +27,9 @@ use net_traits::request::{RequestBuilder, RequestMode};
 use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use servo_base::generic_channel::CallbackSetter;
+use servo_config::pref;
 use servo_url::ServoUrl;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::select;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -338,8 +340,8 @@ pub(crate) async fn start_websocket(
     // Race the entire connection attempt (including DNS, TCP and TLS) against
     // cancellation, so a stalled handshake cannot retain the DOM callback.
     let connection = async {
-        let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
-        let socket = try_socket.map_err(Error::Io)?;
+        let domain_str = domain.to_string();
+        let socket = connect_ws_tcp_or_proxy(&domain_str, port).await?;
         let connector = TlsConnector::from(Arc::new(tls_config));
 
         // TODO(pylbrecht): move request conversion to a separate function
@@ -384,4 +386,172 @@ pub(crate) async fn start_websocket(
         trace!("client closed connection for {}, not running loop", url);
     }
     Ok(response)
+}
+
+/// Connects a WebSocket TCP socket directly or via HTTP `CONNECT` tunnel when
+/// `network_https_proxy_uri` / `network_http_proxy_uri` is configured.
+async fn connect_ws_tcp_or_proxy(domain: &str, port: u16) -> Result<TcpStream, Error> {
+    let proxy_uri = {
+        let https_proxy = pref!(network_https_proxy_uri);
+        if !https_proxy.trim().is_empty() {
+            https_proxy
+        } else {
+            pref!(network_http_proxy_uri)
+        }
+    };
+    let proxy_uri = proxy_uri.trim();
+    if domain.is_empty()
+        || domain.bytes().any(|b| {
+            b == b'\r' || b == b'\n' || b.is_ascii_control() || b.is_ascii_whitespace()
+        })
+    {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid characters in WebSocket target host",
+        )));
+    }
+    if proxy_uri.is_empty() {
+        return TcpStream::connect((domain, port)).await.map_err(Error::Io);
+    }
+
+    let parsed_proxy = url::Url::parse(proxy_uri).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid WebSocket proxy URI '{proxy_uri}': {err}"),
+        ))
+    })?;
+    let proxy_host = parsed_proxy
+        .host_str()
+        .ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("WebSocket proxy URI missing host: '{proxy_uri}'"),
+            ))
+        })?
+        .trim_matches(['[', ']']);
+    let proxy_port = parsed_proxy.port_or_known_default().unwrap_or(8080);
+
+    let mut stream = TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(Error::Io)?;
+    let _ = stream.set_nodelay(true);
+
+    let authority = if domain.contains(':') && !domain.starts_with('[') {
+        format!("[{domain}]:{port}")
+    } else {
+        format!("{domain}:{port}")
+    };
+    let proxy_auth_header = if !parsed_proxy.username().is_empty() || parsed_proxy.password().is_some()
+    {
+        let user = percent_decode_proxy_userinfo(parsed_proxy.username());
+        let pass = percent_decode_proxy_userinfo(parsed_proxy.password().unwrap_or(""));
+        let mut creds = Vec::with_capacity(user.len() + 1 + pass.len());
+        creds.extend_from_slice(&user);
+        creds.push(b':');
+        creds.extend_from_slice(&pass);
+        format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            encode_proxy_basic_base64(&creds)
+        )
+    } else {
+        String::new()
+    };
+    let connect_req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{proxy_auth_header}\r\n"
+    );
+    stream
+        .write_all(connect_req.as_bytes())
+        .await
+        .map_err(Error::Io)?;
+
+    // Read response head one byte at a time so zero tunneled WS/TLS bytes are over-read.
+    let mut head = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        if head.len() >= 16 * 1024 {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "WebSocket proxy CONNECT response head too large",
+            )));
+        }
+        let n = stream.read(&mut byte).await.map_err(Error::Io)?;
+        if n == 0 {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF while reading WebSocket proxy CONNECT response",
+            )));
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    let head_str = String::from_utf8_lossy(&head);
+    let status_line = head_str.lines().next().unwrap_or_default();
+    let status_ok = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code));
+    if !status_ok {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("WebSocket proxy CONNECT rejected: {status_line}"),
+        )));
+    }
+
+    Ok(stream)
+}
+
+fn percent_decode_proxy_userinfo(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn encode_proxy_basic_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
