@@ -129,6 +129,19 @@ pub trait Backend: Send + Sync {
             "This media backend cannot record media streams".to_owned(),
         ))
     }
+
+    /// Whether [`Backend::create_codec`] can create a codec that accepts `config`.
+    fn is_codec_config_supported(&self, _config: &codec::CodecConfig) -> bool {
+        false
+    }
+    /// Creates an encoder or decoder, which reports its events to `sink`. The kind of codec
+    /// is determined by the configuration that it is given afterwards.
+    fn create_codec(
+        &self,
+        _sink: codec::CodecEventSink,
+    ) -> Result<Box<dyn codec::MediaCodec>, codec::CodecError> {
+        Err(codec::CodecError::NotSupported)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

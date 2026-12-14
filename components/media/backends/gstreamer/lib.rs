@@ -5,6 +5,7 @@
 pub mod audio_decoder;
 pub mod audio_sink;
 pub mod audio_stream_reader;
+pub mod codec;
 mod datachannel;
 mod device_monitor;
 pub mod media_capture;
@@ -363,6 +364,18 @@ impl Backend for GStreamerBackend {
         sink: Box<dyn MediaRecorderEventSink>,
     ) -> Result<Box<dyn MediaRecorder>, MediaRecorderError> {
         media_recorder::create(streams, options, sink)
+    }
+
+    fn is_codec_config_supported(&self, config: &servo_media_traits::codec::CodecConfig) -> bool {
+        codec::is_config_supported(config)
+    }
+
+    fn create_codec(
+        &self,
+        sink: servo_media_traits::codec::CodecEventSink,
+    ) -> Result<Box<dyn servo_media_traits::codec::MediaCodec>, servo_media_traits::codec::CodecError>
+    {
+        Ok(Box::new(codec::GStreamerCodec::new(sink)?))
     }
 }
 
