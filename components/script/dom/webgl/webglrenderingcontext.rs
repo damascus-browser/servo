@@ -210,6 +210,7 @@ pub(crate) struct WebGLRenderingContext {
     textures: Textures,
     #[no_trace]
     api_type: GlType,
+    context_lost: Cell<bool>,
     droppable: DroppableWebGLRenderingContext,
 }
 
@@ -283,11 +284,65 @@ impl WebGLRenderingContext {
                 current_vao_webgl2: Default::default(),
                 textures: Textures::new(max_combined_texture_image_units),
                 api_type: ctx_data.api_type,
+                context_lost: Cell::new(false),
                 droppable: DroppableWebGLRenderingContext {
                     webgl_sender: ctx_data.sender,
                 },
             }
         })
+    }
+
+    pub(crate) fn lose_context(&self, cx: &mut JSContext) {
+        if self.context_lost.replace(true) {
+            return;
+        }
+        // The first `getError()` after the context is lost returns CONTEXT_LOST_WEBGL.
+        self.last_error.set(Some(WebGLError::ContextLost));
+        let target: DomRoot<crate::dom::eventtarget::EventTarget> = match &self.canvas {
+            HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas) => {
+                DomRoot::upcast(DomRoot::from_ref(&**canvas))
+            },
+            HTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas) => {
+                DomRoot::upcast(DomRoot::from_ref(&**canvas))
+            },
+        };
+        let event = crate::dom::webgl::webglcontextevent::WebGLContextEvent::new(
+            cx,
+            &self.global(),
+            stylo_atoms::Atom::from("webglcontextlost"),
+            crate::dom::event::EventBubbles::DoesNotBubble,
+            crate::dom::event::EventCancelable::Cancelable,
+            DOMString::from("WEBGL_lose_context"),
+        );
+        event
+            .upcast::<crate::dom::event::Event>()
+            .fire(cx, &target);
+    }
+
+    pub(crate) fn restore_context(&self, cx: &mut JSContext) {
+        if !self.context_lost.replace(false) {
+            return;
+        }
+        self.last_error.set(None);
+        let target: DomRoot<crate::dom::eventtarget::EventTarget> = match &self.canvas {
+            HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas) => {
+                DomRoot::upcast(DomRoot::from_ref(&**canvas))
+            },
+            HTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas) => {
+                DomRoot::upcast(DomRoot::from_ref(&**canvas))
+            },
+        };
+        let event = crate::dom::webgl::webglcontextevent::WebGLContextEvent::new(
+            cx,
+            &self.global(),
+            stylo_atoms::Atom::from("webglcontextrestored"),
+            crate::dom::event::EventBubbles::DoesNotBubble,
+            crate::dom::event::EventCancelable::NotCancelable,
+            DOMString::from("WEBGL_lose_context"),
+        );
+        event
+            .upcast::<crate::dom::event::Event>()
+            .fire(cx, &target);
     }
 
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
@@ -506,6 +561,13 @@ impl WebGLRenderingContext {
 
     #[inline]
     pub(crate) fn send_with_fallibility(&self, command: WebGLCommand, fallibility: Operation) {
+        // <https://registry.khronos.org/webgl/specs/latest/1.0/#5.15.2>: while the context is
+        // lost, rendering and state-mutating calls must have no effect. Commands that carry a
+        // reply channel are still forwarded so synchronous callers never block on a reply that
+        // would never arrive.
+        if self.context_lost.get() && is_suppressed_while_context_lost(&command) {
+            return;
+        }
         let result = self
             .droppable
             .webgl_sender
@@ -513,6 +575,12 @@ impl WebGLRenderingContext {
         if matches!(fallibility, Operation::Infallible) {
             result.expect("Operation failed");
         }
+    }
+
+    /// Whether `WEBGL_lose_context.loseContext()` has put this context in the lost state.
+    #[inline]
+    pub(crate) fn is_context_lost(&self) -> bool {
+        self.context_lost.get()
     }
 
     #[inline]
@@ -526,6 +594,11 @@ impl WebGLRenderingContext {
 
     #[track_caller]
     pub(crate) fn webgl_error(&self, err: WebGLError) {
+        // <https://registry.khronos.org/webgl/specs/latest/1.0/#5.15.3>: no new errors are
+        // generated while the context is lost; `getError` reports CONTEXT_LOST_WEBGL once.
+        if self.context_lost.get() {
+            return;
+        }
         // TODO(emilio): Add useful debug messages to this
         warn!(
             "WebGL error: {:?}, previous error was {:?}, caller: {}",
@@ -2818,7 +2891,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.13>
     fn IsContextLost(&self) -> bool {
-        false
+        self.context_lost.get()
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.14>
@@ -4256,6 +4329,9 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         pixel_type: u32,
         mut pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
     ) {
+        if self.context_lost.get() {
+            return;
+        }
         if let Err(error) = self.validate_read_framebuffer() {
             return self.webgl_error(error);
         }
@@ -5816,4 +5892,145 @@ fn validate_copy_tex_image_formats(
         .or_else(|| closest(|size, source| size <= source))
         .map(Some)
         .ok_or(InvalidOperation)
+}
+
+/// Fire-and-forget WebGL commands that render, upload, or mutate GL state. While the context
+/// is lost (<https://registry.khronos.org/webgl/specs/latest/1.0/#5.15.2>) these are dropped
+/// instead of being executed. Commands carrying a reply channel are intentionally excluded.
+fn is_suppressed_while_context_lost(command: &WebGLCommand) -> bool {
+    use WebGLCommand::*;
+    matches!(
+        command,
+        ActiveTexture { .. } |
+            BlendColor { .. } |
+            BlendEquation { .. } |
+            BlendEquationSeparate { .. } |
+            BlendFunc { .. } |
+            BlendFuncSeparate { .. } |
+            AttachShader { .. } |
+            DetachShader { .. } |
+            BindAttribLocation { .. } |
+            BufferData { .. } |
+            BufferSubData { .. } |
+            CopyBufferSubData { .. } |
+            Clear { .. } |
+            ClearColor { .. } |
+            ClearDepth { .. } |
+            ClearStencil { .. } |
+            ColorMask { .. } |
+            CullFace { .. } |
+            FrontFace { .. } |
+            DepthFunc { .. } |
+            DepthMask { .. } |
+            DepthRange { .. } |
+            Enable { .. } |
+            Disable { .. } |
+            CompileShader { .. } |
+            CopyTexImage2D { .. } |
+            CopyTexSubImage2D { .. } |
+            BindBuffer { .. } |
+            BindFramebuffer { .. } |
+            BindRenderbuffer { .. } |
+            BindTexture { .. } |
+            BlitFrameBuffer { .. } |
+            DisableVertexAttribArray { .. } |
+            EnableVertexAttribArray { .. } |
+            FramebufferRenderbuffer { .. } |
+            FramebufferTexture2D { .. } |
+            PolygonOffset { .. } |
+            RenderbufferStorage { .. } |
+            RenderbufferStorageMultisample { .. } |
+            SampleCoverage { .. } |
+            Scissor { .. } |
+            StencilFunc { .. } |
+            StencilFuncSeparate { .. } |
+            StencilMask { .. } |
+            StencilMaskSeparate { .. } |
+            StencilOp { .. } |
+            StencilOpSeparate { .. } |
+            Hint { .. } |
+            LineWidth { .. } |
+            PixelStorei { .. } |
+            LinkProgram { .. } |
+            Uniform1f { .. } |
+            Uniform1fv { .. } |
+            Uniform1i { .. } |
+            Uniform1ui { .. } |
+            Uniform1iv { .. } |
+            Uniform1uiv { .. } |
+            Uniform2f { .. } |
+            Uniform2fv { .. } |
+            Uniform2i { .. } |
+            Uniform2ui { .. } |
+            Uniform2iv { .. } |
+            Uniform2uiv { .. } |
+            Uniform3f { .. } |
+            Uniform3fv { .. } |
+            Uniform3i { .. } |
+            Uniform3ui { .. } |
+            Uniform3iv { .. } |
+            Uniform3uiv { .. } |
+            Uniform4f { .. } |
+            Uniform4fv { .. } |
+            Uniform4i { .. } |
+            Uniform4ui { .. } |
+            Uniform4iv { .. } |
+            Uniform4uiv { .. } |
+            UniformMatrix2fv { .. } |
+            UniformMatrix3fv { .. } |
+            UniformMatrix4fv { .. } |
+            UniformMatrix3x2fv { .. } |
+            UniformMatrix4x2fv { .. } |
+            UniformMatrix2x3fv { .. } |
+            UniformMatrix4x3fv { .. } |
+            UniformMatrix2x4fv { .. } |
+            UniformMatrix3x4fv { .. } |
+            UseProgram { .. } |
+            ValidateProgram { .. } |
+            VertexAttrib { .. } |
+            VertexAttribI { .. } |
+            VertexAttribU { .. } |
+            VertexAttribPointer { .. } |
+            VertexAttribIPointer { .. } |
+            VertexAttribPointer2f { .. } |
+            SetViewport { .. } |
+            TexImage3D { .. } |
+            TexImage2D { .. } |
+            TexImage2DPBO { .. } |
+            TexSubImage2D { .. } |
+            CompressedTexImage2D { .. } |
+            CompressedTexSubImage2D { .. } |
+            GenerateMipmap { .. } |
+            BindVertexArray { .. } |
+            TexParameteri { .. } |
+            TexParameterf { .. } |
+            TexStorage2D { .. } |
+            TexStorage3D { .. } |
+            DrawArrays { .. } |
+            DrawArraysInstanced { .. } |
+            DrawElements { .. } |
+            DrawElementsInstanced { .. } |
+            VertexAttribDivisor { .. } |
+            UniformBlockBinding { .. } |
+            BindSampler { .. } |
+            SetSamplerParameterFloat { .. } |
+            SetSamplerParameterInt { .. } |
+            BindBufferBase { .. } |
+            BindBufferRange { .. } |
+            ClearBufferfv { .. } |
+            ClearBufferiv { .. } |
+            ClearBufferuiv { .. } |
+            ClearBufferfi { .. } |
+            InvalidateFramebuffer { .. } |
+            InvalidateSubFramebuffer { .. } |
+            FramebufferTextureLayer { .. } |
+            ReadBuffer { .. } |
+            DrawBuffers { .. } |
+            BindTransformFeedback { .. } |
+            BeginTransformFeedback { .. } |
+            EndTransformFeedback { .. } |
+            PauseTransformFeedback { .. } |
+            ResumeTransformFeedback { .. } |
+            TransformFeedbackVaryings { .. }
+    )
 }

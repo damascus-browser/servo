@@ -2377,6 +2377,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         pixel_type: u32,
         mut pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
     ) {
+        if self.base.is_context_lost() {
+            return;
+        }
         let Some(pixels) = pixels.as_mut() else {
             return self.base.webgl_error(InvalidValue);
         };
@@ -2396,6 +2399,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         pixel_type: u32,
         dst_byte_offset: i64,
     ) {
+        if self.base.is_context_lost() {
+            return;
+        }
         if let Err(error) = self.base.validate_read_framebuffer() {
             return self.base.webgl_error(error);
         }
@@ -2495,6 +2501,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         mut dst: CustomAutoRooterGuard<ArrayBufferView>,
         dst_elem_offset: u32,
     ) {
+        if self.base.is_context_lost() {
+            return;
+        }
         self.read_pixels_into(
             no_gc,
             x,
