@@ -88,7 +88,7 @@ use crate::dom::types::{DocumentFragment, HTMLIFrameElement};
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::fetch::body::Extractable;
-use crate::navigation::navigate;
+use crate::navigation::{NavigateEventDetails, UserNavigationInvolvement, navigate_with_details};
 
 /// <https://html.spec.whatwg.org/multipage/#the-form-element>
 #[dom_struct]
@@ -709,6 +709,66 @@ impl HTMLFormElementMethods<crate::DomTypeHolder> for HTMLFormElement {
     }
 }
 
+/// What the `navigate` event of the [navigation API] says about the navigation that a
+/// form submission plans.
+///
+/// [navigation API]: https://html.spec.whatwg.org/multipage/#navigation-api
+struct PlannedNavigateEventDetails {
+    user_involvement: UserNavigationInvolvement,
+    /// The submitter of the form.
+    source_element: Option<Trusted<Element>>,
+    /// The entry list of the form, when it is submitted as the body of a POST request.
+    form_data: Option<Trusted<FormData>>,
+}
+
+impl PlannedNavigateEventDetails {
+    /// The details for a submission of a form by `submitter` into `target`. Nothing is
+    /// collected for a target whose navigation API was never used.
+    fn new(
+        cx: &mut JSContext,
+        target: &Window,
+        submitter: &Element,
+        entry_list: Option<&[FormDatum]>,
+    ) -> Self {
+        if target.navigation_if_created().is_none() {
+            return Self {
+                user_involvement: UserNavigationInvolvement::None,
+                source_element: None,
+                form_data: None,
+            };
+        }
+        let form_data = entry_list.map(|entry_list| {
+            let entry_list = entry_list
+                .iter()
+                .map(|datum| FormDatum {
+                    ty: datum.ty.clone(),
+                    name: datum.name.clone(),
+                    value: match &datum.value {
+                        FormDatumValue::File(file) => FormDatumValue::File(file.clone()),
+                        FormDatumValue::String(string) => FormDatumValue::String(string.clone()),
+                    },
+                })
+                .collect();
+            Trusted::new(&*FormData::new(
+                cx,
+                Some(entry_list),
+                target.as_global_scope(),
+            ))
+        });
+        Self {
+            // FIXME: This should be the user navigation involvement of the event whose
+            // activation behavior submitted the form.
+            user_involvement: if ScriptThread::is_user_interacting() {
+                UserNavigationInvolvement::Activation
+            } else {
+                UserNavigationInvolvement::None
+            },
+            source_element: Some(Trusted::new(submitter)),
+            form_data,
+        }
+    }
+}
+
 #[derive(Clone, Copy, MallocSizeOf, PartialEq)]
 pub(crate) enum SubmittedFrom {
     FromForm,
@@ -965,11 +1025,25 @@ impl HTMLFormElement {
                 load_data
                     .headers
                     .typed_insert(ContentType::from(mime::APPLICATION_WWW_FORM_URLENCODED));
-                self.mutate_action_url(&mut form_data, load_data, target_window, history_handling);
+                let details =
+                    PlannedNavigateEventDetails::new(cx, target_window, submitter.element(), None);
+                self.mutate_action_url(
+                    &mut form_data,
+                    load_data,
+                    target_window,
+                    history_handling,
+                    details,
+                );
             },
             // https://html.spec.whatwg.org/multipage/#submit-body
             ("http", FormMethod::Post) | ("https", FormMethod::Post) => {
                 load_data.method = Method::POST;
+                let details = PlannedNavigateEventDetails::new(
+                    cx,
+                    target_window,
+                    submitter.element(),
+                    Some(&form_data),
+                );
                 self.submit_entity_body(
                     cx,
                     &mut form_data,
@@ -978,6 +1052,7 @@ impl HTMLFormElement {
                     encoding,
                     target_window,
                     history_handling,
+                    details,
                 );
             },
             // https://html.spec.whatwg.org/multipage/#submit-get-action
@@ -986,7 +1061,9 @@ impl HTMLFormElement {
             ("data", FormMethod::Post) |
             ("ftp", _) |
             ("javascript", _) => {
-                self.plan_to_navigate(load_data, target_window, history_handling);
+                let details =
+                    PlannedNavigateEventDetails::new(cx, target_window, submitter.element(), None);
+                self.plan_to_navigate(load_data, target_window, history_handling, details);
             },
             ("mailto", FormMethod::Post) => {
                 // TODO: Mail as body
@@ -1007,6 +1084,7 @@ impl HTMLFormElement {
         mut load_data: LoadData,
         target: &Window,
         history_handling: NavigationHistoryBehavior,
+        navigate_event_details: PlannedNavigateEventDetails,
     ) {
         self.set_url_query_pairs(
             &mut load_data.url,
@@ -1018,7 +1096,7 @@ impl HTMLFormElement {
             }),
         );
 
-        self.plan_to_navigate(load_data, target, history_handling);
+        self.plan_to_navigate(load_data, target, history_handling, navigate_event_details);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#submit-body>
@@ -1032,6 +1110,7 @@ impl HTMLFormElement {
         encoding: &'static Encoding,
         target: &Window,
         history_handling: NavigationHistoryBehavior,
+        navigate_event_details: PlannedNavigateEventDetails,
     ) {
         let boundary = generate_boundary();
         let bytes = match enctype {
@@ -1093,7 +1172,7 @@ impl HTMLFormElement {
             .0;
         load_data.data = Some(request_body);
 
-        self.plan_to_navigate(load_data, target, history_handling);
+        self.plan_to_navigate(load_data, target, history_handling, navigate_event_details);
     }
 
     fn set_url_query_pairs<T>(
@@ -1117,6 +1196,7 @@ impl HTMLFormElement {
         mut load_data: LoadData,
         target: &Window,
         history_handling: NavigationHistoryBehavior,
+        navigate_event_details: PlannedNavigateEventDetails,
     ) {
         // 1. Let referrerPolicy be the empty string.
         // 2. If the form element's link types include the noreferrer keyword,
@@ -1183,13 +1263,31 @@ impl HTMLFormElement {
                 return;
             }
 
-            // 4.2 Navigate targetNavigable to url
-            navigate(
+            // 4.2 Navigate targetNavigable to url using the form element's node document,
+            // with historyHandling set to historyHandling, userInvolvement set to
+            // userInvolvement, sourceElement set to submitter, referrerPolicy set to
+            // referrerPolicy, documentResource set to postResource, and formDataEntryList
+            // set to formDataEntryList.
+            let source_element = navigate_event_details
+                .source_element
+                .as_ref()
+                .map(|source_element| source_element.root());
+            let form_data = navigate_event_details
+                .form_data
+                .as_ref()
+                .map(|form_data| form_data.root());
+            navigate_with_details(
                 cx,
                 &window.root(),
                 history_handling,
                 false,
                 load_data,
+                NavigateEventDetails {
+                    user_involvement: navigate_event_details.user_involvement,
+                    source_element: source_element.as_deref(),
+                    form_data: form_data.as_deref(),
+                    ..Default::default()
+                },
             )
         });
 
@@ -1637,7 +1735,15 @@ pub(crate) enum FormSubmitterElement<'a> {
     // (including custom elements) that can be passed as submitter.
 }
 
-impl FormSubmitterElement<'_> {
+impl<'a> FormSubmitterElement<'a> {
+    fn element(&self) -> &'a Element {
+        match *self {
+            FormSubmitterElement::Form(form) => form.upcast(),
+            FormSubmitterElement::Input(input) => input.upcast(),
+            FormSubmitterElement::Button(button) => button.upcast(),
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#concept-fs-action>
     fn action(&self, no_gc: &NoGC) -> DOMString {
         match *self {

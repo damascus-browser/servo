@@ -70,6 +70,11 @@ pub struct Pipeline {
     /// Has this pipeline received a notification that it is completely loaded?
     pub completely_loaded: bool,
 
+    /// Whether the document of this pipeline has asked for its navigation API entries, which
+    /// it does when script first uses `window.navigation`. Only such documents are told about
+    /// traversals before they happen, so that they can fire `navigate` events.
+    pub uses_navigation_api: bool,
+
     /// Has this pipeline reported the end of its load? (No matter aborted or not)
     pub load_finished: bool,
 
@@ -140,6 +145,7 @@ impl Pipeline {
             load_data,
             history_state_id: None,
             completely_loaded: false,
+            uses_navigation_api: false,
             load_finished: false,
             title: String::new(),
             focus_sequence: FocusSequenceNumber::default(),

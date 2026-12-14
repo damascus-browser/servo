@@ -86,6 +86,7 @@
 
 use std::borrow::ToOwned;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
@@ -115,8 +116,9 @@ use embedder_traits::{
     GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
-    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
-    WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
+    NewWebViewDetails, PaintHitTestResult, Theme, TraversalId, ViewportDetails, WakeLockDelegate,
+    WakeLockType, WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage,
+    WebDriverScriptCommand,
 };
 use euclid::default::Size2D as UntypedSize2D;
 use fonts::SystemFontServiceProxy;
@@ -164,10 +166,11 @@ use servo_config::{opts, pref};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
-    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
-    PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
-    ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
-    ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationApiEntries, NavigationApiEntry,
+    NavigationApiTraversalTarget, NavigationHistoryBehavior, PaintMetricEvent, PortMessageTask,
+    PortTransferInfo, RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
+    ScriptToConstellationMessage, ScrollStateUpdate, ServiceWorkerAlgorithm,
+    ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
     SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
     UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
@@ -193,7 +196,9 @@ use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversal
 use crate::event_loop::EventLoop;
 use crate::pipeline::Pipeline;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
-use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
+use crate::session_history::{
+    NeedsToReload, ReplacedNavigationEntry, SessionHistoryChange, SessionHistoryDiff,
+};
 use crate::sharedworker::{SharedWorkerManagerHost, SharedWorkerUnprivilegedContent};
 
 struct PendingApprovalNavigation {
@@ -1183,6 +1188,17 @@ where
         self.browsing_contexts
             .insert(browsing_context_id, browsing_context);
 
+        // The first session history entry of the new browsing context.
+        if let Some(pipeline) = self.pipelines.get(&pipeline_id) &&
+            let Some(webview) = self.webviews.get_mut(&webview_id)
+        {
+            webview.session_history.ensure_current_navigation_entry(
+                browsing_context_id,
+                pipeline_id,
+                &pipeline.url,
+            );
+        }
+
         // If this context is a nested container, attach it to parent pipeline.
         if let Some(parent_pipeline_id) = parent_pipeline_id &&
             let Some(parent) = self.pipelines.get_mut(&parent_pipeline_id)
@@ -1889,6 +1905,19 @@ where
                 self.handle_replace_history_state_msg(source_pipeline_id, history_state_id, url);
             },
             // Handle a joint session history length request.
+            ScriptToConstellationMessage::GetNavigationApiEntries(response_sender) => {
+                self.handle_get_navigation_api_entries(
+                    webview_id,
+                    source_pipeline_id,
+                    response_sender,
+                );
+            },
+            ScriptToConstellationMessage::SetNavigationApiState(state) => {
+                self.handle_set_navigation_api_state(webview_id, source_pipeline_id, state);
+            },
+            ScriptToConstellationMessage::TraverseNavigateEventResult(traversal_id, proceed) => {
+                self.handle_traverse_navigate_event_result(webview_id, traversal_id, proceed);
+            },
             ScriptToConstellationMessage::JointSessionHistoryLength(response_sender) => {
                 self.handle_joint_session_history_length(webview_id, response_sender);
             },
@@ -1900,7 +1929,23 @@ where
             ScriptToConstellationMessage::SetFinalUrl(final_url) => {
                 // The script may have finished loading after we already started shutting down.
                 if let Some(ref mut pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
-                    pipeline.url = final_url;
+                    pipeline.url = final_url.clone();
+                    // Keep the URL of the session history entry of this document in sync,
+                    // if it has already become the current one.
+                    let browsing_context_id = pipeline.browsing_context_id;
+                    if self
+                        .browsing_contexts
+                        .get(&browsing_context_id)
+                        .is_some_and(|context| context.pipeline_id == source_pipeline_id) &&
+                        let Some(entry) =
+                            self.webviews.get_mut(&webview_id).and_then(|webview| {
+                                webview
+                                    .session_history
+                                    .current_navigation_entry_mut(browsing_context_id)
+                            })
+                    {
+                        entry.url = final_url;
+                    }
                 } else {
                     warn!("constellation got set final url message for dead pipeline");
                 }
@@ -3466,6 +3511,7 @@ where
             replace: Some(NeedsToReload::Yes(old_pipeline_id, old_load_data)),
             new_browsing_context_info: None,
             viewport_details,
+            replaced_entry: ReplacedNavigationEntry::Kept,
         });
     }
 
@@ -3613,8 +3659,7 @@ where
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
             return;
         };
-        webview.session_history.future.clear();
-        webview.session_history.past.clear();
+        webview.session_history.clear();
         self.notify_history_changed(webview_id);
     }
 
@@ -3708,6 +3753,7 @@ where
                 upgrade_insecure_navigations_set: HashSet::new(),
             }),
             viewport_details,
+            replaced_entry: ReplacedNavigationEntry::Replaced,
         });
         self.webviews.insert(webview_id, new_webview);
 
@@ -3911,6 +3957,11 @@ where
 
         let browsing_context_size = browsing_context.viewport_details;
         debug_assert_eq!(browsing_context_size, load_info.viewport_details);
+        let replaced_entry = if load_info.load_data.reload_navigation {
+            ReplacedNavigationEntry::Kept
+        } else {
+            ReplacedNavigationEntry::Replaced
+        };
 
         // Create the new pipeline, attached to the parent and push to pending changes
         self.new_pipeline(
@@ -3945,6 +3996,7 @@ where
             // Browsing context for iframe already exists.
             new_browsing_context_info: None,
             viewport_details: load_info.viewport_details,
+            replaced_entry,
         });
         for change in superseded_pending_changes {
             self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
@@ -4653,6 +4705,12 @@ where
                     None
                 };
 
+                let replaced_entry = if load_data.reload_navigation {
+                    ReplacedNavigationEntry::Kept
+                } else {
+                    ReplacedNavigationEntry::Replaced
+                };
+
                 let new_pipeline_id = PipelineId::new();
                 // Report the navigation before creating the pipeline.
                 self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
@@ -4678,6 +4736,7 @@ where
                         // `load_url` is always invoked on an existing browsing context.
                         new_browsing_context_info: None,
                         viewport_details,
+                        replaced_entry,
                     });
                 } else {
                     warn!("Could not find WebView for URL load: ({webview_id:?})");
@@ -4760,10 +4819,11 @@ where
         new_url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
     ) {
-        let (webview_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
+        let (webview_id, browsing_context_id, old_url) = match self.pipelines.get_mut(&pipeline_id)
+        {
             Some(pipeline) => {
                 let old_url = replace(&mut pipeline.url, new_url.clone());
-                (pipeline.webview_id, old_url)
+                (pipeline.webview_id, pipeline.browsing_context_id, old_url)
             },
             None => {
                 return warn!("{}: Navigated to fragment after closure", pipeline_id);
@@ -4774,17 +4834,43 @@ where
             return warn!("Ignoring navigation in non-existent WebView ({webview_id:?}).");
         };
 
+        let session_history = &mut webview.session_history;
+        let old_entry = session_history.ensure_current_navigation_entry(
+            browsing_context_id,
+            pipeline_id,
+            &old_url,
+        );
         match history_handling {
-            NavigationHistoryBehavior::Replace => {},
+            NavigationHistoryBehavior::Replace => {
+                // The new session history entry keeps the navigation API key and state of
+                // the one that it replaces.
+                if let Some(entry) = session_history.navigation_entry_mut(old_entry) {
+                    entry.renew_id();
+                    entry.url = new_url.clone();
+                }
+                session_history.replace_history_state(browsing_context_id, None, new_url);
+            },
             _ => {
+                // A fragment navigation carries the navigation API state over.
+                let mut entry = NavigationApiEntry::new(new_url.clone(), pipeline_id);
+                entry.state = session_history
+                    .navigation_entry(old_entry)
+                    .and_then(|entry| entry.state.clone());
+                let new_entry = session_history.add_navigation_entry(entry);
                 let diff = SessionHistoryDiff::Hash {
+                    browsing_context_id,
                     pipeline_reloader: NeedsToReload::No(pipeline_id),
                     new_url,
                     old_url,
+                    old_entry,
+                    new_entry,
                 };
 
-                webview.session_history.push_diff(diff);
+                let discarded = !session_history.push_diff(diff).is_empty();
                 self.notify_history_changed(webview_id);
+                if discarded {
+                    self.notify_navigation_api_entries_changed(webview_id, Some(pipeline_id));
+                }
             },
         }
     }
@@ -4820,13 +4906,45 @@ where
     /// of range, otherwise return `None` when it is still pending.
     fn apply_session_history_traversal_request(
         &mut self,
-        traversal_request: SessionHistoryTraversalRequest,
+        mut traversal_request: SessionHistoryTraversalRequest,
+        navigate_events_fired: bool,
     ) -> Option<SessionHistoryTraversalRequest> {
         let mut browsing_context_changes = FxHashMap::<BrowsingContextId, NeedsToReload>::default();
         let mut pipeline_changes =
             FxHashMap::<PipelineId, (Option<HistoryStateId>, ServoUrl)>::default();
         let mut url_to_load = FxHashMap::<PipelineId, ServoUrl>::default();
+        let mut navigation_entry_changes = Vec::new();
         let webview_id = traversal_request.webview_id;
+
+        // A traversal requested through the navigation API names its destination by key,
+        // which is only resolved now that the traversals queued before it have been applied.
+        if let Some(target) = traversal_request.navigation_api_target.clone() {
+            match self.resolve_navigation_api_traversal(webview_id, &target) {
+                Some(direction) => traversal_request.direction = direction,
+                None => {
+                    self.send_message_to_pipeline(
+                        target.pipeline_id,
+                        ScriptThreadMessage::NavigationApiTraversalRejected(
+                            target.pipeline_id,
+                            target.key,
+                        ),
+                        "Navigation API traversal rejected after closure",
+                    );
+                    return Some(traversal_request);
+                },
+            }
+        }
+
+        // Let the documents that use the navigation API fire their `navigate` events. The
+        // traversal waits for the outcome of an event that can cancel it.
+        if !navigate_events_fired &&
+            let Some(pipeline_id) = self.fire_traverse_navigate_events(&traversal_request) &&
+            let Some(webview) = self.webviews.get_mut(&webview_id)
+        {
+            webview.history_traversal_awaiting_navigate_event =
+                Some((traversal_request, pipeline_id));
+            return None;
+        }
 
         {
             let Some(webview) = self.webviews.get_mut(&webview_id) else {
@@ -4879,9 +4997,15 @@ where
                                 ..
                             } => match *pipeline_reloader {
                                 NeedsToReload::No(pipeline_id) => {
-                                    let state = pipeline_changes
-                                        .get(&pipeline_id)
-                                        .and_then(|change| change.0);
+                                    // A fragment navigation keeps the history state of
+                                    // the document, so traversing over one does too.
+                                    let state = match pipeline_changes.get(&pipeline_id) {
+                                        Some(change) => change.0,
+                                        None => self
+                                            .pipelines
+                                            .get(&pipeline_id)
+                                            .and_then(|pipeline| pipeline.history_state_id),
+                                    };
                                     pipeline_changes.insert(pipeline_id, (state, new_url.clone()));
                                 },
                                 NeedsToReload::Yes(pipeline_id, ..) => {
@@ -4889,6 +5013,8 @@ where
                                 },
                             },
                         }
+                        navigation_entry_changes
+                            .push((diff.browsing_context_id(), diff.new_entry()));
                         webview.session_history.past.push(diff);
                     }
                 },
@@ -4936,9 +5062,15 @@ where
                                 ..
                             } => match *pipeline_reloader {
                                 NeedsToReload::No(pipeline_id) => {
-                                    let state = pipeline_changes
-                                        .get(&pipeline_id)
-                                        .and_then(|change| change.0);
+                                    // A fragment navigation keeps the history state of
+                                    // the document, so traversing over one does too.
+                                    let state = match pipeline_changes.get(&pipeline_id) {
+                                        Some(change) => change.0,
+                                        None => self
+                                            .pipelines
+                                            .get(&pipeline_id)
+                                            .and_then(|pipeline| pipeline.history_state_id),
+                                    };
                                     pipeline_changes.insert(pipeline_id, (state, old_url.clone()));
                                 },
                                 NeedsToReload::Yes(pipeline_id, ..) => {
@@ -4946,9 +5078,17 @@ where
                                 },
                             },
                         }
+                        navigation_entry_changes
+                            .push((diff.browsing_context_id(), diff.old_entry()));
                         webview.session_history.future.push(diff);
                     }
                 },
+            }
+
+            for (browsing_context_id, entry) in navigation_entry_changes {
+                webview
+                    .session_history
+                    .set_current_navigation_entry(browsing_context_id, entry);
             }
         }
 
@@ -5055,14 +5195,16 @@ where
         webview_id: WebViewId,
     ) -> Option<SessionHistoryTraversalRequest> {
         let webview = self.webviews.get_mut(&webview_id)?;
-        if webview.ongoing_history_traversal_request.is_some() {
+        if webview.ongoing_history_traversal_request.is_some() ||
+            webview.history_traversal_awaiting_navigate_event.is_some()
+        {
             return None;
         }
 
         let traversal_request = webview
             .session_history_traversal_request_queue
             .pop_front()?;
-        self.apply_session_history_traversal_request(traversal_request)
+        self.apply_session_history_traversal_request(traversal_request, false)
     }
 
     /// If the [`ConstellationWebView`] with the given [`WebViewId`] does not have any ongoing
@@ -5163,6 +5305,7 @@ where
                     // Browsing context must exist at this point.
                     new_browsing_context_info: None,
                     viewport_details,
+                    replaced_entry: ReplacedNavigationEntry::Kept,
                 });
                 return Some(new_pipeline_id);
             },
@@ -5251,6 +5394,262 @@ where
         self.send_message_to_pipeline(pipeline_id, msg, "History state updated after closure");
     }
 
+    /// Find how far the joint session history has to be traversed to reach the session
+    /// history entry that a navigation API traversal asked for. Returns `None` if the entry
+    /// no longer exists, or is already the current one.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#performing-a-navigation-api-traversal>
+    fn resolve_navigation_api_traversal(
+        &self,
+        webview_id: WebViewId,
+        target: &NavigationApiTraversalTarget,
+    ) -> Option<TraversalDirection> {
+        let browsing_context_id = self.pipelines.get(&target.pipeline_id)?.browsing_context_id;
+        if self
+            .browsing_contexts
+            .get(&browsing_context_id)?
+            .pipeline_id !=
+            target.pipeline_id
+        {
+            return None;
+        }
+        let (entries, _) = self
+            .webviews
+            .get(&webview_id)?
+            .session_history
+            .navigation_api_entries(browsing_context_id)?;
+        let joint_delta = entries
+            .iter()
+            .find(|reachable| reachable.entry.key == target.key)?
+            .joint_delta;
+        match joint_delta.cmp(&0) {
+            Ordering::Less => Some(TraversalDirection::Back(joint_delta.unsigned_abs())),
+            Ordering::Greater => Some(TraversalDirection::Forward(joint_delta.unsigned_abs())),
+            Ordering::Equal => None,
+        }
+    }
+
+    /// Before a traversal is applied, tell the active documents whose session history entry
+    /// it changes, and that use the navigation API, to fire a `navigate` event. Returns the
+    /// pipeline of the document whose event can cancel the traversal, if there is one: the
+    /// traversal must then wait for the outcome.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#apply-the-history-step>
+    fn fire_traverse_navigate_events(
+        &self,
+        traversal_request: &SessionHistoryTraversalRequest,
+    ) -> Option<PipelineId> {
+        let webview_id = traversal_request.webview_id;
+        let session_history = &self.webviews.get(&webview_id)?.session_history;
+
+        // The last session history entry that the traversal gives each browsing context,
+        // and whether that browsing context changes document on the way.
+        let mut destinations = Vec::new();
+        let mut visit = |diff: &SessionHistoryDiff, entry| {
+            let browsing_context_id = diff.browsing_context_id();
+            let index = destinations
+                .iter()
+                .position(|&(id, _, _)| id == browsing_context_id)
+                .unwrap_or_else(|| {
+                    destinations.push((browsing_context_id, entry, false));
+                    destinations.len() - 1
+                });
+            destinations[index].1 = entry;
+            destinations[index].2 |= diff.changes_document();
+        };
+        match traversal_request.direction {
+            TraversalDirection::Forward(steps) => {
+                if session_history.future.len() < steps {
+                    return None;
+                }
+                for diff in session_history.future.iter().rev().take(steps) {
+                    visit(diff, diff.new_entry());
+                }
+            },
+            TraversalDirection::Back(steps) => {
+                if session_history.past.len() < steps {
+                    return None;
+                }
+                for diff in session_history.past.iter().rev().take(steps) {
+                    visit(diff, diff.old_entry());
+                }
+            },
+        }
+
+        let mut awaited_pipeline_id = None;
+        for (browsing_context_id, entry, changes_document) in destinations {
+            if session_history.current_navigation_entry_handle(browsing_context_id) == Some(entry) {
+                continue;
+            }
+            let Some(destination) = session_history.navigation_entry(entry) else {
+                continue;
+            };
+            let Some(pipeline) = self
+                .browsing_contexts
+                .get(&browsing_context_id)
+                .and_then(|browsing_context| self.pipelines.get(&browsing_context.pipeline_id))
+            else {
+                continue;
+            };
+            if !pipeline.uses_navigation_api {
+                continue;
+            }
+
+            // Only a same-document traversal of the top-level traversable can be canceled.
+            // One that the user asked for through the browser's interface could be canceled
+            // by a page with history-action activation, which is not tracked: such traversals
+            // are never cancelable, so that a page cannot trap the user.
+            let from_browser_ui = traversal_request.source == HistoryTraversalSource::Embedder;
+            let cancelable = browsing_context_id == BrowsingContextId::from(webview_id) &&
+                !changes_document &&
+                !from_browser_ui;
+            let message = ScriptThreadMessage::FireTraverseNavigateEvent {
+                pipeline_id: pipeline.id,
+                destination: destination.clone(),
+                from_browser_ui,
+                reply_to: cancelable.then(|| traversal_request.id.clone()),
+            };
+            if pipeline.event_loop.send(message).is_ok() && cancelable {
+                awaited_pipeline_id = Some(pipeline.id);
+            }
+        }
+        awaited_pipeline_id
+    }
+
+    /// The document that was firing the cancelable `navigate` event of a traversal has
+    /// finished doing so: apply the traversal, or drop it if the event was canceled.
+    fn handle_traverse_navigate_event_result(
+        &mut self,
+        webview_id: WebViewId,
+        traversal_id: TraversalId,
+        proceed: bool,
+    ) {
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+        let Some((traversal_request, _)) = webview
+            .history_traversal_awaiting_navigate_event
+            .take_if(|(traversal_request, _)| traversal_request.id == traversal_id)
+        else {
+            return;
+        };
+        self.resume_session_history_traversal_request(traversal_request, proceed);
+    }
+
+    /// Continue with a traversal that was waiting for a `navigate` event.
+    fn resume_session_history_traversal_request(
+        &mut self,
+        traversal_request: SessionHistoryTraversalRequest,
+        proceed: bool,
+    ) {
+        let webview_id = traversal_request.webview_id;
+        let completed = if proceed {
+            self.apply_session_history_traversal_request(traversal_request, true)
+        } else {
+            Some(traversal_request)
+        };
+        if let Some(traversal_request) = completed {
+            self.notify_embedder_of_completed_session_history_traversal_request(&traversal_request);
+        }
+        self.apply_queued_session_history_traversal_requests(webview_id);
+        if !self.webview_is_navigating(webview_id) {
+            self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+        }
+    }
+
+    /// Reply to a document asking for the session history entries that the navigation API
+    /// exposes to it.
+    fn handle_get_navigation_api_entries(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        response_sender: GenericSender<Option<NavigationApiEntries>>,
+    ) {
+        let _ = response_sender.send(self.navigation_api_entries(webview_id, pipeline_id));
+    }
+
+    fn navigation_api_entries(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+    ) -> Option<NavigationApiEntries> {
+        let pipeline = self.pipelines.get_mut(&pipeline_id)?;
+        pipeline.uses_navigation_api = true;
+        let browsing_context_id = pipeline.browsing_context_id;
+        // A document that is not the active one of its browsing context has no entries.
+        if self
+            .browsing_contexts
+            .get(&browsing_context_id)?
+            .pipeline_id !=
+            pipeline_id
+        {
+            return None;
+        }
+        let session_history = &mut self.webviews.get_mut(&webview_id)?.session_history;
+        session_history.ensure_current_navigation_entry(
+            browsing_context_id,
+            pipeline_id,
+            &pipeline.url,
+        );
+        session_history.navigation_api_entries_for_script(browsing_context_id)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#she-navigation-api-state>
+    fn handle_set_navigation_api_state(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        state: Option<Vec<u8>>,
+    ) {
+        let Some(browsing_context_id) = self
+            .pipelines
+            .get(&pipeline_id)
+            .map(|pipeline| pipeline.browsing_context_id)
+        else {
+            return;
+        };
+        if self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .is_none_or(|browsing_context| browsing_context.pipeline_id != pipeline_id)
+        {
+            return;
+        }
+        if let Some(entry) = self.webviews.get_mut(&webview_id).and_then(|webview| {
+            webview
+                .session_history
+                .current_navigation_entry_mut(browsing_context_id)
+        }) {
+            entry.state = state;
+        }
+    }
+
+    /// Tell the active documents of a `WebView` that use the navigation API that their
+    /// session history entries changed, other than the document that caused the change.
+    fn notify_navigation_api_entries_changed(
+        &self,
+        webview_id: WebViewId,
+        except: Option<PipelineId>,
+    ) {
+        for browsing_context in self.browsing_contexts.values() {
+            if browsing_context.webview_id != webview_id ||
+                Some(browsing_context.pipeline_id) == except
+            {
+                continue;
+            }
+            let Some(pipeline) = self.pipelines.get(&browsing_context.pipeline_id) else {
+                continue;
+            };
+            if pipeline.uses_navigation_api {
+                let _ = pipeline
+                    .event_loop
+                    .send(ScriptThreadMessage::NavigationApiEntriesChanged(
+                        pipeline.id,
+                    ));
+            }
+        }
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn handle_joint_session_history_length(
         &self,
@@ -5272,34 +5671,54 @@ where
         history_state_id: HistoryStateId,
         url: ServoUrl,
     ) {
-        let (webview_id, old_state_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
-            Some(pipeline) => {
-                let old_history_state_id = pipeline.history_state_id;
-                let old_url = replace(&mut pipeline.url, url.clone());
-                pipeline.history_state_id = Some(history_state_id);
-                (pipeline.webview_id, old_history_state_id, old_url)
-            },
-            None => {
-                return warn!(
-                    "{}: Push history state {} for closed pipeline",
-                    pipeline_id, history_state_id,
-                );
-            },
-        };
+        let (webview_id, browsing_context_id, old_state_id, old_url) =
+            match self.pipelines.get_mut(&pipeline_id) {
+                Some(pipeline) => {
+                    let old_history_state_id = pipeline.history_state_id;
+                    let old_url = replace(&mut pipeline.url, url.clone());
+                    pipeline.history_state_id = Some(history_state_id);
+                    (
+                        pipeline.webview_id,
+                        pipeline.browsing_context_id,
+                        old_history_state_id,
+                        old_url,
+                    )
+                },
+                None => {
+                    return warn!(
+                        "{}: Push history state {} for closed pipeline",
+                        pipeline_id, history_state_id,
+                    );
+                },
+            };
 
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
             return warn!("Ignoring history change in non-existent WebView ({webview_id:?}).");
         };
 
+        let session_history = &mut webview.session_history;
+        let old_entry = session_history.ensure_current_navigation_entry(
+            browsing_context_id,
+            pipeline_id,
+            &old_url,
+        );
+        let new_entry =
+            session_history.add_navigation_entry(NavigationApiEntry::new(url.clone(), pipeline_id));
         let diff = SessionHistoryDiff::Pipeline {
+            browsing_context_id,
             pipeline_reloader: NeedsToReload::No(pipeline_id),
             new_history_state_id: history_state_id,
             new_url: url,
             old_history_state_id: old_state_id,
             old_url,
+            old_entry,
+            new_entry,
         };
-        webview.session_history.push_diff(diff);
+        let discarded = !session_history.push_diff(diff).is_empty();
         self.notify_history_changed(webview_id);
+        if discarded {
+            self.notify_navigation_api_entries_changed(webview_id, Some(pipeline_id));
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -5309,11 +5728,11 @@ where
         history_state_id: HistoryStateId,
         url: ServoUrl,
     ) {
-        let webview_id = match self.pipelines.get_mut(&pipeline_id) {
+        let (webview_id, browsing_context_id) = match self.pipelines.get_mut(&pipeline_id) {
             Some(pipeline) => {
                 pipeline.history_state_id = Some(history_state_id);
                 pipeline.url = url.clone();
-                pipeline.webview_id
+                (pipeline.webview_id, pipeline.browsing_context_id)
             },
             None => {
                 return warn!(
@@ -5327,9 +5746,17 @@ where
             return warn!("Ignoring history change in non-existent WebView ({webview_id:?}).");
         };
 
-        webview
-            .session_history
-            .replace_history_state(pipeline_id, history_state_id, url);
+        // The new session history entry keeps the navigation API key of the one that it
+        // replaces, and nothing else.
+        let session_history = &mut webview.session_history;
+        let entry =
+            session_history.ensure_current_navigation_entry(browsing_context_id, pipeline_id, &url);
+        if let Some(entry) = session_history.navigation_entry_mut(entry) {
+            entry.renew_id();
+            entry.url = url.clone();
+            entry.state = None;
+        }
+        session_history.replace_history_state(browsing_context_id, Some(history_state_id), url);
         self.notify_history_changed(webview_id);
     }
 
@@ -5920,6 +6347,7 @@ where
             return warn!("Ignoring history change in non-existent WebView ({webview_id:?}).");
         };
 
+        let mut discarded_forward_entries = false;
         match old_pipeline_id {
             None => {
                 let Some(new_context_info) = change.new_browsing_context_info else {
@@ -5941,30 +6369,87 @@ where
                 self.update_activity(change.new_pipeline_id);
             },
             Some(old_pipeline_id) => {
+                let new_url = self
+                    .pipelines
+                    .get(&change.new_pipeline_id)
+                    .map(|pipeline| pipeline.url.clone());
+                let old_url = self
+                    .pipelines
+                    .get(&old_pipeline_id)
+                    .map(|pipeline| pipeline.url.clone());
+                // The navigation API state that `navigation.navigate()` or
+                // `navigation.reload()` asked for. It is taken, so that later loads which
+                // reuse the load data of this pipeline do not apply it again.
+                let navigation_api_state = self
+                    .pipelines
+                    .get_mut(&change.new_pipeline_id)
+                    .and_then(|pipeline| pipeline.load_data.navigation_api_state.take());
+                let session_history = &mut webview.session_history;
+                let old_entry = old_url.as_ref().or(new_url.as_ref()).map(|url| {
+                    session_history.ensure_current_navigation_entry(
+                        change.browsing_context_id,
+                        old_pipeline_id,
+                        url,
+                    )
+                });
+
                 // Deactivate the old pipeline, and activate the new one.
                 let (pipelines_to_close, states_to_close) = if let Some(replace_reloader) =
                     change.replace
                 {
-                    webview.session_history.replace_reloader(
+                    session_history.replace_reloader(
                         replace_reloader.clone(),
                         NeedsToReload::No(change.new_pipeline_id),
                     );
+
+                    // The session history entry now has the new document.
+                    if let Some(entry) =
+                        old_entry.and_then(|entry| session_history.navigation_entry_mut(entry))
+                    {
+                        entry.pipeline_id = change.new_pipeline_id;
+                        if let Some(new_url) = new_url {
+                            entry.url = new_url;
+                        }
+                        if change.replaced_entry == ReplacedNavigationEntry::Replaced {
+                            // A "replace" navigation makes a new entry, which only keeps
+                            // the navigation API key of the one that it replaces.
+                            entry.renew_id();
+                            entry.state = None;
+                        }
+                        if let Some(navigation_api_state) = navigation_api_state {
+                            entry.state = navigation_api_state;
+                        }
+                    }
 
                     match replace_reloader {
                         NeedsToReload::No(pipeline_id) => (Some(vec![pipeline_id]), None),
                         NeedsToReload::Yes(..) => (None, None),
                     }
                 } else {
+                    let (Some(old_entry), Some(new_url)) = (old_entry, new_url) else {
+                        return warn!(
+                            "{}: Pipeline closed before its session history entry was added",
+                            change.new_pipeline_id
+                        );
+                    };
+                    let mut new_entry = NavigationApiEntry::new(new_url, change.new_pipeline_id);
+                    if let Some(navigation_api_state) = navigation_api_state {
+                        new_entry.state = navigation_api_state;
+                    }
+                    let new_entry = session_history.add_navigation_entry(new_entry);
                     let diff = SessionHistoryDiff::BrowsingContext {
                         browsing_context_id: change.browsing_context_id,
                         new_reloader: NeedsToReload::No(change.new_pipeline_id),
                         old_reloader: NeedsToReload::No(old_pipeline_id),
+                        old_entry,
+                        new_entry,
                     };
 
                     let mut pipelines_to_close = vec![];
                     let mut states_to_close = FxHashMap::default();
 
-                    let diffs_to_close = webview.session_history.push_diff(diff);
+                    let diffs_to_close = session_history.push_diff(diff);
+                    discarded_forward_entries = !diffs_to_close.is_empty();
                     for diff in diffs_to_close {
                         match diff {
                             SessionHistoryDiff::BrowsingContext { new_reloader, .. } => {
@@ -6021,6 +6506,12 @@ where
         self.notify_focus_state(change.new_pipeline_id);
 
         self.notify_history_changed(change.webview_id);
+        if discarded_forward_entries {
+            self.notify_navigation_api_entries_changed(
+                change.webview_id,
+                Some(change.new_pipeline_id),
+            );
+        }
         self.set_frame_tree_for_webview(change.webview_id);
     }
 
@@ -6504,6 +6995,18 @@ where
 
         if let Some(browsing_context) = self.browsing_contexts.get_mut(&browsing_context_id) {
             browsing_context.pipelines.remove(&pipeline_id);
+        }
+
+        // A traversal that was waiting for this pipeline's `navigate` event will not get an
+        // answer anymore.
+        if let Some((traversal_request, _)) =
+            self.webviews.get_mut(&webview_id).and_then(|webview| {
+                webview
+                    .history_traversal_awaiting_navigate_event
+                    .take_if(|(_, awaited_pipeline_id)| *awaited_pipeline_id == pipeline_id)
+            })
+        {
+            self.resume_session_history_traversal_request(traversal_request, true);
         }
 
         // Store information about the browsing contexts to be closed. Then close the

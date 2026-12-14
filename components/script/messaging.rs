@@ -85,6 +85,11 @@ impl MixedMessage {
                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
                 ScriptThreadMessage::UpdateHistoryState(id, ..) => Some(*id),
                 ScriptThreadMessage::RemoveHistoryStates(id, ..) => Some(*id),
+                ScriptThreadMessage::FireTraverseNavigateEvent { pipeline_id, .. } => {
+                    Some(*pipeline_id)
+                },
+                ScriptThreadMessage::NavigationApiTraversalRejected(id, ..) => Some(*id),
+                ScriptThreadMessage::NavigationApiEntriesChanged(id) => Some(*id),
 
                 ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),
                 ScriptThreadMessage::UnfocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),

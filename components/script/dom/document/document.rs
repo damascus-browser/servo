@@ -1242,6 +1242,13 @@ impl Document {
         self.window().resume(cx);
         media.resume(&client_context_id);
 
+        // <https://html.spec.whatwg.org/multipage/#reactivate-a-document>
+        // Step 2. Update the navigation API entries for reactivation given document's
+        // relevant global object's navigation API.
+        if let Some(navigation) = self.window().navigation_if_created() {
+            navigation.update_entries_for_reactivation(cx);
+        }
+
         if self.ready_state.get() != DocumentReadyState::Complete {
             return;
         }
@@ -1541,7 +1548,11 @@ impl Document {
 
     /// Attempt to find a named element in this page's document.
     /// <https://html.spec.whatwg.org/multipage/#the-indicated-part-of-the-document>
-    fn select_indicated_part(&self, cx: &mut JSContext, fragment: &str) -> Option<DomRoot<Node>> {
+    pub(crate) fn select_indicated_part(
+        &self,
+        cx: &mut JSContext,
+        fragment: &str,
+    ) -> Option<DomRoot<Node>> {
         // Step 1. If document's URL does not equal url with exclude fragments set to true, then return null.
         //
         // Already handled by calling function

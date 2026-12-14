@@ -21,7 +21,7 @@ use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, FocusSequenceNumber, InputEvent, InputEventAndId,
     JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PaintHitTestResult,
-    ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
+    ScriptToEmbedderChan, Theme, TraversalId, ViewportDetails, WebDriverScriptCommand,
 };
 use euclid::{Scale, Size2D};
 use fonts_traits::{SystemFontServiceProxySender, WebFontLoadEvent};
@@ -49,9 +49,9 @@ use servo_bluetooth_traits::BluetoothRequest;
 use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::prefs::PrefValue;
 use servo_constellation_traits::{
-    KeyboardScroll, LoadData, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
-    ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData,
-    TargetSnapshotParams, WindowSizeType,
+    KeyboardScroll, LoadData, NavigationApiEntry, NavigationHistoryBehavior, PaintMetricEvent,
+    RemoteFocusOperation, ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState,
+    StructuredSerializedData, TargetSnapshotParams, WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
@@ -250,6 +250,26 @@ pub enum ScriptThreadMessage {
     UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl),
     /// Removes inaccesible history states.
     RemoveHistoryStates(PipelineId, Vec<HistoryStateId>),
+    /// A history traversal is about to change the session history entry of this pipeline's
+    /// navigable: fire the navigation API's `navigate` event for it.
+    FireTraverseNavigateEvent {
+        /// The pipeline of the document that is being traversed away from, or within.
+        pipeline_id: PipelineId,
+        /// The session history entry that is being traversed to.
+        destination: NavigationApiEntry,
+        /// Whether the user asked for this traversal through the browser's interface.
+        from_browser_ui: bool,
+        /// When set, the traversal waits for the outcome of the event, which must be
+        /// reported with `ScriptToConstellationMessage::TraverseNavigateEventResult`.
+        reply_to: Option<TraversalId>,
+    },
+    /// A traversal requested with the navigation API could not be started, because the
+    /// entry with the given key no longer exists or is already the current entry.
+    NavigationApiTraversalRejected(PipelineId, String),
+    /// The session history entries of this pipeline's navigable changed without the
+    /// document navigating, for example because another navigable discarded the forward
+    /// entries.
+    NavigationApiEntriesChanged(PipelineId),
     /// Focus a `Document` as part of the focusing steps which focuses all parent `Document`s of a
     /// newly focused `<iframe>`. Note that this is not used for the `Document` and `Element` that
     /// is gaining focus as that is handled locally in the originating `ScriptThread`.

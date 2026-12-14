@@ -45,7 +45,7 @@ use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScr
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
     InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
-    ViewportDetails, WebDriverScriptCommand,
+    TraversalId, ViewportDetails, WebDriverScriptCommand,
 };
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
@@ -100,7 +100,7 @@ use servo_config::opts::{self, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
 #[cfg(feature = "devtools")]
 use servo_constellation_traits::{
-    HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
+    HistoryTraversalSource, NavigationApiEntry, SessionHistoryTraversalRequest, TraversalDirection,
 };
 use servo_constellation_traits::{
     LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
@@ -151,6 +151,7 @@ use crate::dom::types::DebuggerGlobalScope;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::Window;
+use crate::dom::window::navigation::NavigateEventOutcome;
 use crate::dom::windowproxy::{CreatorBrowsingContextInfo, WindowProxy};
 #[cfg(feature = "devtools")]
 use crate::event_loop::devtools::{self, DevtoolsState};
@@ -166,7 +167,7 @@ use crate::messaging::{
     ScriptThreadReceivers, ScriptThreadSenders,
 };
 use crate::mime::{APPLICATION, CHARSET, MimeExt, TEXT, XML};
-use crate::navigation::{InProgressLoad, NavigationListener};
+use crate::navigation::{InProgressLoad, NavigationListener, UserNavigationInvolvement};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::{MicrotaskRunnable, job_queue_microtask_checkpoint};
 use crate::runtime::script_runtime::{
@@ -1877,6 +1878,38 @@ impl ScriptThread {
             ScriptThreadMessage::UpdateHistoryState(pipeline_id, history_state_id, url) => {
                 self.handle_update_history_state_msg(cx, pipeline_id, history_state_id, url)
             },
+            ScriptThreadMessage::FireTraverseNavigateEvent {
+                pipeline_id,
+                destination,
+                from_browser_ui,
+                reply_to,
+            } => self.handle_fire_traverse_navigate_event(
+                cx,
+                pipeline_id,
+                destination,
+                from_browser_ui,
+                reply_to,
+            ),
+            ScriptThreadMessage::NavigationApiTraversalRejected(pipeline_id, key) => {
+                if let Some(navigation) = self
+                    .documents
+                    .borrow()
+                    .find_window(pipeline_id)
+                    .and_then(|window| window.navigation_if_created())
+                {
+                    navigation.handle_traversal_rejected(cx, &key);
+                }
+            },
+            ScriptThreadMessage::NavigationApiEntriesChanged(pipeline_id) => {
+                if let Some(navigation) = self
+                    .documents
+                    .borrow()
+                    .find_window(pipeline_id)
+                    .and_then(|window| window.navigation_if_created())
+                {
+                    navigation.handle_entries_changed(cx);
+                }
+            },
             ScriptThreadMessage::RemoveHistoryStates(pipeline_id, history_states) => {
                 self.handle_remove_history_states(cx, pipeline_id, history_states)
             },
@@ -3204,6 +3237,48 @@ impl ScriptThread {
             return warn!("update history state after pipeline {pipeline_id} closed.",);
         };
         window.History(cx).activate_state(cx, history_state_id, url);
+    }
+
+    /// The constellation is about to traverse the session history to `destination`, which
+    /// is an entry of the navigable of this pipeline. When `reply_to` is set, the traversal
+    /// waits to be told whether the `navigate` event canceled it.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#checking-if-unloading-is-canceled>
+    fn handle_fire_traverse_navigate_event(
+        &self,
+        cx: &mut JSContext,
+        pipeline_id: PipelineId,
+        destination: NavigationApiEntry,
+        from_browser_ui: bool,
+        reply_to: Option<TraversalId>,
+    ) {
+        let window = self.documents.borrow().find_window(pipeline_id);
+        let outcome = match window
+            .as_ref()
+            .and_then(|window| window.navigation_if_created())
+        {
+            Some(navigation) => navigation.fire_a_traverse_navigate_event(
+                cx,
+                destination,
+                if from_browser_ui {
+                    UserNavigationInvolvement::BrowserUI
+                } else {
+                    UserNavigationInvolvement::None
+                },
+                reply_to.is_some(),
+            ),
+            None => NavigateEventOutcome::Continue,
+        };
+        let Some(traversal_id) = reply_to else {
+            return;
+        };
+        let proceed = outcome != NavigateEventOutcome::Canceled;
+        let message =
+            ScriptToConstellationMessage::TraverseNavigateEventResult(traversal_id, proceed);
+        match window {
+            Some(window) => window.send_to_constellation(message),
+            None => warn!("Traversal navigate event for closed pipeline {pipeline_id}."),
+        }
     }
 
     fn handle_remove_history_states(
@@ -5003,8 +5078,8 @@ fn compute_cross_origin_isolated(metadata: &Metadata, is_top_level: bool) -> boo
         .and_then(|s| s.split(';').next())
         .is_some_and(|tok| {
             let trimmed = tok.trim();
-            trimmed.eq_ignore_ascii_case("require-corp")
-                || trimmed.eq_ignore_ascii_case("credentialless")
+            trimmed.eq_ignore_ascii_case("require-corp") ||
+                trimmed.eq_ignore_ascii_case("credentialless")
         });
     coop_same_origin && coep_isolated
 }
@@ -5027,10 +5102,13 @@ fn window_for_replacement(
     browsing_context
         .and_then(|window_proxy| window_proxy.document())
         .filter(|document| {
-            document.is_initial_about_blank()
-                && document.origin().same_origin_domain(origin)
-                && document.window().as_global_scope().is_cross_origin_isolated()
-                    == cross_origin_isolated
+            document.is_initial_about_blank() &&
+                document.origin().same_origin_domain(origin) &&
+                document
+                    .window()
+                    .as_global_scope()
+                    .is_cross_origin_isolated() ==
+                    cross_origin_isolated
         })
         .map(|document| DomRoot::from_ref(document.window()))
 }

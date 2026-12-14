@@ -213,6 +213,67 @@ pub struct SessionHistoryTraversalRequest {
     pub direction: TraversalDirection,
     /// The [`HistoryTraversalSource`] of this [`HistoryTraversalRequest`].
     pub source: HistoryTraversalSource,
+    /// Set when this traversal was requested through the navigation API
+    /// (`navigation.traverseTo()`, `back()` or `forward()`): the session history entry to
+    /// traverse to is then found by its navigation API key when the request is applied,
+    /// and `direction` is ignored.
+    pub navigation_api_target: Option<NavigationApiTraversalTarget>,
+}
+
+/// The destination of a traversal requested through the navigation API.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NavigationApiTraversalTarget {
+    /// The pipeline of the `Navigation` object that requested the traversal.
+    pub pipeline_id: PipelineId,
+    /// The [navigation API key](https://html.spec.whatwg.org/multipage/#she-navigation-api-key)
+    /// of the session history entry to traverse to.
+    pub key: String,
+}
+
+/// The navigation API's view of one session history entry.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct NavigationApiEntry {
+    /// <https://html.spec.whatwg.org/multipage/#she-navigation-api-key>
+    pub key: String,
+    /// <https://html.spec.whatwg.org/multipage/#she-navigation-api-id>
+    pub id: String,
+    /// <https://html.spec.whatwg.org/multipage/#she-url>
+    pub url: ServoUrl,
+    /// The pipeline of the document of this entry. Two entries are for the same document
+    /// when their pipelines are equal.
+    pub pipeline_id: PipelineId,
+    /// <https://html.spec.whatwg.org/multipage/#she-navigation-api-state>, structured
+    /// serialized. `None` is the serialization of `undefined`.
+    pub state: Option<Vec<u8>>,
+}
+
+impl NavigationApiEntry {
+    /// A new entry with a fresh key and ID and no state.
+    pub fn new(url: ServoUrl, pipeline_id: PipelineId) -> Self {
+        Self {
+            key: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
+            url,
+            pipeline_id,
+            state: None,
+        }
+    }
+
+    /// Give this entry a new ID, as happens when it is replaced.
+    pub fn renew_id(&mut self) {
+        self.id = uuid::Uuid::new_v4().to_string();
+    }
+}
+
+/// The session history entries of a navigable that are exposed to its active document
+/// through the navigation API:
+/// <https://html.spec.whatwg.org/multipage/#getting-session-history-entries-for-the-navigation-api>
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct NavigationApiEntries {
+    /// The contiguous same-origin entries around the current entry, oldest first.
+    pub entries: Vec<NavigationApiEntry>,
+    /// The index of the current entry in `entries`.
+    pub current_index: usize,
 }
 
 impl SessionHistoryTraversalRequest {
@@ -228,6 +289,7 @@ impl SessionHistoryTraversalRequest {
             webview_id,
             direction,
             source,
+            navigation_api_target: None,
         }
     }
 }

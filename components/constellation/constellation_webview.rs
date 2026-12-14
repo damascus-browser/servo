@@ -69,6 +69,11 @@ pub(crate) struct ConstellationWebView {
     /// `Pipeline`s in a traversal become active or their load fails for some other reason.
     pub ongoing_history_traversal_request: Option<OngoingHistoryTraversalRequest>,
 
+    /// A session history traversal that has not been applied yet, because the document of
+    /// the given pipeline is firing the navigation API's cancelable `navigate` event for it.
+    pub history_traversal_awaiting_navigate_event:
+        Option<(SessionHistoryTraversalRequest, PipelineId)>,
+
     /// Pending viewport changes for browsing contexts that are not
     /// yet known to the constellation.
     pending_viewport_details: HashMap<BrowsingContextId, ViewportDetails>,
@@ -124,6 +129,7 @@ impl ConstellationWebView {
             session_history: JointSessionHistory::new(),
             session_history_traversal_request_queue: Default::default(),
             ongoing_history_traversal_request: None,
+            history_traversal_awaiting_navigate_event: None,
             pending_viewport_details: Default::default(),
             theme: Theme::Light,
             hidden: false,
@@ -318,6 +324,7 @@ impl ConstellationWebView {
         let top_level_browsing_context_id = BrowsingContextId::from(self.webview_id);
         !self.session_history_traversal_request_queue.is_empty() ||
             self.ongoing_history_traversal_request.is_some() ||
+            self.history_traversal_awaiting_navigate_event.is_some() ||
             top_level_pipeline.is_some_and(|pipeline| !pipeline.load_finished) ||
             self.pending_changes
                 .iter()

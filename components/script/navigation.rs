@@ -37,14 +37,23 @@ use servo_constellation_traits::{
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use url::Position;
 
+use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
+use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::root::DomRoot;
 use crate::dom::document::AbortReason;
 use crate::dom::element::Element;
+use crate::dom::event::Event;
+use crate::dom::formdata::FormData;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::node::node::NodeTraits;
 use crate::dom::window::Window;
+use crate::dom::window::navigation::{
+    NavigateEventOutcome, Navigation, NavigationApiMethodTracker,
+};
+use crate::dom::window::navigationdestination::NavigationDestinationState;
 use crate::dom::windowproxy::WindowProxy;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::messaging::MainThreadScriptMsg;
@@ -320,28 +329,130 @@ pub(crate) fn determine_the_origin(
     MutableOrigin::new(url.origin())
 }
 
+/// <https://html.spec.whatwg.org/multipage/#user-navigation-involvement>
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum UserNavigationInvolvement {
+    /// The navigation was initiated by the user via browser UI mechanisms.
+    BrowserUI,
+    /// The navigation was initiated by the user via the activation behavior of an element.
+    Activation,
+    /// The navigation was not initiated by the user.
+    #[default]
+    None,
+}
+
+impl UserNavigationInvolvement {
+    /// <https://html.spec.whatwg.org/multipage/#event-uni>
+    pub(crate) fn for_event(event: &Event) -> Self {
+        // Step 1. Assert: this algorithm is being called as part of an activation behavior
+        // definition.
+        // Step 3. If event's isTrusted attribute is initialized to true, then return
+        // "activation".
+        if event.IsTrusted() {
+            return UserNavigationInvolvement::Activation;
+        }
+        // Step 4. Return "none".
+        UserNavigationInvolvement::None
+    }
+}
+
+/// The arguments of <https://html.spec.whatwg.org/multipage/#navigate> that only matter to
+/// the `navigate` event of the [navigation API].
+///
+/// [navigation API]: https://html.spec.whatwg.org/multipage/#navigation-api
+#[derive(Default)]
+pub(crate) struct NavigateEventDetails<'a> {
+    /// <https://html.spec.whatwg.org/multipage/#user-navigation-involvement>
+    pub(crate) user_involvement: UserNavigationInvolvement,
+    /// The element that is responsible for this navigation, if any.
+    pub(crate) source_element: Option<&'a Element>,
+    /// The entry list of the form whose submission is this navigation, when it is
+    /// submitted with the POST method.
+    pub(crate) form_data: Option<&'a FormData>,
+    /// The navigation API state that `navigation.navigate()` or `navigation.reload()` was
+    /// given. `Some(None)` is the serialization of `undefined`.
+    pub(crate) navigation_api_state: Option<Option<Vec<u8>>>,
+    /// The tracker for the promises that `navigation.navigate()` or `navigation.reload()`
+    /// returned.
+    pub(crate) api_method_tracker: Option<Rc<NavigationApiMethodTracker>>,
+}
+
+/// Whether the [navigation API](https://html.spec.whatwg.org/multipage/#navigation-api) of
+/// `window` is told about a navigation that `load_data` describes. A window whose
+/// `Navigation` object was never created has nobody listening.
+fn navigation_api_for_navigate_event(
+    window: &Window,
+    load_data: &LoadData,
+    details: &NavigateEventDetails,
+) -> Option<DomRoot<Navigation>> {
+    let navigation = window.navigation_if_created()?;
+    // Navigations that the embedder starts are "browser UI" ones, and so are reloads that
+    // it asks for.
+    if details.user_involvement == UserNavigationInvolvement::BrowserUI {
+        return None;
+    }
+    // navigable's active document's origin is same origin-domain with sourceDocument's
+    // origin.
+    let LoadOrigin::Script(initiator_origin) = &load_data.load_origin else {
+        return None;
+    };
+    if !initiator_origin.same_origin_domain(&window.Document().origin().snapshot()) {
+        return None;
+    }
+    Some(navigation)
+}
+
 /// <https://html.spec.whatwg.org/multipage/#navigate-fragid>
 fn navigate_to_fragment(
     cx: &mut JSContext,
     window: &Window,
     url: &ServoUrl,
     history_handling: NavigationHistoryBehavior,
+    load_data: &LoadData,
+    details: NavigateEventDetails,
 ) {
     let doc = window.Document();
+    let navigation_type = if history_handling == NavigationHistoryBehavior::Replace {
+        NavigationType::Replace
+    } else {
+        NavigationType::Push
+    };
     // Step 1. Let navigation be navigable's active window's navigation API.
-    // TODO
-    // Step 2. Let destinationNavigationAPIState be navigable's active session history entry's navigation API state.
-    // TODO
-    // Step 3. If navigationAPIState is not null, then set destinationNavigationAPIState to navigationAPIState.
-    // TODO
+    if let Some(navigation) = navigation_api_for_navigate_event(window, load_data, &details) {
+        // Step 2. Let destinationNavigationAPIState be navigable's active session history
+        // entry's navigation API state.
+        // Step 3. If navigationAPIState is not null, then set
+        // destinationNavigationAPIState to navigationAPIState.
+        let destination_navigation_api_state = match details.navigation_api_state.clone() {
+            Some(navigation_api_state) => navigation_api_state,
+            None => navigation.current_entry_state(cx),
+        };
 
-    // Step 4. Let continue be the result of firing a push/replace/reload navigate event
-    // at navigation with navigationType set to historyHandling, isSameDocument set to true,
-    // userInvolvement set to userInvolvement, sourceElement set to sourceElement,
-    // destinationURL set to url, and navigationAPIState set to destinationNavigationAPIState.
-    // TODO
-    // Step 5. If continue is false, then return.
-    // TODO
+        // Step 4. Let continue be the result of firing a push/replace/reload navigate event
+        // at navigation with navigationType set to historyHandling, isSameDocument set to true,
+        // userInvolvement set to userInvolvement, sourceElement set to sourceElement,
+        // destinationURL set to url, and navigationAPIState set to destinationNavigationAPIState.
+        let outcome = navigation.fire_a_push_replace_reload_navigate_event(
+            cx,
+            navigation_type,
+            url.clone(),
+            true,
+            details.user_involvement,
+            details.source_element,
+            None,
+            NavigationDestinationState::NavigationApiState(destination_navigation_api_state),
+            None,
+            details.api_method_tracker,
+        );
+        // Step 5. If continue is false, then return.
+        if outcome != NavigateEventOutcome::Continue {
+            return;
+        }
+        // The listeners of the event may have navigated this document elsewhere.
+        if !doc.is_fully_active() {
+            return;
+        }
+    }
 
     // Step 6. Let historyEntry be a new session history entry, with
     // Step 7. Let entryToReplace be navigable's active session history entry if historyHandling is "replace", otherwise null.
@@ -359,6 +470,13 @@ fn navigate_to_fragment(
     doc.set_url(url.clone());
     // Step 14. Update document for history step application given navigable's active document,
     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
+    // <https://html.spec.whatwg.org/multipage/#update-document-for-history-step-application>
+    // Step 6.4.1. Update the navigation API entries for a same-document navigation given
+    // navigation, entry, and navigationType. A fragment navigation copies the navigation
+    // API state of the entry that it leaves, unless `navigation.navigate()` set another.
+    if let Some(navigation) = window.navigation_if_created() {
+        navigation.update_entries_for_same_document_navigation(cx, navigation_type);
+    }
     doc.update_document_for_history_step_application(&old_url, url);
     // Step 15. Scroll to the fragment given navigable's active document.
     let Some(fragment) = url.fragment() else {
@@ -377,7 +495,27 @@ pub(crate) fn navigate(
     window: &Window,
     history_handling: NavigationHistoryBehavior,
     force_reload: bool,
+    load_data: LoadData,
+) {
+    navigate_with_details(
+        cx,
+        window,
+        history_handling,
+        force_reload,
+        load_data,
+        NavigateEventDetails::default(),
+    );
+}
+
+/// <https://html.spec.whatwg.org/multipage/#navigate>, along with the arguments that the
+/// [navigation API](https://html.spec.whatwg.org/multipage/#navigation-api) is told about.
+pub(crate) fn navigate_with_details(
+    cx: &mut JSContext,
+    window: &Window,
+    history_handling: NavigationHistoryBehavior,
+    force_reload: bool,
     mut load_data: LoadData,
+    details: NavigateEventDetails,
 ) {
     let document = window.Document();
 
@@ -455,10 +593,88 @@ pub(crate) fn navigate(
     {
         // Step 14.1. Navigate to a fragment given navigable, url, historyHandling,
         // userInvolvement, sourceElement, navigationAPIState, and navigationId.
-        navigate_to_fragment(cx, window, &load_data.url, history_handling);
+        navigate_to_fragment(
+            cx,
+            window,
+            &load_data.url,
+            history_handling,
+            &load_data,
+            details,
+        );
         // Step 14.2. Return.
         return;
     }
+
+    // Step 21. If all of the following are true:
+    // > userInvolvement is not "browser UI";
+    // > navigable's active document's origin is same origin-domain with sourceDocument's origin;
+    // > navigable's active document's is initial about:blank is false; and
+    // > url's scheme is a fetch scheme,
+    //
+    // This is done before navigable starts to delay the load event of its container, since
+    // a navigation that is canceled or intercepted here does not load anything.
+    if !document.is_initial_about_blank() &&
+        matches!(
+            load_data.url.scheme(),
+            "about" | "blob" | "data" | "file" | "http" | "https"
+        ) &&
+        let Some(navigation) = navigation_api_for_navigate_event(window, &load_data, &details)
+    {
+        // Step 21.1. Let navigation be navigable's active window's navigation API.
+        // Step 21.2. Let entryListForFiring be formDataEntryList if documentResource is a
+        // POST resource; otherwise, null.
+        // Step 21.3. Let navigationAPIStateForFiring be navigationAPIState if
+        // navigationAPIState is not null; otherwise, StructuredSerializeForStorage(undefined).
+        //
+        // <https://html.spec.whatwg.org/multipage/#reload> fires the event for a reload,
+        // with the navigation API state of the active session history entry unless
+        // `navigation.reload()` gave another.
+        let (navigation_type, navigation_api_state) = if force_reload {
+            let navigation_api_state = match details.navigation_api_state.clone() {
+                Some(navigation_api_state) => navigation_api_state,
+                None => navigation.current_entry_state(cx),
+            };
+            (NavigationType::Reload, navigation_api_state)
+        } else {
+            let navigation_type = if history_handling == NavigationHistoryBehavior::Replace {
+                NavigationType::Replace
+            } else {
+                NavigationType::Push
+            };
+            (
+                navigation_type,
+                details.navigation_api_state.clone().unwrap_or(None),
+            )
+        };
+        // Step 21.4. Let continue be the result of firing a push/replace/reload navigate
+        // event at navigation with navigationType set to historyHandling, isSameDocument
+        // set to false, userInvolvement set to userInvolvement, sourceElement set to
+        // sourceElement, formDataEntryList set to entryListForFiring, destinationURL set
+        // to url, and navigationAPIState set to navigationAPIStateForFiring.
+        let outcome = navigation.fire_a_push_replace_reload_navigate_event(
+            cx,
+            navigation_type,
+            load_data.url.clone(),
+            false,
+            details.user_involvement,
+            details.source_element,
+            details.form_data,
+            NavigationDestinationState::NavigationApiState(navigation_api_state),
+            None,
+            details.api_method_tracker.clone(),
+        );
+        // Step 21.5. If continue is false, then return.
+        if outcome != NavigateEventOutcome::Continue {
+            return;
+        }
+        // The listeners of the event may have navigated this document elsewhere.
+        if !document.is_fully_active() {
+            return;
+        }
+    }
+    // The session history entry of the new document starts with the navigation API state
+    // that `navigation.navigate()` or `navigation.reload()` was given.
+    load_data.navigation_api_state = details.navigation_api_state;
 
     // Step 15. If navigable's parent is non-null, then set navigable's is delaying load events to true.
     let window_proxy = window.window_proxy();

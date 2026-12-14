@@ -20,7 +20,7 @@ use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::node::NodeTraits;
 use crate::dom::types::Element;
 use crate::dom::window::windowproxy::WindowOpenType;
-use crate::navigation::navigate;
+use crate::navigation::{NavigateEventDetails, UserNavigationInvolvement, navigate_with_details};
 
 bitflags::bitflags! {
     /// Describes the different relations that can be specified on elements using the `rel`
@@ -386,6 +386,7 @@ pub(crate) fn follow_hyperlink(
     subject: &Element,
     relations: LinkRelations,
     hyperlink_suffix: Option<String>,
+    user_involvement: UserNavigationInvolvement,
 ) {
     // Step 1: If subject cannot navigate, then return.
     if subject.cannot_navigate() {
@@ -494,7 +495,18 @@ pub(crate) fn follow_hyperlink(
             document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
         debug!("following hyperlink to {}", load_data.url);
-        navigate(cx, target_window, history_handling, false, load_data);
+        navigate_with_details(
+            cx,
+            target_window,
+            history_handling,
+            false,
+            load_data,
+            NavigateEventDetails {
+                user_involvement,
+                source_element: Some(subject),
+                ..Default::default()
+            },
+        );
     };
 }
 

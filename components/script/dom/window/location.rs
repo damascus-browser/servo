@@ -22,7 +22,9 @@ use crate::dom::domstringlist::DOMStringList;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::urlhelper::UrlHelper;
 use crate::dom::window::Window;
-use crate::navigation::navigate;
+use crate::navigation::{
+    NavigateEventDetails, UserNavigationInvolvement, navigate, navigate_with_details,
+};
 
 #[derive(PartialEq)]
 pub(crate) enum NavigationType {
@@ -205,7 +207,23 @@ impl Location {
             source_document.has_trustworthy_ancestor_origin(),
             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
-        navigate(cx, window, history_handling, reload_triggered, load_data);
+        navigate_with_details(
+            cx,
+            window,
+            history_handling,
+            reload_triggered,
+            load_data,
+            NavigateEventDetails {
+                // A reload that the embedder asks for is a "browser UI" navigation.
+                user_involvement: match navigation_type {
+                    NavigationType::ReloadByConstellation => UserNavigationInvolvement::BrowserUI,
+                    NavigationType::Normal | NavigationType::ReloadByScript => {
+                        UserNavigationInvolvement::None
+                    },
+                },
+                ..Default::default()
+            },
+        );
     }
 
     /// Get if this `Location`'s [relevant `Document`][1] is non-null.

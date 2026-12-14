@@ -200,6 +200,7 @@ use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::layout_image::fetch_image_for_layout;
+use crate::dom::window::navigation::Navigation;
 use crate::dom::window::screen::Screen;
 use crate::dom::window::scrolling_box::{ScrollingBox, ScrollingBoxSource};
 use crate::dom::window::useractivation::UserActivationTimestamp;
@@ -330,6 +331,8 @@ pub(crate) struct Window {
     #[no_trace]
     navigation_start: Cell<CrossProcessInstant>,
     screen: MutNullableDom<Screen>,
+    /// <https://html.spec.whatwg.org/multipage/#window-navigation-api>
+    navigation: MutNullableDom<Navigation>,
     session_storage: MutNullableDom<Storage>,
     local_storage: MutNullableDom<Storage>,
     /// <https://cookiestore.spec.whatwg.org/#globals>
@@ -971,6 +974,11 @@ impl Window {
         // TODO: This should also send a `AbortLoadUrl` message (in case the navigation already
         // started at the constellation).
         self.set_ongoing_navigation();
+        // <https://html.spec.whatwg.org/multipage/#set-the-ongoing-navigation>
+        // Step 2. Inform the navigation API about aborting navigation given navigable.
+        if let Some(navigation) = self.navigation_if_created() {
+            navigation.inform_about_aborting_navigation(cx);
+        }
 
         // 3. Abort a document and its descendants given document.
         document.abort_a_document_and_its_descendants(cx, AbortReason::StopLoading);
@@ -1505,6 +1513,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                 None
             },
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-navigation>
+    fn Navigation(&self, cx: &mut JSContext) -> DomRoot<Navigation> {
+        self.navigation.or_init(|| Navigation::new(cx, self))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-stop>
@@ -4022,6 +4035,13 @@ impl Window {
             .unwrap();
     }
 
+    /// The [navigation API](https://html.spec.whatwg.org/multipage/#window-navigation-api)
+    /// of this window, if script has used it. A window whose `Navigation` object was never
+    /// created has no listeners for its events, so there is nothing to do for it.
+    pub(crate) fn navigation_if_created(&self) -> Option<DomRoot<Navigation>> {
+        self.navigation.get()
+    }
+
     pub(crate) fn send_to_constellation(&self, msg: ScriptToConstellationMessage) {
         self.as_global_scope()
             .script_to_constellation_chan()
@@ -4424,6 +4444,7 @@ impl Window {
             performance: Default::default(),
             navigation_start: Cell::new(navigation_start),
             screen: Default::default(),
+            navigation: Default::default(),
             session_storage: Default::default(),
             local_storage: Default::default(),
             cookie_store: Default::default(),

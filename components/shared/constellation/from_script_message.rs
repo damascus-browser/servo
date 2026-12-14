@@ -14,7 +14,8 @@ use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg};
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{
     AnimationState, FocusSequenceNumber, JSValue, JavaScriptEvaluationError,
-    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails, WakeLockType,
+    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, TraversalId, ViewportDetails,
+    WakeLockType,
 };
 use encoding_rs::Encoding;
 use euclid::default::Size2D as UntypedSize2D;
@@ -50,8 +51,8 @@ use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
-    LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
-    SharedWorkerConnect, WindowSizeType,
+    LogEntry, MessagePortMsg, NavigationApiEntries, PortMessageTask, PortTransferInfo,
+    SessionHistoryTraversalRequest, SharedWorkerConnect, WindowSizeType,
 };
 
 pub type ScriptToConstellationSender =
@@ -152,6 +153,12 @@ pub struct LoadData {
     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
     pub history_navigation: bool,
+    /// The [navigation API state] that the session history entry of the new document
+    /// starts with, when the navigation API asked for one: the outer `Option` is whether
+    /// it did, and the inner one is `None` for the serialization of `undefined`.
+    ///
+    /// [navigation API state]: https://html.spec.whatwg.org/multipage/#she-navigation-api-state
+    pub navigation_api_state: Option<Option<Vec<u8>>>,
     /// The result of evaluating a javascript scheme url.
     pub js_eval_result: Option<String>,
     /// The referrer.
@@ -213,6 +220,7 @@ impl LoadData {
             data: None,
             reload_navigation: false,
             history_navigation: false,
+            navigation_api_state: None,
             js_eval_result: None,
             referrer,
             referrer_policy,
@@ -827,6 +835,16 @@ pub enum ScriptToConstellationMessage {
     ReplaceHistoryState(HistoryStateId, ServoUrl),
     /// Gets the length of the joint session history from the constellation.
     JointSessionHistoryLength(GenericSender<u32>),
+    /// Gets the session history entries that the navigation API exposes to the document of
+    /// this pipeline. The reply is `None` when this pipeline is not the active document of
+    /// its browsing context.
+    GetNavigationApiEntries(GenericSender<Option<NavigationApiEntries>>),
+    /// Set the navigation API state of the current session history entry of this pipeline.
+    SetNavigationApiState(Option<Vec<u8>>),
+    /// The outcome of the cancelable `navigate` event of a traversal that the constellation
+    /// announced with `ScriptThreadMessage::FireTraverseNavigateEvent`: whether the
+    /// traversal may proceed.
+    TraverseNavigateEventResult(TraversalId, bool),
     /// Notification that this iframe should be removed.
     /// Returns a list of pipelines which were closed.
     RemoveIFrame(BrowsingContextId, GenericSender<Vec<PipelineId>>),

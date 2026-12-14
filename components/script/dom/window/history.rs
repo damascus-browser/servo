@@ -16,13 +16,14 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::generic_channel::GenericSend;
 use servo_base::id::HistoryStateId;
 use servo_constellation_traits::{
-    HistoryTraversalSource, ScriptToConstellationMessage, SessionHistoryTraversalRequest,
-    StructuredSerializedData, TraversalDirection,
+    HistoryTraversalSource, NavigationHistoryBehavior, ScriptToConstellationMessage,
+    SessionHistoryTraversalRequest, StructuredSerializedData, TraversalDirection,
 };
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::codegen::Bindings::HistoryBinding::HistoryMethods;
 use crate::dom::bindings::codegen::Bindings::LocationBinding::Location_Binding::LocationMethods;
+use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
@@ -35,6 +36,9 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::popstateevent::PopStateEvent;
 use crate::dom::window::Window;
+use crate::dom::window::navigation::NavigateEventOutcome;
+use crate::dom::window::navigationdestination::NavigationDestinationState;
+use crate::navigation::UserNavigationInvolvement;
 
 enum PushOrReplace {
     Push,
@@ -150,9 +154,17 @@ impl History {
             },
         }
 
+        // <https://html.spec.whatwg.org/multipage/#update-document-for-history-step-application>
+        // Step 6.4.1. Update the navigation API entries for a same-document navigation
+        // given navigation, entry, and "traverse".
+        if let Some(navigation) = self.window.navigation_if_created() {
+            navigation.update_entries_for_same_document_navigation(cx, NavigationType::Traverse);
+        }
+
         // TODO: Queue events on DOM Manipulation task source if non-blocking flag is set.
-        // Step 16.1
-        if state_changed {
+        // Step 16.1. A traversal between the entries of fragment navigations fires
+        // `popstate` too, although these share their state.
+        if state_changed || hash_changed {
             PopStateEvent::dispatch_jsval(
                 cx,
                 self.window.upcast::<EventTarget>(),
@@ -236,74 +248,165 @@ impl History {
             None => document.url(),
         };
 
-        // Step 8
-        let state_id = match push_or_replace {
-            PushOrReplace::Push => {
-                let state_id = HistoryStateId::new();
-                self.state_id.set(Some(state_id));
-                let msg = ScriptToConstellationMessage::PushHistoryState(state_id, new_url.clone());
-                let _ = self
-                    .window
-                    .as_global_scope()
-                    .script_to_constellation_chan()
-                    .send(msg);
-                state_id
-            },
-            PushOrReplace::Replace => {
-                let state_id = match self.state_id.get() {
-                    Some(state_id) => state_id,
-                    None => {
-                        let state_id = HistoryStateId::new();
-                        self.state_id.set(Some(state_id));
-                        state_id
-                    },
-                };
-                let msg =
-                    ScriptToConstellationMessage::ReplaceHistoryState(state_id, new_url.clone());
-                let _ = self
-                    .window
-                    .as_global_scope()
-                    .script_to_constellation_chan()
-                    .send(msg);
-                state_id
-            },
+        let history_handling = match push_or_replace {
+            PushOrReplace::Push => NavigationHistoryBehavior::Push,
+            PushOrReplace::Replace => NavigationHistoryBehavior::Replace,
         };
 
-        let _ = self.window.as_global_scope().resource_threads().send(
-            CoreResourceMsg::SetHistoryState(state_id, serialized_data.serialized.clone()),
-        );
-
-        // TODO: Step 9 Update current entry to represent a GET request
-        // https://github.com/servo/servo/issues/19156
-
-        // Step 10
-        document.set_url(new_url);
-
-        // Step 11
-        rooted!(&in(cx) let mut state = UndefinedValue());
-        if structuredclone::read(
-            cx,
-            self.window.as_global_scope(),
-            serialized_data,
-            state.handle_mut(),
-        )
-        .is_err()
-        {
-            warn!("Error reading structuredclone data");
+        // Step 8. Let navigation be history's relevant global object's navigation API.
+        // Step 9. Let continue be the result of firing a push/replace/reload navigate event
+        // at navigation with navigationType set to historyHandling, isSameDocument set to
+        // true, destinationURL set to newURL, and classicHistoryAPIState set to
+        // serializedData.
+        // Step 10. If continue is false, then return.
+        if let Some(navigation) = self.window.navigation_if_created() {
+            let outcome = navigation.fire_a_push_replace_reload_navigate_event(
+                cx,
+                match push_or_replace {
+                    PushOrReplace::Push => NavigationType::Push,
+                    PushOrReplace::Replace => NavigationType::Replace,
+                },
+                new_url.clone(),
+                true,
+                UserNavigationInvolvement::None,
+                None,
+                None,
+                NavigationDestinationState::Null,
+                // The event keeps the whole serialization, for when it is intercepted.
+                Some(postcard::to_allocvec(&serialized_data).map_err(|_| {
+                    Error::DataClone(Some("History state cannot be stored".into()))
+                })?),
+                None,
+            );
+            // An intercepted navigation has run the URL and history update steps already.
+            if outcome != NavigateEventOutcome::Continue {
+                return Ok(());
+            }
         }
 
-        // Step 12
-        self.state.set(state.get());
-
-        // TODO: Step 13 Update Document's latest entry to current entry
-        // https://github.com/servo/servo/issues/19158
+        // Step 11. Run the URL and history update steps given document and newURL, with
+        // serializedData set to serializedData and historyHandling set to historyHandling.
+        self.url_and_history_update_steps(cx, new_url, Some(serialized_data), history_handling);
 
         Ok(())
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#url-and-history-update-steps>
+    pub(crate) fn url_and_history_update_steps(
+        &self,
+        cx: &mut JSContext,
+        new_url: ServoUrl,
+        serialized_data: Option<StructuredSerializedData>,
+        history_handling: NavigationHistoryBehavior,
+    ) {
+        let document = self.window.Document();
+
+        // TODO: Step 4. If document's is initial about:blank is true, then set
+        // historyHandling to "replace".
+        let is_push = history_handling == NavigationHistoryBehavior::Push;
+
+        // Step 3. Let newEntry be a new session history entry, whose classic history API
+        // state is serializedData if it is not null; otherwise activeEntry's classic
+        // history API state.
+        let serialized_data_for_new_entry = match serialized_data.as_ref() {
+            Some(serialized_data) => Some(serialized_data.serialized.clone()),
+            // A new entry gets its own copy of the state of the active entry, because the
+            // state of an entry is dropped along with the entry.
+            None if is_push => self.state_id.get().and_then(|state_id| {
+                let (sender, receiver) =
+                    generic_channel::channel(self.global().time_profiler_chan().clone())?;
+                self.window
+                    .as_global_scope()
+                    .resource_threads()
+                    .send(CoreResourceMsg::GetHistoryState(state_id, sender))
+                    .ok()?;
+                receiver.recv().ok()?
+            }),
+            // The entry that replaces the active one keeps the state that is stored for it.
+            None => None,
+        };
+
+        // Steps 5-7 and 11. Set navigable's active session history entry to newEntry.
+        let state_id = if is_push {
+            let state_id = HistoryStateId::new();
+            self.state_id.set(Some(state_id));
+            let msg = ScriptToConstellationMessage::PushHistoryState(state_id, new_url.clone());
+            let _ = self
+                .window
+                .as_global_scope()
+                .script_to_constellation_chan()
+                .send(msg);
+            state_id
+        } else {
+            let state_id = match self.state_id.get() {
+                Some(state_id) => state_id,
+                None => {
+                    let state_id = HistoryStateId::new();
+                    self.state_id.set(Some(state_id));
+                    state_id
+                },
+            };
+            let msg = ScriptToConstellationMessage::ReplaceHistoryState(state_id, new_url.clone());
+            let _ = self
+                .window
+                .as_global_scope()
+                .script_to_constellation_chan()
+                .send(msg);
+            state_id
+        };
+
+        if let Some(serialized_data) = serialized_data_for_new_entry {
+            let _ = self
+                .window
+                .as_global_scope()
+                .resource_threads()
+                .send(CoreResourceMsg::SetHistoryState(state_id, serialized_data));
+        }
+
+        // TODO: Update current entry to represent a GET request
+        // https://github.com/servo/servo/issues/19156
+
+        // Step 8. If serializedData is not null, then restore the history object state
+        // given document and newEntry.
+        if let Some(serialized_data) = serialized_data {
+            rooted!(&in(cx) let mut state = UndefinedValue());
+            if structuredclone::read(
+                cx,
+                self.window.as_global_scope(),
+                serialized_data,
+                state.handle_mut(),
+            )
+            .is_err()
+            {
+                warn!("Error reading structuredclone data");
+            }
+            self.state.set(state.get());
+        }
+
+        // Step 9. Set the URL given document to newURL.
+        document.set_url(new_url);
+
+        // TODO: Step 10 Update Document's latest entry to current entry
+        // https://github.com/servo/servo/issues/19158
+
+        // Step 12. Update the navigation API entries for a same-document navigation given
+        // document's relevant global object's navigation API, newEntry, and
+        // historyHandling.
+        if let Some(navigation) = self.window.navigation_if_created() {
+            navigation.update_entries_for_same_document_navigation(
+                cx,
+                if is_push {
+                    NavigationType::Push
+                } else {
+                    NavigationType::Replace
+                },
+            );
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#can-have-its-url-rewritten>
     /// Step 2-6
-    fn can_have_url_rewritten(document_url: &ServoUrl, target_url: &ServoUrl) -> bool {
+    pub(crate) fn can_have_url_rewritten(document_url: &ServoUrl, target_url: &ServoUrl) -> bool {
         // Step 2. If targetURL and documentURL differ in their scheme, username,
         // password, host, or port components, then return false.
         if target_url.scheme() != document_url.scheme() ||
