@@ -4860,6 +4860,9 @@ class CGMethodPromiseWrapper(CGAbstractExternMethod):
         CGAbstractExternMethod.__init__(self, descriptor, name, "bool", args, templateArgs=["D: DomTypes"])
 
     def definition_body(self) -> CGThing:
+        methodName = self.method.identifier.name
+        if methodName in RUST_KEYWORDS:
+            methodName += "_"
         return CGGeneric(
             fill(
                 """
@@ -4872,7 +4875,7 @@ class CGMethodPromiseWrapper(CGAbstractExternMethod):
             let cx = &mut cx;
             return exception_to_promise(cx, (*args).rval());
             """,
-                methodName=self.method.identifier.name,
+                methodName=methodName,
                 args=", ".join(arg.name for arg in self.args),
             )
         )

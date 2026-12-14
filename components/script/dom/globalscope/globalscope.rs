@@ -131,6 +131,7 @@ use crate::dom::performance::performanceentry::EntryType;
 use crate::dom::promise::RootedPromise;
 use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
 use crate::dom::serviceworker::ServiceWorker;
+use crate::dom::serviceworker::cache::CachedCacheEntry;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
@@ -313,6 +314,9 @@ pub(crate) struct GlobalScope {
     /// and WebAssembly shared-memory threads.
     cross_origin_isolated: Cell<bool>,
 
+    /// Per-global Service Worker `Cache` response store keyed by cache name.
+    cache_entries: DomRefCell<HashMapTracedValues<String, Vec<CachedCacheEntry>, FxBuildHasher>>,
+
     /// Per-global object URL registry for `URL.createObjectURL(mediaSource)`.
     media_source_urls: DomRefCell<
         HashMapTracedValues<String, Dom<crate::dom::media::mediasource::MediaSource>, FxBuildHasher>,
@@ -483,6 +487,7 @@ impl GlobalScope {
             console_count_map: Default::default(),
             inherited_secure_context,
             cross_origin_isolated: Cell::new(false),
+            cache_entries: DomRefCell::new(HashMapTracedValues::new_fx()),
             media_source_urls: DomRefCell::new(HashMapTracedValues::new_fx()),
             unminify_javascript,
             byte_length_queuing_strategy_size_function: OnceCell::new(),
@@ -3025,6 +3030,18 @@ impl GlobalScope {
 
     pub(crate) fn set_cross_origin_isolated(&self, isolated: bool) {
         self.cross_origin_isolated.set(isolated);
+    }
+
+    pub(crate) fn cache_entries_mut(
+        &self,
+    ) -> RefMut<'_, HashMapTracedValues<String, Vec<CachedCacheEntry>, FxBuildHasher>> {
+        self.cache_entries.borrow_mut()
+    }
+
+    pub(crate) fn cache_entries(
+        &self,
+    ) -> script_bindings::cell::Ref<'_, HashMapTracedValues<String, Vec<CachedCacheEntry>, FxBuildHasher>> {
+        self.cache_entries.borrow()
     }
 
     pub(crate) fn register_media_source_url(
