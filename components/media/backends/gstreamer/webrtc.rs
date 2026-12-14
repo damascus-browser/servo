@@ -145,9 +145,8 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
     }
 
     fn add_stream(&mut self, stream_id: &MediaStreamId) -> WebRtcResult {
-        let stream =
-            get_stream(stream_id).expect("Media streams registry does not contain such ID");
-        let mut stream = stream.lock().unwrap();
+        let stream = get_stream(stream_id).ok_or("The media stream has no source")?;
+        let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
         let stream = stream
             .as_mut_any()
             .downcast_mut::<GStreamerMediaStream>()
@@ -471,7 +470,7 @@ impl GStreamerWebRtcController {
                 }
                 self.request_pad_counter = idx + 1;
             }
-            stream.attach_to_pipeline(&self.pipeline);
+            stream.attach_to_pipeline(&self.pipeline)?;
             let element = stream.encoded().map_err(|_| {
                 WebRtcError::Backend(String::from("Failed to attach encoding adapters to stream"))
             })?;
@@ -486,7 +485,7 @@ impl GStreamerWebRtcController {
             src.link(&sink)?;
             self.streams.push(*stream_id);
         } else if request_new_pads {
-            stream.attach_to_pipeline(&self.pipeline);
+            stream.attach_to_pipeline(&self.pipeline)?;
             let element = stream.encoded().map_err(|_| {
                 WebRtcError::Backend(String::from("Failed to attach encoding adapters to stream"))
             })?;
@@ -511,14 +510,20 @@ impl GStreamerWebRtcController {
     fn flush_pending_streams(&mut self, request_new_pads: bool) -> WebRtcResult {
         let pending_streams = std::mem::take(&mut self.pending_streams);
         for stream_id in pending_streams {
-            let stream =
-                get_stream(&stream_id).expect("Media streams registry does not contain such ID");
-            let mut stream = stream.lock().unwrap();
+            // The source of a stream may have gone away while it was pending.
+            let Some(stream) = get_stream(&stream_id) else {
+                continue;
+            };
+            let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
             let stream = stream
                 .as_mut_any()
                 .downcast_mut::<GStreamerMediaStream>()
                 .ok_or("Does not currently support non-gstreamer streams")?;
-            self.link_stream(&stream_id, stream, request_new_pads)?;
+            // A stream which cannot be sent (for example because it is already in use
+            // by another consumer) must not prevent the negotiation of the others.
+            if let Err(error) = self.link_stream(&stream_id, stream, request_new_pads) {
+                log::warn!("Could not add a media stream to the peer connection: {error:?}");
+            }
         }
         Ok(())
     }

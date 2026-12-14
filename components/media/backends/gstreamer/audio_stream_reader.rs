@@ -22,12 +22,12 @@ pub struct GStreamerAudioStreamReader {
 impl GStreamerAudioStreamReader {
     pub fn new(stream: MediaStreamId, sample_rate: f32) -> Result<Self, String> {
         let (tx, rx) = channel();
-        let stream = get_stream(&stream).unwrap();
-        let mut stream = stream.lock().unwrap();
+        let stream = get_stream(&stream).ok_or("The media stream has no source")?;
+        let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
         let g_stream = stream
             .as_mut_any()
             .downcast_mut::<GStreamerMediaStream>()
-            .unwrap();
+            .ok_or("Not a GStreamer media stream")?;
         let element = g_stream.src_element();
         let pipeline = g_stream.pipeline_or_new();
         drop(stream);

@@ -35,6 +35,11 @@ pub struct GStreamerMediaStream {
     type_: MediaStreamType,
     elements: Vec<gstreamer::Element>,
     pipeline: Option<gstreamer::Pipeline>,
+    /// Whether `pipeline` was created by [`GStreamerMediaStream::pipeline_or_new`] for
+    /// this stream alone, as opposed to being the pipeline of a consumer.
+    owns_pipeline: bool,
+    /// Called each time a new consumer has been linked to the stream.
+    consumer_attached: Option<Box<dyn Fn() + Send>>,
 }
 
 impl MediaStream for GStreamerMediaStream {
@@ -62,6 +67,8 @@ impl GStreamerMediaStream {
             type_,
             elements,
             pipeline: None,
+            owns_pipeline: false,
+            consumer_attached: None,
         }
     }
 
@@ -91,15 +98,22 @@ impl GStreamerMediaStream {
         self.elements.last().unwrap().clone()
     }
 
-    pub fn attach_to_pipeline(&mut self, pipeline: &gstreamer::Pipeline) {
-        assert!(self.pipeline.is_none());
+    /// Moves the elements of this stream into `pipeline`. This fails if the stream
+    /// already lives in a pipeline: its elements can only be in one at a time.
+    pub fn attach_to_pipeline(&mut self, pipeline: &gstreamer::Pipeline) -> Result<(), BoolError> {
+        if self.pipeline.is_some() {
+            return Err(glib::bool_error!(
+                "The media stream is already in use by another consumer"
+            ));
+        }
         let elements: Vec<_> = self.elements.iter().collect();
-        pipeline.add_many(&elements[..]).unwrap();
-        gstreamer::Element::link_many(&elements[..]).unwrap();
+        pipeline.add_many(&elements[..])?;
+        gstreamer::Element::link_many(&elements[..])?;
         for element in elements {
-            element.sync_state_with_parent().unwrap();
+            element.sync_state_with_parent()?;
         }
         self.pipeline = Some(pipeline.clone());
+        Ok(())
     }
 
     /// Whether this stream is currently owned by a consumer pipeline.
@@ -114,6 +128,7 @@ impl GStreamerMediaStream {
         let Some(pipeline) = self.pipeline.take() else {
             return;
         };
+        self.owns_pipeline = false;
         for element in self.elements.iter().rev() {
             let _ = element.set_state(gstreamer::State::Null);
         }
@@ -122,6 +137,37 @@ impl GStreamerMediaStream {
         }
         // Removing an element from a bin unlinks all of its pads, which is what
         // `attach_to_pipeline` expects: it links the elements of the stream again.
+    }
+
+    /// Shuts the stream down if it runs in a pipeline of its own which no consumer is
+    /// linked to anymore, so that an idle stream does not keep its source running.
+    pub fn release_pipeline_if_unused(&mut self) {
+        if !self.owns_pipeline {
+            return;
+        }
+        let in_use = self
+            .src_element()
+            .src_pads()
+            .iter()
+            .any(|pad| pad.is_linked());
+        if !in_use {
+            self.detach_from_pipeline();
+        }
+    }
+
+    /// Registers a callback run each time a new consumer has been linked to the stream
+    /// (see [`Self::notify_consumer_attached`]).
+    pub fn set_consumer_attached_callback(&mut self, callback: Box<dyn Fn() + Send>) {
+        self.consumer_attached = Some(callback);
+    }
+
+    /// To be called by a consumer which linked itself to a stream that may already be
+    /// running, so that sources which only produce data when their content changes can
+    /// provide their current content to it.
+    pub fn notify_consumer_attached(&self) {
+        if let Some(ref callback) = self.consumer_attached {
+            callback();
+        }
     }
 
     pub fn pipeline_or_new(&mut self) -> gstreamer::Pipeline {
@@ -134,10 +180,22 @@ impl GStreamerMediaStream {
                 pipeline.set_start_time(gstreamer::ClockTime::NONE);
                 pipeline.set_base_time(*BACKEND_BASE_TIME);
                 pipeline.use_clock(Some(&clock));
-                self.attach_to_pipeline(&pipeline);
+                match self.attach_to_pipeline(&pipeline) {
+                    Ok(()) => self.owns_pipeline = true,
+                    Err(error) => log::warn!("Could not start a media stream: {error}"),
+                }
                 pipeline
             },
         }
+    }
+
+    /// The last element of a stream: each consumer links to a pad of its own, so that
+    /// a stream can feed several consumers (a player, a recorder, ...) at once.
+    fn consumer_tee() -> gstreamer::Element {
+        gstreamer::ElementFactory::make("tee")
+            .property("allow-not-linked", true)
+            .build()
+            .unwrap()
     }
 
     pub fn create_video() -> MediaStreamId {
@@ -164,13 +222,13 @@ impl GStreamerMediaStream {
             MediaStreamType::Video => {
                 let vp8enc = gstreamer::ElementFactory::make("vp8enc")
                     .property("deadline", 1i64)
-                    .property("error-resilient", "default")
+                    .property_from_str("error-resilient", "default")
                     .property("cpu-used", -16i32)
                     .property("lag-in-frames", 0i32)
                     .build()?;
 
                 let rtpvp8pay = gstreamer::ElementFactory::make("rtpvp8pay")
-                    .property("picture-id-mode", "15-bit")
+                    .property_from_str("picture-id-mode", "15-bit")
                     .property("mtu", 1200u32)
                     .build()?;
                 let queue2 = gstreamer::ElementFactory::make("queue").build()?;
@@ -207,7 +265,7 @@ impl GStreamerMediaStream {
 
         register_stream(Arc::new(Mutex::new(GStreamerMediaStream::new(
             MediaStreamType::Video,
-            vec![source, videoconvert, queue],
+            vec![source, videoconvert, queue, Self::consumer_tee()],
         ))))
     }
 
@@ -233,7 +291,7 @@ impl GStreamerMediaStream {
 
         register_stream(Arc::new(Mutex::new(GStreamerMediaStream::new(
             MediaStreamType::Audio,
-            vec![source, queue, audioconvert, audioresample, queue2],
+            vec![source, queue, audioconvert, audioresample, queue2, Self::consumer_tee()],
         ))))
     }
 

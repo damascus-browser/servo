@@ -382,8 +382,10 @@ impl PlayerInner {
             return Err(PlayerError::SetStreamFailed);
         };
 
-        let stream = get_stream(stream).expect("Media streams registry does not contain such ID");
-        let mut stream = stream.lock().unwrap();
+        let Some(stream) = get_stream(stream) else {
+            return Err(PlayerError::SetStreamFailed);
+        };
+        let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
         let Some(stream) = stream.as_mut_any().downcast_mut::<GStreamerMediaStream>() else {
             return Err(PlayerError::SetStreamFailed);
         };

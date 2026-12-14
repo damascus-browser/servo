@@ -41,7 +41,10 @@ pub fn register_stream(stream: Arc<Mutex<dyn MediaStream>>) -> MediaStreamId {
 }
 
 pub fn unregister_stream(stream: &MediaStreamId) {
-    MEDIA_STREAMS_REGISTRY.lock().unwrap().remove(stream);
+    // The stream is dropped after the registry lock is released: dropping a stream
+    // may unregister it again.
+    let stream = MEDIA_STREAMS_REGISTRY.lock().unwrap().remove(stream);
+    drop(stream);
 }
 
 pub fn get_stream(stream: &MediaStreamId) -> Option<Arc<Mutex<dyn MediaStream>>> {
