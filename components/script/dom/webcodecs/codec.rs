@@ -31,6 +31,7 @@ use servo_media::codec::{
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::VideoDecoderBinding::CodecState;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::error::{Error, ErrorResult, create_dom_exception};
 use crate::dom::bindings::refcounted::Trusted;
@@ -194,14 +195,22 @@ impl LiveCodec {
     }
 }
 
+/// A codec that can be reclaimed: see [`reclaim_codec_for`].
+#[derive(Clone, Copy)]
+struct Reclaimable {
+    /// Whether the document of the codec is not fully active.
+    in_suspended_document: bool,
+    /// When the codec was active last.
+    last_active: Instant,
+}
+
 /// A codec interface, as the events of its implementation and the other codecs of the thread
 /// get to it. It does not keep the interface alive.
 trait LiveHost {
     fn handle_event(&self, cx: &mut JSContext, epoch: u64, event: CodecEvent);
 
-    /// When the codec was active last, if it is an inactive codec.
-    /// <https://w3c.github.io/webcodecs/#inactive-codec>
-    fn inactive_since(&self, now: Instant) -> Option<Instant>;
+    /// Whether the codec can be reclaimed, and how it compares to others that can.
+    fn reclaimable(&self, now: Instant) -> Option<Reclaimable>;
 
     /// <https://w3c.github.io/webcodecs/#reclaim-a-codec>
     fn reclaim(&self);
@@ -221,12 +230,19 @@ impl<T: CodecHost + WeakReferenceable + 'static> LiveHost for WeakRef<T> {
         }
     }
 
-    fn inactive_since(&self, now: Instant) -> Option<Instant> {
+    fn reclaimable(&self, now: Instant) -> Option<Reclaimable> {
         let host = self.root()?;
         let core = host.core();
-        // A codec with unfinished work is active, however long that work takes.
-        (!core.has_unfinished_work() && core.quiet_for(now) >= INACTIVE_AFTER)
-            .then_some(core.last_active.get())
+        // The timers and the events of a codec wait while its document is not fully active:
+        // neither its quiet time nor its unfinished work gets anywhere. Otherwise a codec
+        // with unfinished work is active, however long that work takes.
+        let in_suspended_document = is_suspended(&host.global());
+        (in_suspended_document ||
+            (!core.has_unfinished_work() && core.quiet_for(now) >= INACTIVE_AFTER))
+            .then_some(Reclaimable {
+                in_suspended_document,
+                last_active: core.last_active.get(),
+            })
     }
 
     fn reclaim(&self) {
@@ -235,13 +251,17 @@ impl<T: CodecHost + WeakReferenceable + 'static> LiveHost for WeakRef<T> {
         };
         let core = host.core();
         // The system resources are released right away, for the codec that needs them.
-        // Nothing that the implementation still reports is of interest.
+        // Nothing that the implementation still reports is of interest, and the work that
+        // is left is not going to be done. Pending flushes are rejected by the close
+        // algorithm.
         let codec = core.codec.borrow_mut().take();
         drop(codec);
         core.epoch.set(core.epoch.get() + 1);
         core.in_flight.borrow_mut().clear();
+        core.control_messages.borrow_mut().clear();
         // "To reclaim a codec, a User Agent MUST run the appropriate close algorithm with a
-        // QuotaExceededError."
+        // QuotaExceededError." If the document is not fully active, the task waits until it
+        // is again, so that a page that is restored learns what happened to its codec.
         queue_close(
             &*host,
             Error::QuotaExceeded {
@@ -330,28 +350,38 @@ impl LiveCodecs {
             return None;
         }
         let now = Instant::now();
-        self.by_global
-            .iter()
-            .filter(|(global, _)| **global != key)
-            .filter_map(|(_, codecs)| {
-                let in_use = codecs.iter().filter(|codec| codec.is_in_use()).count();
-                if in_use <= of_global {
-                    return None;
+        let mut best: Option<(bool, usize, Instant, &Rc<dyn LiveHost>)> = None;
+        for (_, codecs) in self.by_global.iter().filter(|(global, _)| **global != key) {
+            let in_use = codecs.iter().filter(|codec| codec.is_in_use()).count();
+            for codec in codecs.iter().filter(|codec| codec.is_in_use()) {
+                let Some(host) = self.hosts.get(&codec.host) else {
+                    continue;
+                };
+                let Some(Reclaimable {
+                    in_suspended_document,
+                    last_active,
+                }) = host.reclaimable(now)
+                else {
+                    continue;
+                };
+                if !in_suspended_document && in_use <= of_global {
+                    continue;
                 }
-                // The codec of this global that has been inactive for longest.
-                codecs
-                    .iter()
-                    .filter(|codec| codec.is_in_use())
-                    .filter_map(|codec| {
-                        let host = self.hosts.get(&codec.host)?;
-                        Some((host.inactive_since(now)?, host))
-                    })
-                    .min_by_key(|(since, _)| *since)
-                    .map(|(since, host)| (in_use, since, host))
-            })
-            // Of the global that has most codecs.
-            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
-            .map(|(_, _, host)| host.clone())
+                // Codecs of suspended documents come first, then those of the global that
+                // has most codecs, and then the one that was last active longest ago.
+                let is_better = best.is_none_or(|(suspended, count, since, _)| {
+                    (
+                        in_suspended_document,
+                        in_use,
+                        std::cmp::Reverse(last_active),
+                    ) > (suspended, count, std::cmp::Reverse(since))
+                });
+                if is_better {
+                    best = Some((in_suspended_document, in_use, last_active, host));
+                }
+            }
+        }
+        best.map(|(_, _, _, host)| host.clone())
     }
 }
 
@@ -376,6 +406,18 @@ fn is_torn_down(global: &GlobalScope) -> bool {
     }
 }
 
+/// Whether `global` is the window of a document that is not fully active, such as one that
+/// was navigated away from and is kept in the session history. Its timers and tasks wait
+/// until it is fully active again.
+///
+/// A worker does not know this of the documents that own it, and it keeps running. But it
+/// has a thread, and so a limit, of its own, and no other global's codecs to make way for.
+fn is_suspended(global: &GlobalScope) -> bool {
+    global
+        .downcast::<Window>()
+        .is_some_and(|window| !window.Document().is_fully_active())
+}
+
 /// Releases the codec implementations of the codecs of `global`, which makes them stop
 /// their threads and pipelines and let go of their interfaces, without waiting for that.
 /// This is done when the global goes away: codecs with unfinished work would otherwise stay
@@ -397,8 +439,10 @@ pub(crate) fn release_codecs_of_global(global: &GlobalScope) {
 ///
 /// <https://w3c.github.io/webcodecs/#resource-reclamation>: "When resources are constrained,
 /// a User Agent MAY proactively reclaim codecs", but not "a codec that is both active and
-/// in the foreground", and not most active codecs in the background either. Only inactive
-/// codecs are reclaimed here, wherever they are: those without unfinished work that have
+/// in the foreground", and not most active codecs in the background either.
+///
+/// The codecs of documents that are not fully active go first, whatever they were doing:
+/// they can not make progress. After those, only inactive codecs are reclaimed: those without unfinished work that have
 /// been quiet for ten seconds, not counting time in which their thread did not get to
 /// run. The codec is taken from the global that has most of them, and only from one
 /// that has more than the global that is asking, so that globals with many idle codecs make
@@ -747,7 +791,8 @@ fn ensure_codec<T: CodecHost + 'static>(cx: &mut JSContext, host: &T) -> Result<
         if collected {
             LIVE_CODECS.with_borrow_mut(|live| live.futile_collection = Some(now));
         }
-        if reclaim_codec_for(key) {
+        // A document that is not fully active itself does not take codecs from others.
+        if !is_suspended(&global) && reclaim_codec_for(key) {
             continue;
         }
         return Err(Error::QuotaExceeded {
