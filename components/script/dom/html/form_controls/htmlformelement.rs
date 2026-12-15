@@ -24,7 +24,7 @@ use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::DomObject;
-use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
+use servo_constellation_traits::{LoadData, NavigationHistoryBehavior};
 use style::attr::AttrValue;
 use style::str::split_html_space_chars;
 use stylo_atoms::Atom;
@@ -88,7 +88,10 @@ use crate::dom::types::{DocumentFragment, HTMLIFrameElement};
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::fetch::body::Extractable;
-use crate::navigation::{NavigateEventDetails, UserNavigationInvolvement, navigate_with_details};
+use crate::navigation::{
+    NavigateEventDetails, UserNavigationInvolvement, allowed_by_sandboxing_to_navigate,
+    load_data_for_navigation, navigate_with_details,
+};
 
 /// <https://html.spec.whatwg.org/multipage/#the-form-element>
 #[dom_struct]
@@ -999,22 +1002,12 @@ impl HTMLFormElement {
         };
 
         let target_window = target_document.window();
-        let mut load_data = LoadData::new(
-            LoadOrigin::Script(doc.origin().snapshot()),
-            action_components,
-            target_document.about_base_url(),
-            Some(doc.pipeline_id()),
-            target_window.as_global_scope().get_referrer(),
-            target_document.get_referrer_policy(),
-            Some(target_window.as_global_scope().is_secure_context()),
-            Some(target_document.insecure_requests_policy()),
-            target_window
-                .as_global_scope()
-                .upgrade_insecure_navigations_set()
-                .clone(),
-            target_document.has_trustworthy_ancestor_origin(),
-            target_document.creation_sandboxing_flag_set_considering_parent_iframe(),
-        );
+        // The planned navigation below changes the target before it navigates it, so nothing is
+        // planned if the sandbox of this document does not allow the navigation.
+        if !allowed_by_sandboxing_to_navigate(&doc, &chosen) {
+            return;
+        }
+        let mut load_data = load_data_for_navigation(&doc, target_window, action_components);
 
         // Step 26. Select the appropriate row in the table below based on scheme as given by the first cell of each row.
         // Then, select the appropriate cell on that row based on method as given in the first cell of each column.
@@ -1291,8 +1284,11 @@ impl HTMLFormElement {
                 .form_data
                 .as_ref()
                 .map(|form_data| form_data.root());
-            navigate_with_details(
+            // Forms are submitted without exceptionsEnabled.
+            let form = form.root();
+            let _ = navigate_with_details(
                 cx,
+                &form.owner_document(),
                 &window.root(),
                 history_handling,
                 false,
@@ -1303,7 +1299,7 @@ impl HTMLFormElement {
                     form_data: form_data.as_deref(),
                     ..Default::default()
                 },
-            )
+            );
         });
 
         // 5. Set the form's planned navigation to the just-queued task.

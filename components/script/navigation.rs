@@ -41,9 +41,10 @@ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
 use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::document::AbortReason;
+use crate::dom::document::{AbortReason, Document};
 use crate::dom::element::Element;
 use crate::dom::event::Event;
 use crate::dom::formdata::FormData;
@@ -494,61 +495,212 @@ fn navigate_to_fragment(
     // TODO
 }
 
+/// The [`LoadData`] for navigating `target` to `url` using `source_document`, which is what
+/// the [source snapshot params] and the first steps of [navigate] say.
+///
+/// Who asks for the navigation and who is navigated can be documents of different origins.
+/// What identifies the initiator, and what a document inherits from it, is taken from
+/// `source_document`. What depends on where the new document is going to be is taken from
+/// `target`. What depends on the `iframe` that `target` is in at the time of the navigation
+/// is filled in by [`navigate_with_details`], and so is the user activation.
+///
+/// [source snapshot params]: https://html.spec.whatwg.org/multipage/#source-snapshot-params
+/// [navigate]: https://html.spec.whatwg.org/multipage/#navigate
+pub(crate) fn load_data_for_navigation(
+    source_document: &Document,
+    target: &Window,
+    url: ServoUrl,
+) -> LoadData {
+    let source_global = source_document.window().as_global_scope();
+    let target_global = target.as_global_scope();
+    let target_document = target.Document();
+
+    // > If url matches about:blank or is about:srcdoc, then: [..] Set documentState's about
+    // > base URL to initiatorBaseURLSnapshot.
+    let about_base_url = (url.matches_about_blank() || url.matches_about_srcdoc())
+        .then(|| source_document.base_url());
+
+    let inherited_secure_context = if !target.is_top_level() {
+        // Whether the container of the target is in a secure context.
+        target_global.inherited_secure_context()
+    } else if matches!(url.scheme(), "about" | "blob") {
+        // The URL says nothing about this, and the new document can have the origin of the
+        // source.
+        Some(source_global.is_secure_context())
+    } else {
+        // Any other top-level document does not inherit this.
+        None
+    };
+
+    // The requests of a nested document are upgraded when its container says so, whoever
+    // navigates it.
+    let insecure_requests_policy =
+        if !target.is_top_level() && target_document.inherits_upgrade_of_insecure_requests() {
+            InsecureRequestsPolicy::Upgrade
+        } else {
+            source_document.insecure_requests_policy()
+        };
+
+    let mut load_data = LoadData::new(
+        LoadOrigin::Script(source_document.origin().snapshot()),
+        url,
+        about_base_url,
+        Some(source_document.pipeline_id()),
+        source_global.get_referrer(),
+        source_document.get_referrer_policy(),
+        inherited_secure_context,
+        Some(insecure_requests_policy),
+        source_global.upgrade_insecure_navigations_set().clone(),
+        target_document.has_trustworthy_ancestor_origin(),
+        // This is filled in when the navigation starts.
+        SandboxingFlagSet::empty(),
+    );
+    load_data.policy_container = Some(source_global.policy_container());
+    load_data
+}
+
+/// <https://html.spec.whatwg.org/multipage/#allowed-to-navigate>
+///
+/// The source is the node navigable of `source_document`. Its source snapshot params are
+/// taken now: the active sandboxing flag set of the document, which does not change when the
+/// `sandbox` attribute of its `iframe` does, and the transient activation of its window.
+///
+/// A navigable can only be handed over to external software, which the sandboxed custom
+/// protocols navigation browsing context flag is about, by embedders: no navigation in the
+/// engine leads to that.
+pub(crate) fn allowed_by_sandboxing_to_navigate(
+    source_document: &Document,
+    target: &WindowProxy,
+) -> bool {
+    let is_ancestor = |ancestor: &WindowProxy, descendant: &WindowProxy| {
+        std::iter::successors(descendant.parent(), |proxy| proxy.parent())
+            .any(|proxy| proxy.browsing_context_id() == ancestor.browsing_context_id())
+    };
+    let source = source_document.window().window_proxy();
+    let source = &*source;
+    let sandboxing_flags = source_document.active_sandboxing_flag_set();
+
+    // Step 1. If source is target, then return true.
+    if source.browsing_context_id() == target.browsing_context_id() {
+        return true;
+    }
+
+    // Step 2. If source is an ancestor of target, then return true.
+    if is_ancestor(source, target) {
+        return true;
+    }
+
+    // Step 3. If target is a top-level traversable and is an ancestor of source:
+    let target_is_top_level = target.parent().is_none();
+    if target_is_top_level && is_ancestor(target, source) {
+        // Step 3.1. If sourceSnapshotParams's has transient activation is true, and
+        // sourceSnapshotParams's sandboxing flags's sandboxed top-level navigation with user
+        // activation browsing context flag is set, then return false.
+        // Step 3.2. If sourceSnapshotParams's has transient activation is false, and
+        // sourceSnapshotParams's sandboxing flags's sandboxed top-level navigation without
+        // user activation browsing context flag is set, then return false.
+        // Step 3.3. Return true.
+        let flag = if source_document.window().has_transient_activation() {
+            SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITH_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
+        } else {
+            SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITHOUT_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
+        };
+        return !sandboxing_flags.contains(flag);
+    }
+
+    // Step 4. If target is a top-level traversable and source is the one permitted sandboxed
+    // navigator of target, then return true.
+    if target_is_top_level &&
+        target.one_permitted_sandboxed_navigator() == Some(source.browsing_context_id())
+    {
+        return true;
+    }
+
+    // Step 5. If sourceSnapshotParams's sandboxing flags's sandboxed navigation browsing
+    // context flag is set, then return false.
+    // Step 6. Return true.
+    !sandboxing_flags.contains(SandboxingFlagSet::SANDBOXED_NAVIGATION_BROWSING_CONTEXT_FLAG)
+}
+
 /// <https://html.spec.whatwg.org/multipage/#navigate>
+///
+/// See [`navigate_with_details`] for the arguments and the errors.
 pub(crate) fn navigate(
     cx: &mut JSContext,
+    source_document: &Document,
     window: &Window,
     history_handling: NavigationHistoryBehavior,
     force_reload: bool,
     load_data: LoadData,
-) {
+) -> Fallible<()> {
     navigate_with_details(
         cx,
+        source_document,
         window,
         history_handling,
         force_reload,
         load_data,
         NavigateEventDetails::default(),
-    );
+    )
 }
 
 /// <https://html.spec.whatwg.org/multipage/#navigate>, along with the arguments that the
 /// [navigation API](https://html.spec.whatwg.org/multipage/#navigation-api) is told about.
+///
+/// `window` is the active window of the navigable, and `source_document` is the document that
+/// asks for the navigation, for which [`load_data_for_navigation`] made `load_data`.
+///
+/// All navigations that documents ask for come through here, other than those of an `iframe`
+/// by its own attributes. If the sandbox of `source_document` does not allow this one, nothing
+/// happens and the result is a "SecurityError". Callers that the specification lets navigate
+/// with exceptionsEnabled set to true throw it, and the others ignore it.
 pub(crate) fn navigate_with_details(
     cx: &mut JSContext,
+    source_document: &Document,
     window: &Window,
     history_handling: NavigationHistoryBehavior,
     force_reload: bool,
     mut load_data: LoadData,
     details: NavigateEventDetails,
-) {
+) -> Fallible<()> {
     let document = window.Document();
 
     // <https://html.spec.whatwg.org/multipage/#process-a-navigate-fetch>
     if force_reload {
         // Step 7. If entry's document state's reload pending is true, then set request's reload-navigation flag.
         load_data.reload_navigation = true;
+        // The document state of the entry stays the same, and so does its about base URL.
+        load_data.about_base_url = document.about_base_url();
     }
 
     // Step 2. Let sourceSnapshotParams be the result of snapshotting source snapshot params given sourceDocument.
     // TODO: Fully implement 'sourceSnaphotParams'. For now, we only store the parameters that we
     // care about directly in 'LoadData'.
-    load_data.has_transient_activation = window.has_transient_activation();
+    load_data.has_transient_activation = source_document.window().has_transient_activation();
+
+    let pipeline_id = window.pipeline_id();
+    let window_proxy = window.window_proxy();
+
+    // Step 5. [..] If sourceDocument's node navigable is not allowed by sandboxing to navigate
+    // navigable given sourceSnapshotParams:
+    if !allowed_by_sandboxing_to_navigate(source_document, &window_proxy) {
+        // Step 5.1. If exceptionsEnabled is true, then throw a "SecurityError" DOMException.
+        // Step 5.2. Return.
+        return Err(Error::Security(Some(
+            "The sandbox of the document does not allow it to navigate this window".into(),
+        )));
+    }
+
+    window_proxy.note_navigation_by_document();
 
     // Step 3. Let initiatorOriginSnapshot be sourceDocument's origin.
     let initiator_origin_snapshot = &load_data.load_origin;
 
-    // TODO: Important re security. See https://github.com/servo/servo/issues/23373
-    // Step 5. check that the source browsing-context is "allowed to navigate" this window.
-
-    // Step 4 and 5
-    let pipeline_id = window.pipeline_id();
-    let window_proxy = window.window_proxy();
     if let Some(active) = window_proxy.currently_active() &&
         pipeline_id == active &&
         document.is_prompting_or_unloading()
     {
-        return;
+        return Ok(());
     }
 
     // Step 12. If historyHandling is "auto", then:
@@ -607,7 +759,7 @@ pub(crate) fn navigate_with_details(
             details,
         );
         // Step 14.2. Return.
-        return;
+        return Ok(());
     }
 
     // Step 21. If all of the following are true:
@@ -670,11 +822,11 @@ pub(crate) fn navigate_with_details(
         );
         // Step 21.5. If continue is false, then return.
         if outcome != NavigateEventOutcome::Continue {
-            return;
+            return Ok(());
         }
         // The listeners of the event may have navigated this document elsewhere.
         if !document.is_fully_active() {
-            return;
+            return Ok(());
         }
     }
     // The session history entry of the new document starts with the navigation API state
@@ -690,6 +842,7 @@ pub(crate) fn navigate_with_details(
     // Step 16. Let targetSnapshotParams be the result of snapshotting target
     // snapshot params given navigable.
     let target_snapshot_params = snapshot_target_snapshot_params(&window_proxy);
+    load_data.creation_sandboxing_flag_set = target_snapshot_params.sandboxing_flags;
 
     // Step 17. Invoke WebDriver BiDi navigation started with navigable
     // and a new WebDriver BiDi navigation status whose id is navigationId,
@@ -713,7 +866,7 @@ pub(crate) fn navigate_with_details(
         };
         let Some(initiator_window) = ScriptThread::find_window(initiator_pipeline_id) else {
             warn!("Can't find global for navigation initiator");
-            return;
+            return Ok(());
         };
 
         let target_window = Trusted::new(window);
@@ -745,7 +898,7 @@ pub(crate) fn navigate_with_details(
             .navigation_and_traversal_task_source()
             .queue(task);
         // Step 20.2. Return.
-        return;
+        return Ok(());
     }
 
     // Step 23. If sourceDocument is navigable's container document, then reserve deferred
@@ -769,7 +922,7 @@ pub(crate) fn navigate_with_details(
         // status is "canceled", and url is url.
         // TODO
         // Step 24.2.2. Abort these steps.
-        return;
+        return Ok(());
     }
 
     // Step 24.4. Queue a global task on the navigation and traversal task source given
@@ -792,6 +945,7 @@ pub(crate) fn navigate_with_details(
         history_handling,
         target_snapshot_params,
     ));
+    Ok(())
 }
 
 pub(crate) enum CreatorSandboxProvider<'a> {

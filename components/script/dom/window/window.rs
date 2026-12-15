@@ -58,7 +58,7 @@ use net_traits::image_cache::{
     ImageCache, ImageCacheResponseCallback, ImageCacheResponseMessage, ImageLoadListener,
     ImageResponse, PendingImageId, PendingImageResponse, RasterizationCompleteResponse,
 };
-use net_traits::request::{Origin, Referrer, RequestClient, UpgradeInsecureNavigations};
+use net_traits::request::{Origin, RequestClient, UpgradeInsecureNavigations};
 use net_traits::{ResourceFetchTiming, ResourceThreads};
 use num_traits::ToPrimitive;
 use paint_api::display_list::scroll_range_for_scrolling_area_and_scrollport;
@@ -92,8 +92,8 @@ use servo_bluetooth_traits::BluetoothRequest;
 use servo_canvas_traits::webgl::WebGLChan;
 use servo_config::pref;
 use servo_constellation_traits::{
-    LoadData, LoadOrigin, ScreenshotReadinessResponse, ScriptToConstellationMessage,
-    ScriptToConstellationSender, StructuredSerializedData, WindowSizeType,
+    ScreenshotReadinessResponse, ScriptToConstellationMessage, ScriptToConstellationSender,
+    StructuredSerializedData, WindowSizeType,
 };
 use servo_geometry::DeviceIndependentIntRect;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
@@ -3739,38 +3739,6 @@ impl Window {
         let realm = unsafe { GetObjectRealmOrNull(self.reflector().get_jsobject().get()) };
         let new_principals = ServoJSPrincipals::new::<crate::DomTypeHolder>(&document.origin());
         unsafe { SetRealmPrincipals(realm, new_principals.as_raw()) };
-    }
-
-    pub(crate) fn load_data_for_document(
-        &self,
-        url: ServoUrl,
-        pipeline_id: PipelineId,
-    ) -> LoadData {
-        let source_document = self.Document();
-        let secure_context = if self.is_top_level() {
-            None
-        } else {
-            Some(self.IsSecureContext())
-        };
-
-        let upgrade_insecure_navigations_set = self
-            .as_global_scope()
-            .upgrade_insecure_navigations_set()
-            .clone();
-
-        LoadData::new(
-            LoadOrigin::Script(self.origin().snapshot()),
-            url,
-            source_document.about_base_url(),
-            Some(pipeline_id),
-            Referrer::ReferrerUrl(source_document.url()),
-            source_document.get_referrer_policy(),
-            secure_context,
-            Some(source_document.insecure_requests_policy()),
-            upgrade_insecure_navigations_set,
-            source_document.has_trustworthy_ancestor_origin(),
-            source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
-        )
     }
 
     /// Handle a potential change to the [`ViewportDetails`] of this [`Window`],

@@ -65,7 +65,10 @@ use crate::dom::window::navigationhistoryentry::{
     NavigationHistoryEntry, serialize_navigation_api_state,
 };
 use crate::dom::window::navigationtransition::NavigationTransition;
-use crate::navigation::{NavigateEventDetails, UserNavigationInvolvement, navigate_with_details};
+use crate::navigation::{
+    NavigateEventDetails, UserNavigationInvolvement, load_data_for_navigation,
+    navigate_with_details,
+};
 use crate::realms::enter_auto_realm;
 
 /// <https://html.spec.whatwg.org/multipage/#navigation-api-method-tracker>
@@ -1505,11 +1508,11 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
             NavigationHistoryBehavior::Push => HistoryHandlingBehavior::Push,
             NavigationHistoryBehavior::Replace => HistoryHandlingBehavior::Replace,
         };
-        let load_data = self
-            .window
-            .load_data_for_document(url_record, self.window.pipeline_id());
-        navigate_with_details(
+        let load_data = load_data_for_navigation(&document, &self.window, url_record);
+        // A document is always allowed to navigate its own navigable.
+        let _ = navigate_with_details(
             cx,
+            &document,
             &self.window,
             history_handling,
             false,
@@ -1575,11 +1578,11 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
         );
         // Step 9. Reload document's node navigable with navigationAPIState set to
         // serializedState and apiMethodTracker set to apiMethodTracker.
-        let load_data = self
-            .window
-            .load_data_for_document(document.url(), self.window.pipeline_id());
-        navigate_with_details(
+        let load_data = load_data_for_navigation(&document, &self.window, document.url());
+        // A document is always allowed to navigate its own navigable.
+        let _ = navigate_with_details(
             cx,
+            &document,
             &self.window,
             HistoryHandlingBehavior::Replace,
             true,

@@ -238,7 +238,7 @@ use crate::event_loop::timers::{OneshotTimerCallback, OneshotTimers};
 use crate::fetch::fetch::DeferredFetchRecordInvokeState;
 use crate::fetch::network_listener::FetchResponseListener;
 use crate::mime::{APPLICATION, CHARSET};
-use crate::navigation::navigate;
+use crate::navigation::{load_data_for_navigation, navigate};
 use crate::runtime::script_runtime::compute_size;
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
 use crate::tasks::task_manager::TaskManager;
@@ -347,9 +347,12 @@ impl RefreshRedirectDue {
         {
             return;
         }
-        let load_data = window.load_data_for_document(self.url, window.pipeline_id());
-        navigate(
+        let document = window.Document();
+        let load_data = load_data_for_navigation(&document, window, self.url);
+        // A document is always allowed to navigate its own navigable.
+        let _ = navigate(
             cx,
+            &document,
             window,
             NavigationHistoryBehavior::Replace,
             false,
@@ -4851,6 +4854,15 @@ impl Document {
         self.inherited_insecure_requests_policy
             .get()
             .unwrap_or(InsecureRequestsPolicy::DoNotUpgrade)
+    }
+
+    /// Whether the container of this document, or the document that it was created by, says
+    /// that insecure requests are upgraded.
+    pub(crate) fn inherits_upgrade_of_insecure_requests(&self) -> bool {
+        matches!(
+            self.inherited_insecure_requests_policy.get(),
+            Some(InsecureRequestsPolicy::Upgrade)
+        )
     }
 
     /// Get the [`Document`]'s [`DocumentEventHandler`].

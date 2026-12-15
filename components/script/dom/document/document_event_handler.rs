@@ -3504,9 +3504,18 @@ impl DocumentEventHandler {
 
         let target_window = target_document.window();
         let target = Trusted::new(target_window);
+        let source = Trusted::new(&*self.window.Document());
         let load_data = LoadData::new_for_new_unrelated_webview(url);
         let task = task!(open_link_in_new_webview: move |cx| {
-            navigate(cx, &target.root(), NavigationHistoryBehavior::Replace, false, load_data);
+            // This document made the browsing context, so it is allowed to navigate it.
+            let _ = navigate(
+                cx,
+                &source.root(),
+                &target.root(),
+                NavigationHistoryBehavior::Replace,
+                false,
+                load_data,
+            );
         });
         target_document
             .owner_global()

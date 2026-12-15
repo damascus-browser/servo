@@ -94,7 +94,7 @@ use crate::dom::node::node::NodeTraits;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
-use crate::navigation::navigate;
+use crate::navigation::{load_data_for_navigation, navigate};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum WindowOpenType {
@@ -150,6 +150,16 @@ pub(crate) struct WindowProxy {
     /// <https://html.spec.whatwg.org/multipage/#is-closing>
     is_closing: Cell<bool>,
 
+    /// <https://html.spec.whatwg.org/multipage/#one-permitted-sandboxed-navigator>
+    #[no_trace]
+    one_permitted_sandboxed_navigator: Cell<Option<BrowsingContextId>>,
+
+    /// Whether a document of this script thread made this top-level browsing context without
+    /// an opener. It is then in a [browsing context group] of its own.
+    ///
+    /// [browsing context group]: https://html.spec.whatwg.org/multipage/#browsing-context-group
+    created_without_opener: Cell<bool>,
+
     /// If the containing `<iframe>` of this [`WindowProxy`] is from a same-origin page,
     /// this will be the [`Element`] of the `<iframe>` element in the realm of the
     /// parent page. Otherwise, it is `None`.
@@ -196,6 +206,8 @@ impl WindowProxy {
             discarded: Cell::new(false),
             disowned: Cell::new(false),
             is_closing: Cell::new(false),
+            one_permitted_sandboxed_navigator: Cell::new(None),
+            created_without_opener: Cell::new(false),
             frame_element: frame_element.map(Dom::from_ref),
             parent: parent.map(Dom::from_ref),
             delaying_load_events_mode: Cell::new(false),
@@ -469,6 +481,19 @@ impl WindowProxy {
         self.is_closing.get()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#one-permitted-sandboxed-navigator>
+    pub(crate) fn one_permitted_sandboxed_navigator(&self) -> Option<BrowsingContextId> {
+        self.one_permitted_sandboxed_navigator.get()
+    }
+
+    /// Called when this browsing context is navigated. The permission to navigate a popup
+    /// that has no opener is only there for the navigation that the popup is made for.
+    pub(crate) fn note_navigation_by_document(&self) {
+        if self.created_without_opener.get() {
+            self.one_permitted_sandboxed_navigator.set(None);
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
     pub(crate) fn opener(&self, cx: &mut CurrentRealm, mut retval: MutableHandleValue) {
         if self.disowned.get() {
@@ -565,19 +590,13 @@ impl WindowProxy {
         // then set noreferrer to the result of parsing tokenizedFeatures["noreferrer"] as a boolean feature.
         let noreferrer = parse_open_feature_boolean(&tokenized_features, "noreferrer");
 
+        // Step 9. Let noopener be the result of getting noopener for window open with sourceDocument,
+        // tokenizedFeatures, and urlRecord.
+        // Step 11. Let referrerPolicy be the empty string.
         // Step 12. If noreferrer is true, then set noopener to true
         // and set referrerPolicy to "no-referrer".
-        let (noopener, referrer_policy) = if noreferrer {
-            (true, ReferrerPolicy::NoReferrer)
-        } else {
-            // Step 9. Let noopener be the result of getting noopener for window open with sourceDocument,
-            // tokenizedFeatures, and urlRecord.
-            // Step 11. Let referrerPolicy be the empty string.
-            (
-                parse_open_feature_boolean(&tokenized_features, "noopener"),
-                ReferrerPolicy::EmptyString,
-            )
-        };
+        // Note: referrerPolicy is applied when targetNavigable is navigated.
+        let noopener = noreferrer || parse_open_feature_boolean(&tokenized_features, "noopener");
         // (TODO) Step 10. Remove tokenizedFeatures["noopener"] and tokenizedFeatures["noreferrer"].
 
         // Step 13. Let targetNavigable and windowType be the result of applying the rules for
@@ -592,10 +611,17 @@ impl WindowProxy {
             None => return Ok(None),
         };
         let target_window = target_document.window();
-        let referrer = if noreferrer {
-            Referrer::NoReferrer
-        } else {
-            target_window.as_global_scope().get_referrer()
+        // Navigating targetNavigable to urlRecord "using sourceDocument, with referrerPolicy set
+        // to referrerPolicy" is the same for new and for existing navigables. If referrerPolicy
+        // is the empty string, the policy of sourceDocument applies.
+        let load_data_for_url = |url_record| {
+            let mut load_data =
+                load_data_for_navigation(&source_document, target_window, url_record);
+            if noreferrer {
+                load_data.referrer = Referrer::NoReferrer;
+                load_data.referrer_policy = ReferrerPolicy::NoReferrer;
+            }
+            load_data
         };
 
         // Step 15. If windowType is either "new and unrestricted" or "new with no opener":
@@ -603,6 +629,11 @@ impl WindowProxy {
             window_type,
             WindowOpenType::NewAndUnrestricted | WindowOpenType::NewWithNoOpener
         ) {
+            // currentNavigable is this navigable and not the one of sourceDocument, which the
+            // specification says. They differ when a script calls the `open()` of another
+            // window. The document that opened the new window is the one that navigates it.
+            chosen.permit_sandboxed_navigator(&source_document);
+
             // Step 15.1. Set targetNavigable's active browsing context's is popup to
             // the result of checking if a popup window is requested, given tokenizedFeatures.
             // TODO
@@ -627,20 +658,17 @@ impl WindowProxy {
 
                 // Step 15.5 Otherwise, navigate targetNavigable to urlRecord using sourceDocument,
                 // with referrerPolicy set to referrerPolicy and exceptionsEnabled set to true.
-                // FIXME: exceptionsEnabled not used.
-                let mut load_data =
-                    target_window.load_data_for_document(url_record, source_document.pipeline_id());
-                load_data.referrer = referrer;
-                load_data.referrer_policy = referrer_policy;
+                let mut load_data = load_data_for_url(url_record);
                 load_data.has_trustworthy_ancestor_origin = has_trustworthy_ancestor_origin;
 
                 navigate(
                     cx,
+                    &source_document,
                     target_window,
                     NavigationHistoryBehavior::Replace,
                     false,
                     load_data,
-                );
+                )?;
             }
         } else {
             // Step 16. Otherwise:
@@ -648,22 +676,21 @@ impl WindowProxy {
             // to urlRecord using sourceDocument, with referrerPolicy set to referrerPolicy
             // and exceptionsEnabled set to true.
             if let Some(url_record) = url_record {
-                let mut load_data =
-                    target_window.load_data_for_document(url_record, target_window.pipeline_id());
-                load_data.referrer = referrer;
-                load_data.referrer_policy = referrer_policy;
                 navigate(
                     cx,
+                    &source_document,
                     target_window,
                     NavigationHistoryBehavior::Push,
                     false,
-                    load_data,
-                );
+                    load_data_for_url(url_record),
+                )?;
             }
         }
 
         // Step 17. If windowType is "new with no opener", then return null.
         if window_type == WindowOpenType::NewWithNoOpener {
+            // This is for `about:blank`, which did not navigate the popup.
+            chosen.note_navigation_by_document();
             return Ok(None);
         }
         // Step 18. If noopener is true and target is not an ASCII case-insensitive match
@@ -820,18 +847,64 @@ impl WindowProxy {
                 &current_document,
                 sandboxing_flag_set,
             )
-
-            // Substep 8.2. If sandboxingFlagSet's sandboxed navigation browsing context flag is set,
-            // then set chosen's active browsing context's one permitted sandboxed navigator
-            // to currentNavigable's active browsing context.
-            // TODO
         };
+
+        // Substep 8.2. If sandboxingFlagSet's sandboxed navigation browsing context flag is set,
+        // then set chosen's active browsing context's one permitted sandboxed navigator
+        // to currentNavigable's active browsing context.
+        //
+        // Two texts of the specification disagree when noopener is true. The rules for choosing
+        // a navigable, here, only do this when it is false. The definition of the sandboxed
+        // navigation browsing context flag, in
+        // <https://html.spec.whatwg.org/multipage/#sandboxing>, says that popups which a
+        // sandboxed document may open "always have one permitted sandboxed navigator". With the
+        // former, links with `target=_blank` in such a document would open empty popups. So it
+        // is set, but for a popup without an opener only until its first navigation.
+        if let Some(chosen) = &chosen {
+            chosen.created_without_opener.set(noopener);
+            chosen.permit_sandboxed_navigator(&current_document);
+        }
 
         // Substep 10. Set chosen's is created by web content to true.
         // TODO
 
         // Step 9. Return chosen and windowType.
         (chosen, window_type)
+    }
+
+    /// The first of the top-level browsing contexts that opened one another and led to this
+    /// one, as far as this script thread knows them.
+    fn first_opener(&self) -> DomRoot<WindowProxy> {
+        let mut first = DomRoot::from_ref(self.top());
+        while let Some(opener) = first
+            .opener
+            .and_then(|opener| self.script_window_proxies.find_window_proxy(opener))
+        {
+            first = DomRoot::from_ref(opener.top());
+        }
+        first
+    }
+
+    /// Whether this browsing context and `other` are in different browsing context groups,
+    /// because one of them comes from a popup that was made without an opener.
+    fn is_known_to_be_in_another_group(&self, other: &WindowProxy) -> bool {
+        let first = self.first_opener();
+        let other_first = other.first_opener();
+        first != other_first &&
+            (first.created_without_opener.get() || other_first.created_without_opener.get())
+    }
+
+    /// Makes the navigable of `document` the [one permitted sandboxed navigator] of this new
+    /// browsing context, if `document` needs that to navigate it.
+    ///
+    /// [one permitted sandboxed navigator]: https://html.spec.whatwg.org/multipage/#one-permitted-sandboxed-navigator
+    fn permit_sandboxed_navigator(&self, document: &Document) {
+        if document.has_active_sandboxing_flag(
+            SandboxingFlagSet::SANDBOXED_NAVIGATION_BROWSING_CONTEXT_FLAG,
+        ) {
+            self.one_permitted_sandboxed_navigator
+                .set(Some(document.window().window_proxy().browsing_context_id()));
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#find-a-navigable-by-target-name>
@@ -879,7 +952,8 @@ impl WindowProxy {
         // Step 6. Let group be currentTopLevelBrowsingContext's group.
         //
         // TODO: Servo doesn't have a concept of the browsing context group in script, so
-        // we just look through all top-level WindowProxy instances.
+        // we look through all top-level WindowProxy instances, other than those that are known
+        // to be in another group.
         let mut top_level_window_proxies = self.script_window_proxies.top_level_window_proxies();
 
         // Step 7. For each topLevelBrowsingContext of group's browsing context set, in an
@@ -896,6 +970,9 @@ impl WindowProxy {
             // Step 7.1. If currentTopLevelBrowsingContext is topLevelBrowsingContext, then
             // continue.
             if &*window_proxy == top {
+                continue;
+            }
+            if self.is_known_to_be_in_another_group(&window_proxy) {
                 continue;
             }
             // Step 7.2. Let documentToSearch be topLevelBrowsingContext's active document.
