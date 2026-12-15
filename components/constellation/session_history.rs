@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cmp::PartialEq;
+use std::cmp::{PartialEq, Reverse};
 use std::fmt;
 
 use embedder_traits::ViewportDetails;
@@ -50,7 +50,8 @@ pub struct JointSessionHistory {
 }
 
 /// Identifies a session history entry in [`JointSessionHistory::navigation_entries`].
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// Handles are given out in order, so that of two entries the older one has the lesser handle.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NavigationEntryHandle(u64);
 
 /// The most session history entries that the navigation API shows to a document: those
@@ -58,9 +59,15 @@ pub struct NavigationEntryHandle(u64);
 /// make every one of its navigations slower than the last.
 pub const MAX_NAVIGATION_API_ENTRIES: usize = 256;
 
-/// The most bytes of navigation API state that are kept for the session history entries of
-/// one browsing context. Past that, the entries farthest from the current one lose theirs.
+/// The most bytes of navigation API state that are kept for the session history entries that
+/// one origin has in one browsing context. Past that, the entries of that origin that are
+/// farthest from the current one lose theirs.
 pub const MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT: usize = 32 * 1024 * 1024;
+
+/// The most bytes of navigation API state that are kept for all session history entries of a
+/// joint session history: those of every origin, in a top-level browsing context and all of
+/// its descendants. Past that, the origin that has the most of it loses some.
+pub const MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY: usize = 64 * 1024 * 1024;
 
 /// A session history entry of a browsing context as seen by the navigation API, together
 /// with how far the joint session history has to be traversed to reach it.
@@ -353,9 +360,15 @@ impl JointSessionHistory {
     /// origin that has entries there, by dropping the state of the entries of that origin
     /// that are farthest from the current one. The budget is per origin, so that a document
     /// can neither push out the state of another origin, nor learn from the fate of its own
-    /// state how much the others keep. Returns how many entries lost their state:
-    /// `getState()` of those returns `undefined` from now on, in every document that has not
-    /// read the state yet.
+    /// state how much the others keep.
+    ///
+    /// After that, the same is done for the whole joint session history, within
+    /// [`MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY`], as described at
+    /// [`Self::limit_total_navigation_api_state`].
+    ///
+    /// Returns how many entries of the origin of the current entry lost their state, which is
+    /// what the document of that entry may be told. `getState()` of those returns
+    /// `undefined` from now on, in every document that has not read the state yet.
     pub fn limit_navigation_api_state(&mut self, browsing_context_id: BrowsingContextId) -> usize {
         let Some((entries, _)) = self.navigation_entries_of_browsing_context(browsing_context_id)
         else {
@@ -400,7 +413,70 @@ impl JointSessionHistory {
                 entry.state = None;
             }
         }
-        to_drop.len()
+        to_drop.extend(self.limit_total_navigation_api_state());
+
+        let entries = &self.navigation_entries;
+        let current_origin = self
+            .current_navigation_entry_handle(browsing_context_id)
+            .and_then(|handle| entries.get(&handle))
+            .map(|entry| &entry.origin);
+        to_drop
+            .iter()
+            .filter(|handle| entries.get(handle).map(|entry| &entry.origin) == current_origin)
+            .count()
+    }
+
+    /// Keep the navigation API state of all session history entries together within
+    /// [`MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY`]. As long as there is too
+    /// much, the origin that has the most loses the state of its oldest entry, so that an
+    /// origin never loses state to one that has more. Entries that are current ones are the
+    /// last of their origin to lose theirs. Returns the entries that lost their state.
+    fn limit_total_navigation_api_state(&mut self) -> Vec<NavigationEntryHandle> {
+        let state_size =
+            |entry: &NavigationApiEntry| entry.state.as_ref().map_or(0, |state| state.len());
+        let mut total: usize = self.navigation_entries.values().map(state_size).sum();
+        if total <= MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY {
+            return Vec::new();
+        }
+
+        // The size of the state of each origin, and its entries with state.
+        let mut by_origin: FxHashMap<
+            ImmutableOrigin,
+            (usize, Vec<(NavigationEntryHandle, usize)>),
+        > = FxHashMap::default();
+        for (handle, entry) in &self.navigation_entries {
+            let size = state_size(entry);
+            if size != 0 {
+                let (origin_total, entries) = by_origin.entry(entry.origin.clone()).or_default();
+                *origin_total += size;
+                entries.push((*handle, size));
+            }
+        }
+        let current: FxHashSet<NavigationEntryHandle> =
+            self.current_navigation_entries.values().copied().collect();
+        for (_, entries) in by_origin.values_mut() {
+            // The entry to take the state of next is the last one.
+            entries.sort_by_key(|(handle, _)| Reverse((current.contains(handle), *handle)));
+        }
+
+        let mut dropped = Vec::new();
+        while total > MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY {
+            let Some((origin_total, entries)) =
+                by_origin.values_mut().max_by_key(|(size, _)| *size)
+            else {
+                break;
+            };
+            let Some((handle, size)) = entries.pop() else {
+                break;
+            };
+            *origin_total -= size;
+            total -= size;
+            if let Some(entry) = self.navigation_entries.get_mut(&handle) {
+                entry.state = None;
+            }
+            dropped.push(handle);
+        }
+        dropped
     }
 
     pub fn history_length(&self) -> usize {
