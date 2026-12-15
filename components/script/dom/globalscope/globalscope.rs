@@ -319,12 +319,11 @@ pub(crate) struct GlobalScope {
     cross_origin_isolated: Cell<bool>,
 
     /// Per-global Service Worker `Cache` response store keyed by cache name.
-    cache_entries: DomRefCell<HashMapTracedValues<String, Vec<CachedCacheEntry>, FxBuildHasher>>,
+    cache_entries: DomRefCell<FxHashMap<String, Vec<CachedCacheEntry>>>,
 
     /// Per-global object URL registry for `URL.createObjectURL(mediaSource)`.
-    media_source_urls: DomRefCell<
-        HashMapTracedValues<String, Dom<crate::dom::media::mediasource::MediaSource>, FxBuildHasher>,
-    >,
+    media_source_urls:
+        DomRefCell<FxHashMap<String, Dom<crate::dom::media::mediasource::MediaSource>>>,
 
     /// Whether or not to unminify all encountered JavaScript source and write the result to disk.
     unminify_javascript: bool,
@@ -494,8 +493,8 @@ impl GlobalScope {
             console_count_map: Default::default(),
             inherited_secure_context,
             cross_origin_isolated: Cell::new(false),
-            cache_entries: DomRefCell::new(HashMapTracedValues::new_fx()),
-            media_source_urls: DomRefCell::new(HashMapTracedValues::new_fx()),
+            cache_entries: DomRefCell::new(FxHashMap::default()),
+            media_source_urls: DomRefCell::new(FxHashMap::default()),
             unminify_javascript,
             byte_length_queuing_strategy_size_function: OnceCell::new(),
             count_queuing_strategy_size_function: OnceCell::new(),
@@ -3058,15 +3057,13 @@ impl GlobalScope {
         self.cross_origin_isolated.set(isolated);
     }
 
-    pub(crate) fn cache_entries_mut(
-        &self,
-    ) -> RefMut<'_, HashMapTracedValues<String, Vec<CachedCacheEntry>, FxBuildHasher>> {
+    pub(crate) fn cache_entries_mut(&self) -> RefMut<'_, FxHashMap<String, Vec<CachedCacheEntry>>> {
         self.cache_entries.borrow_mut()
     }
 
     pub(crate) fn cache_entries(
         &self,
-    ) -> script_bindings::cell::Ref<'_, HashMapTracedValues<String, Vec<CachedCacheEntry>, FxBuildHasher>> {
+    ) -> script_bindings::cell::Ref<'_, FxHashMap<String, Vec<CachedCacheEntry>>> {
         self.cache_entries.borrow()
     }
 

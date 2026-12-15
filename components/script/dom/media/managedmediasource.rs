@@ -19,6 +19,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::media::mediasource::MediaSource;
+use crate::dom::media::sourcebufferlist::SourceBufferList;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -28,9 +29,12 @@ pub(crate) struct ManagedMediaSource {
 }
 
 impl ManagedMediaSource {
-    pub(crate) fn new_inherited(cx: &mut JSContext, global: &GlobalScope) -> Self {
+    pub(crate) fn new_inherited(
+        source_buffers: &SourceBufferList,
+        active_source_buffers: &SourceBufferList,
+    ) -> Self {
         Self {
-            mediasource: MediaSource::new_inherited(cx, global),
+            mediasource: MediaSource::new_inherited(source_buffers, active_source_buffers),
             streaming: Cell::new(false),
         }
     }
@@ -64,8 +68,16 @@ impl ManagedMediaSourceMethods<crate::DomTypeHolder> for ManagedMediaSource {
         proto: Option<HandleObject>,
     ) -> DomRoot<Self> {
         let global = window.upcast::<GlobalScope>();
-        let mms = Rc::new(Self::new_inherited(cx, global));
-        reflect_weak_referenceable_dom_object_with_proto(cx, mms, window, proto)
+        // The lists stay rooted until the new object has its reflector, see
+        // `MediaSource::new_inherited`.
+        let source_buffers = SourceBufferList::new(cx, global);
+        let active_source_buffers = SourceBufferList::new(cx, global);
+        reflect_weak_referenceable_dom_object_with_proto(
+            cx,
+            Rc::new(Self::new_inherited(&source_buffers, &active_source_buffers)),
+            window,
+            proto,
+        )
     }
 
     /// <https://w3c.github.io/media-source/#dom-managedmediasource-streaming>

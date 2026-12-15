@@ -44,13 +44,17 @@ pub(crate) struct MediaSource {
 }
 
 impl MediaSource {
-    pub(crate) fn new_inherited(cx: &mut JSContext, global: &GlobalScope) -> Self {
-        let source_buffers = SourceBufferList::new(cx, global);
-        let active_source_buffers = SourceBufferList::new(cx, global);
+    /// The lists are created by the caller, which keeps them rooted until the new object
+    /// has its reflector: creating a reflector can trigger a collection, and until then
+    /// nothing traces the members of the new object.
+    pub(crate) fn new_inherited(
+        source_buffers: &SourceBufferList,
+        active_source_buffers: &SourceBufferList,
+    ) -> Self {
         Self {
             eventtarget: EventTarget::new_inherited(),
-            source_buffers: Dom::from_ref(&*source_buffers),
-            active_source_buffers: Dom::from_ref(&*active_source_buffers),
+            source_buffers: Dom::from_ref(source_buffers),
+            active_source_buffers: Dom::from_ref(active_source_buffers),
             ready_state: Cell::new(ReadyState::Closed),
             duration: Cell::new(f64::NAN),
             live_seekable_start: Cell::new(None),
@@ -232,8 +236,14 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
         proto: Option<HandleObject>,
     ) -> DomRoot<Self> {
         let global = window.upcast::<GlobalScope>();
-        let ms = Rc::new(Self::new_inherited(cx, global));
-        reflect_weak_referenceable_dom_object_with_proto(cx, ms, window, proto)
+        let source_buffers = SourceBufferList::new(cx, global);
+        let active_source_buffers = SourceBufferList::new(cx, global);
+        reflect_weak_referenceable_dom_object_with_proto(
+            cx,
+            Rc::new(Self::new_inherited(&source_buffers, &active_source_buffers)),
+            window,
+            proto,
+        )
     }
 
     /// <https://w3c.github.io/media-source/#dom-mediasource-sourcebuffers>

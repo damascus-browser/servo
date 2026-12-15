@@ -61,7 +61,7 @@ pub(crate) struct MediaKeySession {
 
 impl MediaKeySession {
     fn new_inherited(
-        closed_promise: TracedPromise,
+        closed_promise: &RootedPromise,
         key_statuses: &MediaKeyStatusMap,
         key_system: String,
         session_type: MediaKeySessionType,
@@ -73,7 +73,7 @@ impl MediaKeySession {
             session_type,
             session_id: DomRefCell::new(DOMString::new()),
             expiration: Cell::new(f64::NAN),
-            closed_promise,
+            closed_promise: closed_promise.to_traced(),
             key_statuses: Dom::from_ref(key_statuses),
             media_keys: Dom::from_ref(media_keys),
             keys: DomRefCell::new(HashMap::new()),
@@ -90,12 +90,14 @@ impl MediaKeySession {
         session_type: MediaKeySessionType,
         media_keys: &MediaKeys,
     ) -> DomRoot<Self> {
-        let closed_promise = Promise::new(cx, global).to_traced();
+        // The promise stays rooted until the session that refers to it has its reflector:
+        // creating the status map and the reflector can trigger a collection.
+        let closed_promise = Promise::new(cx, global);
         let key_statuses = MediaKeyStatusMap::new(cx, global);
         reflect_weak_referenceable_dom_object(
             cx,
             Rc::new(Self::new_inherited(
-                closed_promise,
+                &closed_promise,
                 &key_statuses,
                 key_system,
                 session_type,
