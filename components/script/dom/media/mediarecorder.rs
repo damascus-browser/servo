@@ -502,6 +502,16 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
             )));
         }
 
+        // The window of the recorder can be gone while script of another one still holds the
+        // recorder, such as the parent of a frame that was removed. None of its tasks run
+        // any more, so that nothing about a recording would ever be reported, and nothing
+        // would end it. The specification does not say what happens then.
+        if !self.global().as_window().is_alive() {
+            return Err(Error::InvalidState(Some(
+                "The document of the MediaRecorder is gone".to_owned(),
+            )));
+        }
+
         // Step 6 (isolation properties) does not apply: a canvas which is not
         // origin-clean cannot be captured in the first place.
 
