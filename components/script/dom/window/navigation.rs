@@ -22,7 +22,7 @@ use js::rust::HandleValue;
 use profile_traits::generic_channel;
 use script_bindings::callback::ExceptionHandling;
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::reflect_dom_object;
+use script_bindings::reflector::reflect_weak_referenceable_dom_object;
 use script_bindings::trace::RootedTraceableBox;
 use servo_constellation_traits::{
     HistoryTraversalSource, NavigationApiEntries, NavigationApiEntry, NavigationApiTraversalTarget,
@@ -44,6 +44,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::bindings::weakref::WeakRef;
 use crate::dom::element::Element;
 use crate::dom::errorevent::ErrorEvent;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -88,6 +89,13 @@ pub(crate) struct NavigationApiMethodTracker {
     pending: Cell<bool>,
 }
 
+/// A navigation API method tracker that is kept alive, along with its promises, while
+/// it is on the stack: script runs, and with it the garbage collector, between the making
+/// of a tracker and the moment that it is stored in its `Navigation`, and after it is
+/// taken out of it.
+pub(crate) type RootedNavigationApiMethodTracker =
+    RootedTraceableBox<Rc<NavigationApiMethodTracker>>;
+
 /// What became of a navigation once its `navigate` event was fired.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum NavigateEventOutcome {
@@ -125,9 +133,9 @@ pub(crate) struct Navigation {
 
 impl Navigation {
     pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<Navigation> {
-        let navigation = reflect_dom_object(
+        let navigation = reflect_weak_referenceable_dom_object(
             cx,
-            Box::new(Navigation {
+            Rc::new(Navigation {
                 eventtarget: EventTarget::new_inherited(),
                 window: Dom::from_ref(window),
                 entry_list: Default::default(),
@@ -351,7 +359,7 @@ impl Navigation {
         // Step 8. If navigation's ongoing API method tracker is non-null, then notify
         // about the committed-to entry given navigation's ongoing API method tracker and
         // the current entry of navigation.
-        let api_method_tracker = self.ongoing_api_method_tracker.borrow().clone();
+        let api_method_tracker = self.rooted_ongoing_api_method_tracker();
         if let Some(api_method_tracker) = api_method_tracker.as_ref() {
             self.notify_about_the_committed_to_entry(cx, api_method_tracker, &current_entry);
         }
@@ -399,7 +407,8 @@ impl Navigation {
         // Step 2. For each handler of event's navigation handler list: append the result of
         // invoking handler with an empty arguments list to promisesList.
         let mut promises: Vec<RootedPromise> = Vec::new();
-        for handler in event.navigation_handler_list() {
+        let handlers = RootedTraceableBox::new(event.navigation_handler_list());
+        for handler in handlers.iter() {
             match handler.Call__(cx, ExceptionHandling::Rethrow) {
                 Ok(promise) => promises.push(promise),
                 // An exception thrown by a callback that returns a promise becomes a
@@ -420,11 +429,16 @@ impl Navigation {
         }
 
         // Step 4. Wait for all of promisesList, with the following success steps...
-        let navigation = Trusted::new(self);
-        let trusted_event = Trusted::new(event);
+        // The steps do not keep this object or the event alive: a handler may return a
+        // promise that never settles, which would otherwise keep the whole window around
+        // for good. The event that the steps are for is the ongoing navigate event of
+        // this object for as long as the steps have anything to do.
+        let navigation = WeakRef::new(self);
+        let weak_event = WeakRef::new(event);
         let success_steps = Rc::new(move |cx: &mut JSContext, _: Vec<HandleValue>| {
-            let navigation = navigation.root();
-            let event = trusted_event.root();
+            let (Some(navigation), Some(event)) = (navigation.root(), weak_event.root()) else {
+                return;
+            };
             // Step 4.1. If event's relevant global object's associated Document is not
             // fully active, then abort these steps.
             if !navigation.window.Document().is_fully_active() {
@@ -442,8 +456,9 @@ impl Navigation {
             event.finish(cx, true);
             // Step 4.6. If apiMethodTracker is non-null, then resolve the finished promise
             // for apiMethodTracker.
-            if let Some(api_method_tracker) = event.api_method_tracker() {
-                navigation.resolve_the_finished_promise(cx, &api_method_tracker);
+            let api_method_tracker = event.api_method_tracker().map(RootedTraceableBox::new);
+            if let Some(api_method_tracker) = api_method_tracker.as_ref() {
+                navigation.resolve_the_finished_promise(cx, api_method_tracker);
             }
             // Step 4.7. Fire an event named navigatesuccess at navigation.
             navigation
@@ -459,14 +474,13 @@ impl Navigation {
         });
         // ...and the following failure step given reason: process navigate event handler
         // failure given event and reason.
-        let navigation = Trusted::new(self);
-        let trusted_event = Trusted::new(event);
+        let navigation = WeakRef::new(self);
+        let weak_event = WeakRef::new(event);
         let failure_steps = Rc::new(move |cx: &mut JSContext, reason: HandleValue| {
-            navigation.root().process_navigate_event_handler_failure(
-                cx,
-                &trusted_event.root(),
-                reason,
-            );
+            let (Some(navigation), Some(event)) = (navigation.root(), weak_event.root()) else {
+                return;
+            };
+            navigation.process_navigate_event_handler_failure(cx, &event, reason);
         });
         wait_for_all(cx, &global, promises, success_steps, failure_steps);
     }
@@ -543,9 +557,9 @@ impl Navigation {
         // Step 5. Let apiMethodTracker be navigation's ongoing API method tracker.
         // Step 6. If apiMethodTracker is non-null, then reject the finished promise for
         // apiMethodTracker with reason.
-        let api_method_tracker = self.ongoing_api_method_tracker.borrow().clone();
-        if let Some(api_method_tracker) = api_method_tracker {
-            self.reject_the_finished_promise(cx, &api_method_tracker, reason);
+        let api_method_tracker = self.rooted_ongoing_api_method_tracker();
+        if let Some(api_method_tracker) = api_method_tracker.as_ref() {
+            self.reject_the_finished_promise(cx, api_method_tracker, reason);
         }
 
         // Step 7. Fire an event named navigateerror at navigation using ErrorEvent, with
@@ -593,15 +607,16 @@ impl Navigation {
         cx: &mut JSContext,
         info: HandleValue,
         serialized_state: Option<Vec<u8>>,
-    ) -> Rc<NavigationApiMethodTracker> {
+    ) -> RootedNavigationApiMethodTracker {
         // Step 1. Let committedPromise and finishedPromise be new promises created in
         // navigation's relevant realm.
         let committed_promise = Promise::new(cx, &self.global());
         let finished_promise = Promise::new(cx, &self.global());
         // Step 2. Mark as handled finishedPromise.
         finished_promise.set_promise_is_handled(cx);
-        // Step 3. Return a new navigation API method tracker.
-        let api_method_tracker = Rc::new(NavigationApiMethodTracker {
+        // Step 3. Return a new navigation API method tracker. It is rooted before the
+        // promises above stop being so.
+        let api_method_tracker = RootedTraceableBox::new(Rc::new(NavigationApiMethodTracker {
             key: None,
             info: Heap::default(),
             serialized_state: DomRefCell::new(Some(serialized_state)),
@@ -610,7 +625,7 @@ impl Navigation {
             finished_promise: finished_promise.to_traced(),
             // pending: false if navigation has entries and events disabled; otherwise true.
             pending: Cell::new(!self.has_entries_and_events_disabled()),
-        });
+        }));
         api_method_tracker.info.set(info.get());
         api_method_tracker
     }
@@ -621,15 +636,16 @@ impl Navigation {
         cx: &mut JSContext,
         destination_key: String,
         info: HandleValue,
-    ) -> Rc<NavigationApiMethodTracker> {
+    ) -> RootedNavigationApiMethodTracker {
         // Step 1. Let committedPromise and finishedPromise be new promises created in
         // navigation's relevant realm.
         let committed_promise = Promise::new(cx, &self.global());
         let finished_promise = Promise::new(cx, &self.global());
         // Step 2. Mark as handled finishedPromise.
         finished_promise.set_promise_is_handled(cx);
-        // Step 3. Let apiMethodTracker be a new navigation API method tracker.
-        let api_method_tracker = Rc::new(NavigationApiMethodTracker {
+        // Step 3. Let apiMethodTracker be a new navigation API method tracker. It is
+        // rooted before the promises above stop being so.
+        let api_method_tracker = RootedTraceableBox::new(Rc::new(NavigationApiMethodTracker {
             key: Some(destination_key),
             info: Heap::default(),
             serialized_state: DomRefCell::new(None),
@@ -637,13 +653,13 @@ impl Navigation {
             committed_promise: committed_promise.to_traced(),
             finished_promise: finished_promise.to_traced(),
             pending: Cell::new(false),
-        });
+        }));
         api_method_tracker.info.set(info.get());
         // Step 4. Set navigation's upcoming traverse API method trackers[destinationKey] to
         // apiMethodTracker.
         self.upcoming_traverse_api_method_trackers
             .borrow_mut()
-            .push(api_method_tracker.clone());
+            .push(Rc::clone(&api_method_tracker));
         // Step 5. Return apiMethodTracker.
         api_method_tracker
     }
@@ -651,12 +667,21 @@ impl Navigation {
     fn upcoming_traverse_api_method_tracker(
         &self,
         key: &str,
-    ) -> Option<Rc<NavigationApiMethodTracker>> {
+    ) -> Option<RootedNavigationApiMethodTracker> {
         self.upcoming_traverse_api_method_trackers
             .borrow()
             .iter()
             .find(|api_method_tracker| api_method_tracker.key.as_deref() == Some(key))
             .cloned()
+            .map(RootedTraceableBox::new)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#ongoing-api-method-tracker>
+    fn rooted_ongoing_api_method_tracker(&self) -> Option<RootedNavigationApiMethodTracker> {
+        self.ongoing_api_method_tracker
+            .borrow()
+            .clone()
+            .map(RootedTraceableBox::new)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#navigation-api-method-tracker-clean-up>
@@ -842,8 +867,10 @@ impl Navigation {
         form_data: Option<&FormData>,
         navigation_api_state: NavigationDestinationState,
         classic_history_api_state: Option<Vec<u8>>,
-        mut api_method_tracker: Option<Rc<NavigationApiMethodTracker>>,
+        api_method_tracker: Option<Rc<NavigationApiMethodTracker>>,
     ) -> NavigateEventOutcome {
+        // Script runs below, before the tracker is stored anywhere that is traced.
+        let mut api_method_tracker = api_method_tracker.map(RootedTraceableBox::new);
         // Step 1. Let document be navigation's relevant global object's associated Document.
         let document = self.window.Document();
         // Step 2. Inform the navigation API about aborting navigation in document's node
@@ -895,7 +922,7 @@ impl Navigation {
         source_element: Option<&Element>,
         form_data: Option<&FormData>,
         classic_history_api_state: Option<Vec<u8>>,
-        mut api_method_tracker: Option<Rc<NavigationApiMethodTracker>>,
+        mut api_method_tracker: Option<RootedNavigationApiMethodTracker>,
         traverse_can_be_canceled: bool,
     ) -> NavigateEventOutcome {
         // Step 1. If navigation has entries and events disabled, return true.
@@ -922,7 +949,7 @@ impl Navigation {
         // Step 4. If apiMethodTracker is not null: set navigation's ongoing API method
         // tracker to apiMethodTracker, and apiMethodTracker's pending to false.
         if let Some(api_method_tracker) = api_method_tracker.as_ref() {
-            *self.ongoing_api_method_tracker.borrow_mut() = Some(api_method_tracker.clone());
+            *self.ongoing_api_method_tracker.borrow_mut() = Some(Rc::clone(api_method_tracker));
             api_method_tracker.pending.set(false);
         }
 
@@ -998,7 +1025,11 @@ impl Navigation {
         );
         event.set_abort_controller(&abort_controller);
         event.set_classic_history_api_state(classic_history_api_state);
-        event.set_api_method_tracker(api_method_tracker.clone());
+        event.set_api_method_tracker(
+            api_method_tracker
+                .as_ref()
+                .map(|tracker| Rc::clone(tracker)),
+        );
 
         // Step 23. Assert: navigation's ongoing navigate event is null.
         // Step 24. Set navigation's ongoing navigate event to event.
@@ -1049,7 +1080,7 @@ impl Navigation {
         // Step 29.6. If event's navigation precommit handler list is empty then commit
         // event given apiMethodTracker. Precommit handlers are not implemented, so the
         // list is always empty.
-        self.commit_a_navigate_event(cx, &event, api_method_tracker);
+        self.commit_a_navigate_event(cx, &event, api_method_tracker.as_deref());
 
         // Step 31. Return false.
         NavigateEventOutcome::Intercepted
@@ -1060,7 +1091,7 @@ impl Navigation {
         &self,
         cx: &mut JSContext,
         event: &NavigateEvent,
-        api_method_tracker: Option<Rc<NavigationApiMethodTracker>>,
+        api_method_tracker: Option<&Rc<NavigationApiMethodTracker>>,
     ) {
         // Step 3. If event's relevant global object's associated Document is not fully
         // active, then return.
@@ -1122,7 +1153,7 @@ impl Navigation {
         // Step 9. If endResultIsSameDocument is false and apiMethodTracker is non-null,
         // then clean up apiMethodTracker.
         if !end_result_is_same_document && let Some(api_method_tracker) = api_method_tracker {
-            self.clean_up_api_method_tracker(&api_method_tracker);
+            self.clean_up_api_method_tracker(api_method_tracker);
         }
     }
 
@@ -1422,7 +1453,7 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
             load_data,
             NavigateEventDetails {
                 navigation_api_state: Some(serialized_state),
-                api_method_tracker: Some(api_method_tracker.clone()),
+                api_method_tracker: Some(Rc::clone(&api_method_tracker)),
                 ..Default::default()
             },
         );
@@ -1492,7 +1523,7 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
             load_data,
             NavigateEventDetails {
                 navigation_api_state: Some(serialized_state),
-                api_method_tracker: Some(api_method_tracker.clone()),
+                api_method_tracker: Some(Rc::clone(&api_method_tracker)),
                 ..Default::default()
             },
         );

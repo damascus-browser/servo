@@ -12,7 +12,7 @@ use js::jsval::JSVal;
 use js::rust::{HandleObject, HandleValue, MutableHandleValue};
 use script_bindings::callback::TracedCallback;
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::reflect_dom_object_with_proto;
+use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
 use stylo_atoms::Atom;
 
 use crate::dom::abort::abortcontroller::AbortController;
@@ -128,9 +128,9 @@ impl NavigateEvent {
         bubbles: bool,
         values: NavigateEventValues,
     ) -> DomRoot<NavigateEvent> {
-        let event = reflect_dom_object_with_proto(
+        let event = reflect_weak_referenceable_dom_object_with_proto(
             cx,
-            Box::new(NavigateEvent {
+            Rc::new(NavigateEvent {
                 event: Event::new_inherited(),
                 navigation_type: values.navigation_type,
                 destination: Dom::from_ref(values.destination),
