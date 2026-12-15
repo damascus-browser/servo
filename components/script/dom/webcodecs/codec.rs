@@ -41,6 +41,8 @@ use crate::dom::domexception::DOMException;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::window::Window;
+use crate::dom::workerglobalscope::WorkerGlobalScope;
 
 /// A video codec string that an implementation of the codec exists for.
 /// <https://w3c.github.io/webcodecs/codec_registry.html#video-codec-registry>
@@ -361,6 +363,19 @@ fn global_key(global: &GlobalScope) -> usize {
     std::ptr::from_ref(global) as usize
 }
 
+/// Whether `global` was torn down, or is about to be. Script of other globals can still get
+/// at its codecs, such as the parent of a frame that was removed, but none of their tasks
+/// run any more: no event of a codec implementation would ever be handled.
+fn is_torn_down(global: &GlobalScope) -> bool {
+    if let Some(window) = global.downcast::<Window>() {
+        !window.is_alive()
+    } else if let Some(worker) = global.downcast::<WorkerGlobalScope>() {
+        worker.is_closing()
+    } else {
+        false
+    }
+}
+
 /// Releases the codec implementations of the codecs of `global`, which makes them stop
 /// their threads and pipelines and let go of their interfaces, without waiting for that.
 /// This is done when the global goes away: codecs with unfinished work would otherwise stay
@@ -580,6 +595,11 @@ fn note_activity<T: CodecHost + 'static>(host: &T) {
 /// that its implementation took can still be on their way: see [`OUTPUT_GRACE_PERIOD`].
 fn update_keep_alive<T: CodecHost + 'static>(host: &T) {
     let core = host.core();
+    if is_torn_down(&host.global()) {
+        // Whatever work is left is never going to be finished.
+        core.keep_alive.borrow_mut().take();
+        return;
+    }
     let now = Instant::now();
     let has_codec = core.codec.borrow().is_some();
     let has_work = core.has_unfinished_work();
@@ -702,7 +722,14 @@ fn ensure_codec<T: CodecHost + 'static>(cx: &mut JSContext, host: &T) -> Result<
     }
     // A page can not have more codec implementations than a generous number, and neither
     // can the pages of a thread together: each of them takes a thread and a pipeline.
-    let key = global_key(&host.global());
+    let global = host.global();
+    if is_torn_down(&global) {
+        // The work would never be finished, and nothing would release the implementation.
+        return Err(Error::InvalidState(Some(
+            "The document or worker of the codec is gone".to_owned(),
+        )));
+    }
+    let key = global_key(&global);
     let mut collected = false;
     while !LIVE_CODECS.with_borrow_mut(|live| live.has_room(key)) {
         // Codecs without unfinished work that the page can not reach any more only hold on
