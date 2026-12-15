@@ -350,6 +350,10 @@ pub enum ScriptThreadMessage {
     /// asynchronous image uploads for the given `Pipeline`. These are mainly used
     /// by canvas to perform uploads while the display list is being built.
     NoLongerWaitingOnAsychronousImageUpdates(PipelineId),
+    /// Notify the `ScriptThread` that the Servo renderer has rendered a frame with the
+    /// display list of the given [`Epoch`] of the given `Pipeline`, which the `Pipeline`
+    /// asked to hear about for a view transition.
+    ViewTransitionCaptureRendered(PipelineId, Epoch),
     /// Forward a keyboard scroll operation from an `<iframe>` to a parent pipeline.
     ForwardKeyboardScroll(PipelineId, KeyboardScroll),
     /// Request readiness for a screenshot from the given pipeline. The pipeline will

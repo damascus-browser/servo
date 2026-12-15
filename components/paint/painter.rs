@@ -54,7 +54,7 @@ use webrender_api::{
     FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation, ImageData, ImageKey,
     NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding, PropertyBindingKey,
     PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset, SpaceAndClipInfo,
-    SpatialId, TransformStyle,
+    SnapshotImageKey, SpatialId, TransformStyle,
 };
 use wr_malloc_size_of::MallocSizeOfOps;
 
@@ -92,6 +92,10 @@ pub(crate) struct Painter {
 
     /// The number of frames pending to receive from WebRender.
     pub(crate) pending_frames: Cell<usize>,
+
+    /// The pipelines that asked to be told once a frame with the display list of the
+    /// given epoch has been rendered. See `PaintMessage::NotifyWhenEpochIsRendered`.
+    pending_rendered_epoch_notifications: Vec<(PipelineId, WebRenderEpoch)>,
 
     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
     refresh_driver: Rc<BaseRefreshDriver>,
@@ -284,6 +288,7 @@ impl Painter {
             rendering_context,
             needs_repaint: Cell::default(),
             pending_frames: Default::default(),
+            pending_rendered_epoch_notifications: Default::default(),
             screenshot_taker: Default::default(),
             refresh_driver,
             animation_refresh_driver_observer,
@@ -450,6 +455,45 @@ impl Painter {
 
         self.screenshot_taker.maybe_take_screenshots(self);
         self.send_pending_paint_metrics_messages_after_composite();
+        self.send_pending_rendered_epoch_notifications_after_composite();
+    }
+
+    /// Start waiting for a frame that contains the display list of the given epoch of the
+    /// given pipeline. This makes sure that such a frame is produced, as nothing else
+    /// might be asking for one.
+    pub(crate) fn notify_when_epoch_is_rendered(&mut self, pipeline_id: PipelineId, epoch: Epoch) {
+        self.pending_rendered_epoch_notifications
+            .push((pipeline_id, WebRenderEpoch(epoch.0)));
+        self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
+    }
+
+    /// Tell the constellation about the pipelines that were waiting for one of their
+    /// display lists to be rendered, if the last composite rendered it.
+    fn send_pending_rendered_epoch_notifications_after_composite(&mut self) {
+        if self.pending_rendered_epoch_notifications.is_empty() {
+            return;
+        }
+        let Some(renderer) = self.webrender_renderer.as_ref() else {
+            return;
+        };
+
+        let document = self.webrender_document;
+        let mut rendered = Vec::new();
+        self.pending_rendered_epoch_notifications
+            .retain(|(pipeline_id, epoch)| {
+                let is_rendered = renderer
+                    .current_epoch(document, (*pipeline_id).into())
+                    .is_some_and(|current_epoch| *epoch <= current_epoch);
+                if is_rendered {
+                    rendered.push((*pipeline_id, Epoch(epoch.0)));
+                }
+                !is_rendered
+            });
+        if !rendered.is_empty() {
+            self.send_to_constellation(
+                EmbedderToConstellationMessage::ViewTransitionCaptureRendered(rendered),
+            );
+        }
     }
 
     fn clear_background(&self) {
@@ -1200,6 +1244,12 @@ impl Painter {
                         self.frame_delayer.update_image(key, epoch);
                     }
                     txn.update_image(key, desc, data.into(), &DirtyRect::All)
+                },
+                ImageUpdate::AddSnapshotImage(key) => {
+                    txn.add_snapshot_image(SnapshotImageKey(key));
+                },
+                ImageUpdate::DeleteSnapshotImage(key) => {
+                    txn.delete_snapshot_image(SnapshotImageKey(key));
                 },
                 ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
                     let Some(image) = self.animation_image_cache.get(&image_key) else {

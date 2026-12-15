@@ -7,6 +7,7 @@
 use atomic_refcell::AtomicRef;
 use layout_api::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutElementType, LayoutNodeType,
+    ViewTransitionImage,
     SVGElementData,
 };
 use net_traits::image_cache::Image;
@@ -379,6 +380,17 @@ impl<'dom> LayoutDom<'dom, Node> {
                 .borrow_for_layout()
                 .as_ref()
                 .and_then(|rare_data| rare_data.implemented_pseudo_element)
+        }
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn view_transition_image(&self) -> Option<ViewTransitionImage> {
+        unsafe {
+            self.unsafe_get()
+                .get_rare_data()
+                .borrow_for_layout()
+                .as_ref()
+                .and_then(|rare_data| rare_data.view_transition_image)
         }
     }
 

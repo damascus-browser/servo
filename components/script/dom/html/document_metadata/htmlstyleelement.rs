@@ -134,7 +134,11 @@ impl HTMLStyleElement {
         // and the style element's child text content, then return. [CSP]
         let doc = self.owner_document();
         let global = &self.owner_global();
-        if global.call_on_csp_list(|csp_list| {
+        //
+        // The style elements of user agent widgets are not the page's, so its policy does
+        // not apply to them.
+        if !node.is_in_ua_widget() &&
+            global.call_on_csp_list(|csp_list| {
             csp_list.should_elements_inline_type_behavior_be_blocked(
                 cx,
                 global,

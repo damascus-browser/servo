@@ -490,6 +490,11 @@ impl Paint {
                     painter.update_epoch(webview_id, pipeline_id, epoch);
                 }
             },
+            PaintMessage::NotifyWhenEpochIsRendered(webview_id, pipeline_id, epoch) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.notify_when_epoch_is_rendered(pipeline_id, epoch);
+                }
+            },
             PaintMessage::SendDisplayList {
                 webview_id,
                 display_list_descriptor,

@@ -14,7 +14,7 @@ pub(crate) use clip::ClipId;
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::{FontMetrics, ShapedTextSlice, TypographicMode};
 use gradient::WebRenderGradient;
-use layout_api::ReflowStatistics;
+use layout_api::{ReflowStatistics, ViewTransitionCaptures};
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -51,7 +51,7 @@ use webrender_api::{
     self as wr, BorderDetails, BorderRadius, BorderSide, BoxShadowClipMode, BuiltDisplayList,
     ClipChainId, ClipMode, ColorF, CommonItemProperties, ComplexClipRegion, ExternalScrollId,
     GlyphInstance, MixBlendMode, NinePatchBorder, NinePatchBorderSource, NormalBorder,
-    PrimitiveFlags, PropertyBinding, PropertyBindingKey, RasterSpace, SpatialId,
+    ImageKey, PrimitiveFlags, PropertyBinding, PropertyBindingKey, RasterSpace, SpatialId,
     StackingContextFlags, TransformStyle, units,
 };
 use wr::LineOrientation;
@@ -209,6 +209,25 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
+
+    /// The elements that the document's active view transition captures, if any. The
+    /// stacking contexts of these elements are rendered into WebRender snapshot images and are
+    /// not painted in place.
+    view_transition_captures: Option<&'a ViewTransitionCaptures>,
+
+    /// The snapshots made for [`Self::view_transition_captures`] that are also to be painted
+    /// where their element is, after the rest of the document.
+    view_transition_snapshots_to_paint_in_place: Vec<ViewTransitionSnapshot>,
+}
+
+/// A WebRender snapshot of a stacking context made for a view transition.
+struct ViewTransitionSnapshot {
+    image_key: ImageKey,
+    /// The area of the stacking context that is captured, in the coordinate space of
+    /// `spatial_id`.
+    area: LayoutRect,
+    spatial_id: SpatialId,
+    clip_chain_id: Option<ClipChainId>,
 }
 
 struct InspectorHighlight {
@@ -261,6 +280,7 @@ impl DisplayListBuilder<'_> {
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
+        view_transition_captures: Option<&ViewTransitionCaptures>,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -308,6 +328,8 @@ impl DisplayListBuilder<'_> {
             shell_background_color,
             frame_focused,
             glyph_buffer: Vec::new(),
+            view_transition_captures,
+            view_transition_snapshots_to_paint_in_place: Vec::new(),
         };
 
         // Clear any caret color from previous display list constructions.
@@ -332,7 +354,41 @@ impl DisplayListBuilder<'_> {
             (0, 0), /* tag */
         );
 
+        // From <https://drafts.csswg.org/css-view-transitions-1/#capture-the-image>:
+        // > If element is the document element, then: Render the region of document
+        // > (including its canvas background and any top layer content) that intersects the
+        // > snapshot containing block, on a transparent canvas the size of the snapshot
+        // > containing block.
+        //
+        // This is everything in the root stacking context, which does not hold the view
+        // transition layer. The snapshot does not move with the viewport's scroll offset,
+        // because its stacking context is in the root reference frame.
+        let root_snapshot = view_transition_captures
+            .and_then(|captures| captures.root)
+            .map(|image_key| ViewTransitionSnapshot {
+                image_key,
+                area: viewport_rect,
+                spatial_id: SpatialId::root_reference_frame(pipeline_id),
+                clip_chain_id: None,
+            });
+        if let Some(root_snapshot) = &root_snapshot {
+            builder.push_view_transition_snapshot_stacking_context(root_snapshot);
+        }
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
+        if let Some(root_snapshot) = root_snapshot {
+            builder.wr().pop_stacking_context();
+            if view_transition_captures.is_some_and(|captures| captures.paint_snapshots_in_place) {
+                builder.paint_view_transition_snapshot(&root_snapshot);
+            }
+        }
+        for snapshot in std::mem::take(&mut builder.view_transition_snapshots_to_paint_in_place) {
+            builder.paint_view_transition_snapshot(&snapshot);
+        }
+
+        // The view transition layer paints after, and so above, everything else.
+        if let Some(view_transition_layer) = &stacking_context_tree.view_transition_layer {
+            PaintTraversal::traverse(view_transition_layer, &mut builder);
+        }
         builder.paint_dom_inspector_highlight();
 
         webrender_display_list_builder.end().1
@@ -535,6 +591,106 @@ impl DisplayListBuilder<'_> {
             StackingContextFlags::empty(),
             None, // snapshot
         );
+        true
+    }
+
+    /// Push a WebRender stacking context whose contents are rendered into the image of the
+    /// given [`ViewTransitionSnapshot`], instead of where they are in the scene.
+    fn push_view_transition_snapshot_stacking_context(&mut self, snapshot: &ViewTransitionSnapshot) {
+        self.wr().push_stacking_context(
+            snapshot.spatial_id,
+            PrimitiveFlags::default(),
+            snapshot.clip_chain_id,
+            TransformStyle::Flat,
+            MixBlendMode::Normal,
+            &[], // filters
+            &[], // filter_datas
+            wr::RasterSpace::Screen,
+            StackingContextFlags::empty(),
+            Some(wr::SnapshotInfo {
+                key: wr::SnapshotImageKey(snapshot.image_key),
+                area: snapshot.area,
+                detached: true,
+            }),
+        );
+    }
+
+    /// Paint the image of a [`ViewTransitionSnapshot`] where its stacking context would have
+    /// been painted.
+    fn paint_view_transition_snapshot(&mut self, snapshot: &ViewTransitionSnapshot) {
+        let common = wr::CommonItemProperties {
+            clip_rect: snapshot.area,
+            spatial_id: snapshot.spatial_id,
+            clip_chain_id: snapshot.clip_chain_id.unwrap_or(ClipChainId::INVALID),
+            flags: PrimitiveFlags::default(),
+        };
+        self.wr().push_image(
+            &common,
+            snapshot.area,
+            wr::ImageRendering::Auto,
+            wr::AlphaType::PremultipliedAlpha,
+            snapshot.image_key,
+            wr::ColorF::WHITE,
+        );
+    }
+
+    /// If the given [`StackingContext`] is the one of an element that the document's active
+    /// view transition captures, push a WebRender stacking context that renders it into its
+    /// snapshot image.
+    ///
+    /// From <https://drafts.csswg.org/css-view-transitions-1/#capture-rendering-characteristics>:
+    /// > - If the referenced element has a transform applied to it (or its ancestors), then
+    /// >   the transform is ignored.
+    /// > - Effects applied on the element and its descendants, such as opacity and filter,
+    /// >   are applied to the capture.
+    ///
+    /// Which is why this goes inside of the reference frame of the element, and outside of the
+    /// stacking context for its effects.
+    fn push_webrender_stacking_context_for_view_transition_capture_if_necessary(
+        &mut self,
+        stacking_context: &StackingContext,
+    ) -> bool {
+        let Some(captures) = self.view_transition_captures else {
+            return false;
+        };
+        if captures.elements.is_empty() ||
+            stacking_context.context_type != StackingContextType::StackingContext
+        {
+            return false;
+        }
+        let StackingContextFragments::Fragment(fragment) = &stacking_context.fragment else {
+            return false;
+        };
+        let Some(image_key) = fragment
+            .base
+            .tag
+            .filter(|tag| tag.pseudo_element_chain.is_empty())
+            .and_then(|tag| captures.elements.get(&tag.node))
+        else {
+            return false;
+        };
+
+        // TODO: This should be the ink overflow rectangle of the element, with the border box
+        // as the natural size of the image. Painting that overflows the border box is not
+        // captured.
+        let area = fragment
+            .border_rect()
+            .translate(stacking_context.containing_block_origin.to_vector())
+            .to_webrender();
+        let snapshot = ViewTransitionSnapshot {
+            image_key: *image_key,
+            area,
+            spatial_id: self.spatial_id(stacking_context.scroll_tree_node_id),
+            clip_chain_id: match stacking_context.clip_id {
+                ClipId::INVALID => None,
+                clip_id => Some(self.clip_chain_id(clip_id)),
+            },
+        };
+        self.push_view_transition_snapshot_stacking_context(&snapshot);
+        if captures.paint_snapshots_in_place {
+            self.view_transition_snapshots_to_paint_in_place
+                .push(snapshot);
+        }
         true
     }
 
@@ -951,6 +1107,11 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         let (mut stacking_contexts_pushed, old_reference_frame) =
             self.visit_stacking_context_reference_frame_info(stacking_context);
         if self.push_webrender_stacking_context_for_transform_if_necessary(stacking_context) {
+            stacking_contexts_pushed += 1;
+        }
+        if self.push_webrender_stacking_context_for_view_transition_capture_if_necessary(
+            stacking_context,
+        ) {
             stacking_contexts_pushed += 1;
         }
         if self.push_webrender_stacking_context_if_necessary(stacking_context) {

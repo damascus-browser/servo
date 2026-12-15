@@ -31,6 +31,7 @@ use paint_api::display_list::PaintTimingInfo;
 use profile_traits::mem::MemoryReportResult;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::{
@@ -68,6 +69,10 @@ pub enum EmbedderToConstellationMessage {
     /// asynchronous image uploads for the given `Pipeline`. These are mainly used
     /// by canvas to perform uploads while the display list is being built.
     NoLongerWaitingOnAsynchronousImageUpdates(Vec<PipelineId>),
+    /// Notify the `ScriptThread`s of the given `Pipeline`s that the renderer has rendered
+    /// a frame with their display list of the given [`Epoch`], which they asked to hear
+    /// about for a view transition.
+    ViewTransitionCaptureRendered(Vec<(PipelineId, Epoch)>),
     /// Dispatch a webdriver command
     WebDriverCommand(WebDriverCommandMsg),
     /// Reload a top-level browsing context.

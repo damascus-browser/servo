@@ -117,6 +117,17 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     }
 
     fn inheritance_parent(&self) -> Option<Self> {
+        // The view transition pseudo-elements form a tree, in which each one inherits from
+        // its parent pseudo-element: `::view-transition` from the document element and the
+        // others from the element backing their parent.
+        // <https://drafts.csswg.org/css-view-transitions-1/#view-transition-pseudos>
+        if self
+            .implemented_pseudo_element()
+            .is_some_and(|pseudo_element| pseudo_element.is_view_transition())
+        {
+            return self.traversal_parent();
+        }
+
         if self.is_pseudo_element() {
             // The inheritance parent of an implemented pseudo-element should be the
             // originating element, except if `is_element_backed()` is true, then it should
@@ -906,7 +917,8 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         pseudo: &PseudoElement,
         _context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
-        self.implemented_pseudo_element() == Some(*pseudo)
+        self.implemented_pseudo_element()
+            .is_some_and(|implemented_pseudo| implemented_pseudo.matches(pseudo))
     }
 
     #[inline]

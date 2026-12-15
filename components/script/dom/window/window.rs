@@ -22,7 +22,7 @@ use base64::Engine;
 use content_security_policy::Violation;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::{Sender, unbounded};
-use cssparser::SourceLocation;
+use cssparser::{Parser as CssParser, SourceLocation};
 use dom_struct::dom_struct;
 use embedder_traits::user_contents::UserScript;
 use embedder_traits::{
@@ -2153,20 +2153,48 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                             .filter(|pseudo_name| is_css2_pseudo_element(pseudo_name))
                     })
                     .and_then(|pseudo_name| {
-                        SelectorParser {
+                        let parser = SelectorParser {
                             stylesheet_origin: StyleOrigin::Author,
                             namespaces: &Default::default(),
                             url_data: &UrlExtraData(self.Document().url().get_arc()),
                             for_supports_rule: false,
+                        };
+                        // A functional pseudo-element, like `::view-transition-group(name)`.
+                        if let Some((name, arguments)) = pseudo_name.split_once('(') {
+                            let arguments = arguments.strip_suffix(')')?;
+                            let mut input = CssParser::new(arguments);
+                            return input
+                                .parse_entirely(|input| {
+                                    parser.parse_functional_pseudo_element(name, input)
+                                })
+                                .ok();
                         }
-                        .parse_pseudo_element(pseudo_name)
-                        .ok()
+                        parser.parse_pseudo_element(pseudo_name).ok()
                     });
                 // Step 3.2: If type is failure, or is a ::slotted() or ::part()
                 // pseudo-element, let obj be null.
                 is_null = pseudo.is_none();
                 pseudo
             });
+
+        // The view transition pseudo-elements of the document element are the elements of
+        // the pseudo-element tree of the active view transition of its document.
+        // <https://drafts.csswg.org/css-view-transitions-1/#view-transition-pseudos>
+        if let Some(pseudo) = pseudo.filter(PseudoElement::is_view_transition) {
+            let pseudo_element = self
+                .Document()
+                .view_transition_pseudo_element(element, pseudo);
+            return CSSStyleProperties::new(
+                cx,
+                self,
+                match pseudo_element {
+                    Some(pseudo_element) => CSSStyleOwner::Element(Dom::from_ref(&*pseudo_element)),
+                    None => CSSStyleOwner::Null,
+                },
+                None,
+                CSSModificationAccess::Readonly,
+            );
+        }
 
         // Step 4. Let decls be an empty list of CSS declarations.
         // Step 5: If obj is not null, and elt is connected, part of the flat tree, and

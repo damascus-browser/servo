@@ -162,6 +162,9 @@ pub(crate) enum ReplacedContentKind {
         has_viewbox: bool,
     },
     Audio,
+    /// The captured image that a `::view-transition-old()` or `::view-transition-new()`
+    /// pseudo-element displays.
+    ViewTransitionImage(ImageKey),
 }
 
 impl ReplacedContentKind {
@@ -170,7 +173,8 @@ impl ReplacedContentKind {
             self,
             ReplacedContentKind::Audio |
                 ReplacedContentKind::IFrame(..) |
-                ReplacedContentKind::Canvas(..)
+                ReplacedContentKind::Canvas(..) |
+                ReplacedContentKind::ViewTransitionImage(..)
         )
     }
 }
@@ -184,7 +188,12 @@ impl ReplacedContents {
         }
 
         let (kind, natural_size) = {
-            if let Some((image_info, natural_size_in_dots)) = node.as_image() {
+            if let Some(image) = node.view_transition_image() {
+                (
+                    ReplacedContentKind::ViewTransitionImage(image.image_key),
+                    NaturalSizes::from_width_and_height(image.width, image.height),
+                )
+            } else if let Some((image_info, natural_size_in_dots)) = node.as_image() {
                 if let Some(content_image) = Self::from_content_property(node, context) {
                     return Some(content_image);
                 }
@@ -695,6 +704,24 @@ impl ReplacedContents {
                     .collect()
             },
             ReplacedContentKind::Audio => vec![],
+            ReplacedContentKind::ViewTransitionImage(image_key) => {
+                vec![FragmentAndLogicalRect::new(
+                    Fragment::Image(Arc::new(ImageFragment {
+                        base,
+                        style: style.clone().into(),
+                        selected_style: self.selected_style.clone(),
+                        clip,
+                        image_key: Some(*image_key),
+                        showing_broken_image_icon: false,
+                        url: None,
+                        load_time: None,
+                        natural_width: self.natural_size.width,
+                        natural_height: self.natural_size.height,
+                        selected: self.selected.clone(),
+                    })),
+                    logical_rect(rect),
+                )]
+            },
         }
     }
 

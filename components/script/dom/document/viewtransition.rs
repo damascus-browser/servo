@@ -1,0 +1,1585 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! Same-document view transitions, from
+//! <https://drafts.csswg.org/css-view-transitions-1/>.
+//!
+//! The pseudo-element tree of a transition is made of real elements, in a user agent shadow
+//! tree attached to the document element. Each of these elements implements one of the
+//! `::view-transition*` pseudo-elements, which is how the selectors of the page and of the
+//! user agent stylesheet reach them, and they are laid out and animated like any other
+//! element. The images of the captured elements are WebRender snapshots of the stacking
+//! contexts of those elements, see `DisplayListBuilder` in the layout crate.
+
+use std::cell::{Cell, RefCell};
+use std::fmt::Write;
+
+use cssparser::serialize_identifier;
+use dom_struct::dom_struct;
+use euclid::default::Transform3D;
+use html5ever::{LocalName, QualName, local_name, ns};
+use js::context::JSContext;
+use js::realm::CurrentRealm;
+use js::rust::HandleValue;
+use layout_api::{
+    QueryMsg, ReflowPhasesRun, ViewTransitionCaptures, ViewTransitionElement,
+    ViewTransitionElements, ViewTransitionImage,
+};
+use paint_api::ImageUpdate;
+use rustc_hash::{FxHashMap, FxHashSet};
+use script_bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
+use script_bindings::cell::DomRefCell;
+use script_bindings::error::Error;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use script_bindings::root::{Dom, DomRoot};
+use script_bindings::str::DOMString;
+use servo_base::Epoch;
+use style::Atom;
+use style::dom::OpaqueNode;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
+use style::selector_parser::{PseudoElement, PtName};
+use webrender_api::ImageKey;
+
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+    DocumentMethods, DocumentVisibilityState,
+};
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
+    ShadowRootMode, SlotAssignmentMode,
+};
+use crate::dom::bindings::codegen::Bindings::ViewTransitionBinding::{
+    ViewTransitionMethods, ViewTransitionUpdateCallback,
+};
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::document::{Document, RenderingUpdateReason};
+use crate::dom::element::element::Element;
+use crate::dom::element::{CustomElementCreationMode, ElementCreator};
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::{Node, NodeDamage, from_untrusted_node_address};
+use crate::dom::promise::Promise;
+use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
+use crate::dom::{RootedPromise, TracedPromise};
+use crate::realms::enter_auto_realm;
+
+/// How long to wait for the renderer to say that it has rendered the frame which captures
+/// the old state of a transition, before giving up on the transition. Nothing is rendered
+/// at all when the window of a document is occluded, for instance.
+const CAPTURE_TIMEOUT_MS: i64 = 2000;
+
+/// How long to wait for the promise of an update callback to settle before skipping the
+/// transition, as the rendering of the document is suppressed during that time. See
+/// <https://drafts.csswg.org/css-view-transitions-1/#skip-a-transition-after-a-timeout>.
+const UPDATE_CALLBACK_TIMEOUT_MS: i64 = 4000;
+
+/// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-phase>
+#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Ord, PartialEq, PartialOrd)]
+enum Phase {
+    PendingCapture,
+    UpdateCallbackCalled,
+    Animating,
+    Done,
+}
+
+/// Where a transition is in capturing the images of its old state.
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+enum CaptureState {
+    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-the-old-state> has not run.
+    NotStarted,
+    /// The elements to capture are known to layout, which captures them in the display list
+    /// of the rendering update that is in progress.
+    WaitingForDisplayList,
+    /// Waiting for the renderer to render the display list of this epoch, which is when the
+    /// images exist.
+    WaitingForEpoch(Epoch),
+    /// The images of the old state exist.
+    Captured,
+}
+
+/// Why a transition is skipped: the reason that its ready promise is rejected with.
+enum SkipReason<'a> {
+    Error(Error),
+    Value(HandleValue<'a>),
+}
+
+/// The computed values of an element that its `::view-transition-group()` takes on, as CSS
+/// text. See <https://drafts.csswg.org/css-view-transitions-1/#captured-element>.
+#[derive(Clone, Default, MallocSizeOf, PartialEq)]
+struct CapturedStyle {
+    writing_mode: String,
+    direction: String,
+    text_orientation: String,
+    mix_blend_mode: String,
+    backdrop_filter: String,
+    color_scheme: String,
+}
+
+impl CapturedStyle {
+    fn new(style: &ComputedValues) -> Self {
+        let value =
+            |longhand| style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand));
+        Self {
+            writing_mode: value(LonghandId::WritingMode),
+            direction: value(LonghandId::Direction),
+            text_orientation: value(LonghandId::TextOrientation),
+            mix_blend_mode: value(LonghandId::MixBlendMode),
+            backdrop_filter: value(LonghandId::BackdropFilter),
+            color_scheme: value(LonghandId::ColorScheme),
+        }
+    }
+}
+
+/// The size and position of a captured element, and the styles that go with them.
+#[derive(Clone, MallocSizeOf, PartialEq)]
+struct CapturedGeometry {
+    width: f32,
+    height: f32,
+    /// A transform that maps the border box of the element from the origin of the snapshot
+    /// containing block to where it is seen, as the arguments of `matrix3d()`.
+    transform: [f32; 16],
+    style: CapturedStyle,
+}
+
+impl CapturedGeometry {
+    fn new(element: &ViewTransitionElement) -> Self {
+        Self {
+            width: element.width,
+            height: element.height,
+            transform: element.transform,
+            style: CapturedStyle::new(&element.style),
+        }
+    }
+
+    /// The value of the `transform` property that has the effect of [`Self::transform`]
+    /// on a box of this size. The transform of the property is relative to the middle of
+    /// the box (the user agent stylesheet does not set `transform-origin`), while
+    /// [`Self::transform`] is relative to its top left corner.
+    fn transform_property_value(&self) -> String {
+        let (x, y) = (self.width / 2., self.height / 2.);
+        let transform = Transform3D::translation(x, y, 0.)
+            .then(&Transform3D::from_array(self.transform))
+            .then(&Transform3D::translation(-x, -y, 0.));
+        let mut value = String::from("matrix3d(");
+        for (index, component) in transform.to_array().iter().enumerate() {
+            if index != 0 {
+                value.push_str(", ");
+            }
+            let _ = write!(value, "{component}");
+        }
+        value.push(')');
+        value
+    }
+}
+
+/// The node of an element that layout found. Layout only knows about nodes that are in the
+/// document, and nothing ran between then and now that could have removed them.
+#[expect(unsafe_code)]
+fn node_of(element: &ViewTransitionElement) -> DomRoot<Node> {
+    unsafe { from_untrusted_node_address(element.node) }
+}
+
+/// <https://drafts.csswg.org/css-view-transitions-1/#captured-element>
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct CapturedElement {
+    /// The view transition name of this element.
+    #[no_trace]
+    name: Atom,
+    /// The "old image", along with the "old width" and the "old height".
+    #[no_trace]
+    old_image: Option<ViewTransitionImage>,
+    /// The "old transform", the "old writing-mode" and the like.
+    #[no_trace]
+    old_geometry: Option<CapturedGeometry>,
+    /// The "new element".
+    new_element: Option<Dom<Element>>,
+    /// The image that the renderer keeps up to date with what the "new element" looks like.
+    #[no_trace]
+    new_image_key: Option<ImageKey>,
+    /// The element that is the `::view-transition-new()` of this captured element.
+    new_pseudo_element: Option<Dom<Element>>,
+}
+
+/// The state that a [`Document`] has for its view transitions. See
+/// <https://drafts.csswg.org/css-view-transitions-1/#additions-to-document>.
+#[derive(Default, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+pub(crate) struct DocumentViewTransitions {
+    /// <https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition>
+    active: MutNullableDom<ViewTransition>,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions>
+    rendering_suppressed: Cell<bool>,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#document-update-callback-queue>
+    update_callback_queue: DomRefCell<Vec<Dom<ViewTransition>>>,
+    /// The user agent shadow tree of the document element which holds the pseudo-element
+    /// tree of the active view transition. It is made for the first transition of the
+    /// document and is kept, without the pseudo-element tree, after that.
+    shadow_root: MutNullableDom<ShadowRoot>,
+    /// The images of finished transitions, which are deleted once the renderer no longer
+    /// has a display list which uses them. Each is here with the epoch of the first
+    /// display list made without it, once there is one.
+    #[no_trace]
+    images_to_delete: RefCell<Vec<(Option<Epoch>, ImageKey)>>,
+    /// Whether the rendering updates of the document are something to hear about: either
+    /// a transition is waiting for its old state to be captured in a display list, or
+    /// there are images to delete. This is false for a document without view transitions.
+    watching_rendering_updates: Cell<bool>,
+}
+
+impl DocumentViewTransitions {
+    #[inline]
+    pub(crate) fn needs_notification_of_rendering_updates(&self) -> bool {
+        self.watching_rendering_updates.get()
+    }
+}
+
+/// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition>
+#[dom_struct]
+pub(crate) struct ViewTransition {
+    reflector_: Reflector,
+    document: Dom<Document>,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-update-callback>
+    update_callback: Option<TracedCallback<ViewTransitionUpdateCallback>>,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-update-callback-done-promise>
+    update_callback_done: TracedPromise,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-ready-promise>
+    ready: TracedPromise,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-finished-promise>
+    finished: TracedPromise,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-phase>
+    #[no_trace]
+    phase: Cell<Phase>,
+    #[no_trace]
+    capture_state: Cell<CaptureState>,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-initial-snapshot-containing-block-size>
+    initial_snapshot_containing_block_size: Cell<(f32, f32)>,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-named-elements>,
+    /// in the order of the `::view-transition-group()` pseudo-elements.
+    named_elements: DomRefCell<Vec<CapturedElement>>,
+    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-transition-root-pseudo-element>
+    transition_root: MutNullableDom<Element>,
+    /// The `<style>` element which stands for the rules that this transition has in the
+    /// <https://drafts.csswg.org/css-view-transitions-1/#document-dynamic-view-transition-style-sheet>.
+    style_element: MutNullableDom<Element>,
+    /// The text of [`Self::style_element`].
+    dynamic_style: RefCell<String>,
+    /// The nodes of the pseudo-element tree, which are the ones whose animations keep this
+    /// transition going.
+    #[no_trace]
+    pseudo_element_nodes: RefCell<FxHashSet<OpaqueNode>>,
+}
+
+/// Reacts to the promise that the update callback of a transition returns. See
+/// <https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback>.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct UpdateCallbackHandler {
+    transition: Dom<ViewTransition>,
+    is_rejection: bool,
+}
+
+impl Callback for UpdateCallbackHandler {
+    fn callback(&self, cx: &mut CurrentRealm, reason: HandleValue) {
+        if !self.is_rejection {
+            // > Let fulfillSteps be to following steps:
+            // > 1. Resolve transition’s update callback done promise with undefined.
+            self.transition.update_callback_done.resolve_native(cx, &());
+            // > 2. Activate transition.
+            self.transition.activate(cx);
+            return;
+        }
+
+        // > Let rejectSteps be the following steps given reason:
+        // > 1. Reject transition’s update callback done promise with reason.
+        self.transition.update_callback_done.reject(cx, reason);
+        // > 2. If transition’s phase is "done", then return.
+        if self.transition.phase.get() == Phase::Done {
+            return;
+        }
+        // > 3. Mark as handled transition’s ready promise.
+        self.transition.ready.set_promise_is_handled(cx);
+        // > 4. Skip the view transition transition with reason.
+        self.transition.skip(cx, SkipReason::Value(reason));
+    }
+}
+
+/// Settles the finished promise of a skipped transition like its update callback done
+/// promise. See <https://drafts.csswg.org/css-view-transitions-1/#skip-the-view-transition>.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct FinishedHandler {
+    transition: Dom<ViewTransition>,
+    is_rejection: bool,
+}
+
+impl Callback for FinishedHandler {
+    fn callback(&self, cx: &mut CurrentRealm, reason: HandleValue) {
+        if self.is_rejection {
+            self.transition.finished.reject(cx, reason);
+        } else {
+            self.transition.finished.resolve_native(cx, &());
+        }
+    }
+}
+
+impl ViewTransition {
+    fn new(
+        cx: &mut JSContext,
+        document: &Document,
+        update_callback: Option<RootedCallback<ViewTransitionUpdateCallback>>,
+    ) -> DomRoot<Self> {
+        let global = document.global();
+        let update_callback_done = Promise::new(cx, &global);
+        let ready = Promise::new(cx, &global);
+        let finished = Promise::new(cx, &global);
+        reflect_dom_object(
+            cx,
+            Box::new(Self {
+                reflector_: Reflector::new(),
+                document: Dom::from_ref(document),
+                update_callback: update_callback.map(|callback| callback.to_traced()),
+                update_callback_done: update_callback_done.to_traced(),
+                ready: ready.to_traced(),
+                finished: finished.to_traced(),
+                phase: Cell::new(Phase::PendingCapture),
+                capture_state: Cell::new(CaptureState::NotStarted),
+                initial_snapshot_containing_block_size: Cell::new((0., 0.)),
+                named_elements: Default::default(),
+                transition_root: Default::default(),
+                style_element: Default::default(),
+                dynamic_style: Default::default(),
+                pseudo_element_nodes: Default::default(),
+            }),
+            &*global,
+        )
+    }
+
+    fn state(&self) -> &DocumentViewTransitions {
+        self.document.view_transitions()
+    }
+
+    /// Bring style and layout up to date, and find the elements that have a view transition
+    /// name, in the order that their `::view-transition-group()` pseudo-elements go in.
+    ///
+    /// The elements of the pseudo-element tree itself never take part in a transition.
+    fn query_elements(&self, cx: &mut JSContext) -> ViewTransitionElements {
+        let window = self.document.window();
+        window.layout_reflow(cx, QueryMsg::BoxArea);
+        let mut elements = window.layout().query_view_transition_elements();
+        elements.elements.retain(|element| {
+            let node = node_of(element);
+            !node.is_in_ua_widget()
+        });
+        elements
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#setup-view-transition>
+    fn setup(&self, cx: &mut JSContext) {
+        // Step 2. Flush the update callback queue.
+        self.document
+            .flush_view_transition_update_callback_queue(cx);
+        if self.phase.get() == Phase::Done {
+            return;
+        }
+
+        // Step 3. Capture the old state for transition. If failure is returned, then skip
+        // the view transition for transition with an "InvalidStateError" DOMException in
+        // transition’s relevant Realm, and return.
+        if self.capture_the_old_state(cx).is_err() {
+            return self.skip(
+                cx,
+                SkipReason::Error(Error::InvalidState(Some(
+                    "Could not capture the old state of the view transition".into(),
+                ))),
+            );
+        }
+
+        // Step 4. Set document’s rendering suppression for view transitions to true.
+        //
+        // This takes effect after the rendering update that is in progress, which is the
+        // one whose display list captures the images.
+        self.state().rendering_suppressed.set(true);
+        self.state().watching_rendering_updates.set(true);
+
+        // Step 5. Queue a global task on the DOM manipulation task source, given
+        // transition’s relevant global object, to perform the following steps:
+        //
+        // > Note: A task is queued here because the texture read back in capturing the
+        // > image may be async, although the render steps in the HTML spec act as if it’s
+        // > synchronous.
+        //
+        // The images are made by the renderer, so those steps wait for it to say that it has
+        // rendered them. They are in `Self::old_state_was_captured`.
+        let transition = Trusted::new(self);
+        self.global().run_steps_after_a_timeout(
+            DOMString::from("view-transition-capture"),
+            CAPTURE_TIMEOUT_MS,
+            move |cx, _| {
+                let transition = transition.root();
+                if transition.phase.get() != Phase::PendingCapture
+                    || transition.capture_state.get() == CaptureState::Captured
+                {
+                    return;
+                }
+                transition.skip(
+                    cx,
+                    SkipReason::Error(Error::Timeout(Some(
+                        "The old state of the view transition was not rendered in time".into(),
+                    ))),
+                );
+            },
+        );
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-the-old-state>
+    fn capture_the_old_state(&self, cx: &mut JSContext) -> Result<(), ()> {
+        let window = self.document.window();
+        let elements = self.query_elements(cx);
+
+        // Step 5. If the snapshot containing block size exceeds an implementation-defined
+        // maximum, then return failure.
+        //
+        // There is nothing to capture in a viewport without an area either.
+        let (width, height) = elements.snapshot_containing_block_size;
+        if width <= 0. || height <= 0. {
+            return Err(());
+        }
+
+        // Step 6. Set transition’s initial snapshot containing block size to the snapshot
+        // containing block size.
+        self.initial_snapshot_containing_block_size
+            .set(elements.snapshot_containing_block_size);
+
+        // Step 7. For each element of every element that is connected, and has a node
+        // document equal to document, in paint order:
+        let mut used_transition_names = FxHashSet::default();
+        let mut capture_elements = Vec::new();
+        for element in elements.elements.iter() {
+            // Step 7.2. If element has more than one box fragment, then continue.
+            if element.fragment_count > 1 {
+                continue;
+            }
+            // Step 7.5. If usedTransitionNames contains transitionName, then: [..] return
+            // failure.
+            if !used_transition_names.insert(element.name.clone()) {
+                return Err(());
+            }
+            capture_elements.push(element);
+        }
+
+        // Step 8. For each element in captureElements:
+        let mut captures = ViewTransitionCaptures {
+            paint_snapshots_in_place: true,
+            ..Default::default()
+        };
+        let mut image_updates = Vec::new();
+        let mut named_elements = Vec::new();
+        for element in capture_elements {
+            // Step 8.2. Set capture’s old image to the result of capturing the image of
+            // element.
+            let Some(image_key) = window
+                .paint_api()
+                .generate_image_key_blocking(window.webview_id())
+            else {
+                self.state()
+                    .delete_images(captures.root.iter().chain(captures.elements.values()));
+                return Err(());
+            };
+            image_updates.push(ImageUpdate::AddSnapshotImage(image_key));
+            if element.is_root {
+                captures.root = Some(image_key);
+            } else {
+                let node = node_of(element);
+                captures.elements.insert(node.to_opaque(), image_key);
+            }
+
+            named_elements.push(CapturedElement {
+                name: element.name.clone(),
+                // Step 8.4. Set capture’s old width to originalRect’s width.
+                // Step 8.5. Set capture’s old height to originalRect’s height.
+                old_image: Some(ViewTransitionImage {
+                    image_key,
+                    width: element.width,
+                    height: element.height,
+                }),
+                // Step 8.6. Set capture’s old transform to a <transform-function> that
+                // would map element’s border box from the snapshot containing block origin
+                // to its current visual position.
+                // Steps 8.7 to 8.12. Set capture's old writing-mode [..]
+                old_geometry: Some(CapturedGeometry::new(element)),
+                new_element: None,
+                new_image_key: None,
+                new_pseudo_element: None,
+            });
+        }
+
+        if !image_updates.is_empty() {
+            window
+                .paint_api()
+                .update_images(window.webview_id().into(), image_updates.into());
+        }
+        *self.named_elements.borrow_mut() = named_elements;
+        window.layout().set_view_transition_captures(Some(captures));
+        self.capture_state.set(CaptureState::WaitingForDisplayList);
+        Ok(())
+    }
+
+    /// The rest of <https://drafts.csswg.org/css-view-transitions-1/#setup-view-transition>,
+    /// once the images of the old state exist.
+    fn old_state_was_captured(&self, cx: &mut JSContext) {
+        self.capture_state.set(CaptureState::Captured);
+
+        // The images are complete. Stop the renderer from making them again from whatever
+        // it renders next, by giving it a display list that does not capture them.
+        self.document
+            .window()
+            .layout()
+            .set_view_transition_captures(None);
+        self.document
+            .update_the_rendering_outside_of_a_rendering_update(cx);
+
+        // > 1. If transition’s phase is "done", then abort these steps.
+        if self.phase.get() == Phase::Done {
+            return;
+        }
+        // > 2. schedule the update callback for transition.
+        self.schedule_the_update_callback();
+        // > 3. Flush the update callback queue.
+        self.document
+            .flush_view_transition_update_callback_queue(cx);
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#schedule-the-update-callback>
+    fn schedule_the_update_callback(&self) {
+        // Step 1. Append transition to transition’s relevant settings object’s update
+        // callback queue.
+        self.state()
+            .update_callback_queue
+            .borrow_mut()
+            .push(Dom::from_ref(self));
+
+        // Step 2. Queue a global task on the DOM manipulation task source, given
+        // transition’s relevant global object, to flush the update callback queue.
+        let document = Trusted::new(&*self.document);
+        self.global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(
+                task!(flush_view_transition_update_callback_queue: move |cx| {
+                    document.root().flush_view_transition_update_callback_queue(cx);
+                }),
+            );
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback>
+    fn call_the_update_callback(&self, cx: &mut JSContext) {
+        // Step 1. Assert: transition’s phase is "done", or before "update-callback-called".
+        debug_assert!(matches!(
+            self.phase.get(),
+            Phase::Done | Phase::PendingCapture
+        ));
+
+        // Step 2. If transition’s phase is not "done", then set transition’s phase to
+        // "update-callback-called".
+        if self.phase.get() != Phase::Done {
+            self.phase.set(Phase::UpdateCallbackCalled);
+        }
+
+        let global = self.global();
+        let mut realm = enter_auto_realm(cx, &*global);
+        let cx = &mut realm.current_realm();
+
+        // Step 3. Let callbackPromise be null.
+        // Step 4. If transition’s update callback is null, then set callbackPromise to a
+        // promise resolved with undefined, in transition’s relevant Realm.
+        // Step 5. Otherwise, set callbackPromise to the result of invoking transition’s
+        // update callback.
+        let callback_promise = match &self.update_callback {
+            None => {
+                let promise = Promise::new_in_realm(cx);
+                promise.resolve_native(cx, &());
+                promise
+            },
+            Some(callback) => match callback.Call__(cx, ExceptionHandling::Rethrow) {
+                Ok(promise) => promise,
+                Err(error) => {
+                    // An exception that the callback throws is a rejection of its promise.
+                    let promise = Promise::new_in_realm(cx);
+                    promise.reject_error(cx, error);
+                    promise
+                },
+            },
+        };
+
+        // Steps 6 to 8. React to callbackPromise with fulfillSteps and rejectSteps.
+        let handler = PromiseNativeHandler::new(
+            cx,
+            &global,
+            Some(Box::new(UpdateCallbackHandler {
+                transition: Dom::from_ref(self),
+                is_rejection: false,
+            })),
+            Some(Box::new(UpdateCallbackHandler {
+                transition: Dom::from_ref(self),
+                is_rejection: true,
+            })),
+        );
+        callback_promise.append_native_handler(cx, &handler);
+
+        // <https://drafts.csswg.org/css-view-transitions-1/#skip-a-transition-after-a-timeout>
+        if self.phase.get() == Phase::UpdateCallbackCalled {
+            let transition = Trusted::new(self);
+            global.run_steps_after_a_timeout(
+                DOMString::from("view-transition-update-callback"),
+                UPDATE_CALLBACK_TIMEOUT_MS,
+                move |cx, _| {
+                    let transition = transition.root();
+                    // > 1. If transition’s phase is "done", then return.
+                    //
+                    // A transition that is animating is not waiting for its callback.
+                    if transition.phase.get() != Phase::UpdateCallbackCalled {
+                        return;
+                    }
+                    // > 2. Skip transition with a "TimeoutError" DOMException.
+                    transition.skip(
+                        cx,
+                        SkipReason::Error(Error::Timeout(Some(
+                            "The update callback of the view transition took too long".into(),
+                        ))),
+                    );
+                },
+            );
+        }
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#activate-view-transition>
+    fn activate(&self, cx: &mut JSContext) {
+        // Step 1. If transition’s phase is "done", then return.
+        if self.phase.get() == Phase::Done {
+            return;
+        }
+
+        // Step 2. Set transition’s relevant global object’s associated document’s rendering
+        // suppression for view transitions to false.
+        self.state().rendering_suppressed.set(false);
+
+        // Step 3. If transition’s initial snapshot containing block size is not equal to
+        // the snapshot containing block size, then skip transition with an
+        // "InvalidStateError" DOMException in transition’s relevant Realm, and return.
+        let elements = self.query_elements(cx);
+        if elements.snapshot_containing_block_size
+            != self.initial_snapshot_containing_block_size.get()
+        {
+            return self.skip(
+                cx,
+                SkipReason::Error(Error::InvalidState(Some(
+                    "The viewport was resized during the view transition".into(),
+                ))),
+            );
+        }
+
+        // Step 4. Capture the new state for transition. If failure is returned, then skip
+        // transition with an "InvalidStateError" DOMException in transition’s relevant
+        // Realm, and return.
+        //
+        // Step 5. For each capturedElement of transition’s named elements' values: If
+        // capturedElement’s new element is not null, then set capturedElement’s new
+        // element’s captured in a view transition to true.
+        //
+        // Step 6. Setup transition pseudo-elements for transition.
+        //
+        // Step 7. Update pseudo-element styles for transition. If failure is returned, then
+        // skip the view transition for transition with an "InvalidStateError" DOMException
+        // in transition’s relevant Realm, and return.
+        let result = self
+            .capture_the_new_state(&elements)
+            .and_then(|_| self.setup_transition_pseudo_elements(cx))
+            .and_then(|_| self.update_pseudo_element_styles(cx, &elements));
+        if result.is_err() {
+            return self.skip(
+                cx,
+                SkipReason::Error(Error::InvalidState(Some(
+                    "Could not capture the new state of the view transition".into(),
+                ))),
+            );
+        }
+
+        // Step 8. Set transition’s phase to "animating".
+        self.phase.set(Phase::Animating);
+
+        // The animations of the pseudo-elements only exist once their styles are computed,
+        // and a transition without animations is finished. Compute them now, so that they
+        // are there for the first transition frame.
+        self.document.window().layout_reflow(cx, QueryMsg::BoxArea);
+        self.document
+            .add_rendering_update_reason(RenderingUpdateReason::ViewTransitionOperationPending);
+
+        // Step 9. Resolve transition’s ready promise.
+        self.ready.resolve_native(cx, &());
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-the-new-state>
+    fn capture_the_new_state(&self, elements: &ViewTransitionElements) -> Result<(), ()> {
+        let mut named_elements = self.named_elements.borrow_mut();
+        let mut used_transition_names = FxHashSet::default();
+
+        // Step 4. For each element of every element that is connected, and has a node
+        // document equal to document, in paint order:
+        for element in elements.elements.iter() {
+            // Step 4.4. If element has more than one box fragment, then continue.
+            if element.fragment_count > 1 {
+                continue;
+            }
+            // Step 4.5. If usedTransitionNames contains transitionName, then return failure.
+            if !used_transition_names.insert(element.name.clone()) {
+                return Err(());
+            }
+
+            // Step 4.7. If namedElements[transitionName] does not exist, then set
+            // namedElements[transitionName] to a new captured element struct.
+            let index = named_elements
+                .iter()
+                .position(|captured_element| captured_element.name == element.name)
+                .unwrap_or_else(|| {
+                    named_elements.push(CapturedElement {
+                        name: element.name.clone(),
+                        old_image: None,
+                        old_geometry: None,
+                        new_element: None,
+                        new_image_key: None,
+                        new_pseudo_element: None,
+                    });
+                    named_elements.len() - 1
+                });
+
+            // Step 4.8. Set namedElements[transitionName]'s new element to element.
+            let node = node_of(element);
+            let Some(new_element) = node.downcast::<Element>() else {
+                return Err(());
+            };
+            named_elements[index].new_element = Some(Dom::from_ref(new_element));
+        }
+        Ok(())
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#setup-transition-pseudo-elements>
+    fn setup_transition_pseudo_elements(&self, cx: &mut JSContext) -> Result<(), ()> {
+        let document = &*self.document;
+        let window = document.window();
+        let shadow_root = document.ensure_view_transition_shadow_root(cx).ok_or(())?;
+        let shadow_root = shadow_root.upcast::<Node>();
+        let mut pseudo_element_nodes = FxHashSet::default();
+        let mut create = |cx: &mut JSContext,
+                          parent: &Node,
+                          local_name: LocalName,
+                          id: Option<String>,
+                          pseudo_element: Option<PseudoElement>|
+         -> Result<DomRoot<Element>, ()> {
+            let element = Element::create(
+                cx,
+                QualName::new(None, ns!(html), local_name),
+                None,
+                document,
+                ElementCreator::ScriptCreated,
+                CustomElementCreationMode::Asynchronous,
+                None,
+            );
+            if let Some(id) = id {
+                element.set_atomic_attribute(cx, &local_name!("id"), id.into());
+            }
+            parent
+                .AppendChild(cx, element.upcast::<Node>())
+                .map_err(|_| ())?;
+            if let Some(pseudo_element) = pseudo_element {
+                element
+                    .upcast::<Node>()
+                    .set_implemented_pseudo_element(pseudo_element);
+                pseudo_element_nodes.insert(element.upcast::<Node>().to_opaque());
+            }
+            Ok(element)
+        };
+
+        // The rules of this transition in the dynamic view transition style sheet. They go
+        // before the pseudo-element tree, so that it is never styled without them.
+        let style_element = create(cx, shadow_root, local_name!("style"), None, None)?;
+        self.style_element.set(Some(&style_element));
+
+        // Step 2. Set document’s show view transition tree to true.
+        let transition_root = create(
+            cx,
+            shadow_root,
+            local_name!("div"),
+            None,
+            Some(PseudoElement::ViewTransition),
+        )?;
+        self.transition_root.set(Some(&transition_root));
+
+        // Step 3. For each transitionName → capturedElement of transition’s named elements:
+        let mut image_updates = Vec::new();
+        for (index, captured_element) in self.named_elements.borrow_mut().iter_mut().enumerate() {
+            let name = PtName::from_atom(&captured_element.name);
+
+            // Step 3.1. Let group be a new ::view-transition-group(), with its view
+            // transition name set to transitionName.
+            // Step 3.2. Append group to transition’s transition root pseudo-element.
+            let group = create(
+                cx,
+                transition_root.upcast(),
+                local_name!("div"),
+                Some(format!("g{index}")),
+                Some(PseudoElement::ViewTransitionGroup(name)),
+            )?;
+
+            // Step 3.3. Let imagePair be a new ::view-transition-image-pair(), with its view
+            // transition name set to transitionName.
+            // Step 3.4. Append imagePair to group.
+            let image_pair = create(
+                cx,
+                group.upcast(),
+                local_name!("div"),
+                Some(format!("p{index}")),
+                Some(PseudoElement::ViewTransitionImagePair(name)),
+            )?;
+
+            // Step 3.5. If capturedElement’s old image is not null, then:
+            if let Some(old_image) = captured_element.old_image {
+                // Step 3.5.1. Let old be a new ::view-transition-old(), with its view
+                // transition name set to transitionName, displaying capturedElement’s old
+                // image as its replaced content.
+                // Step 3.5.2. Append old to imagePair.
+                let old = create(
+                    cx,
+                    image_pair.upcast(),
+                    local_name!("div"),
+                    Some(format!("o{index}")),
+                    Some(PseudoElement::ViewTransitionOld(name)),
+                )?;
+                old.upcast::<Node>()
+                    .set_view_transition_image(Some(old_image));
+            }
+
+            // Step 3.6. If capturedElement’s new element is not null, then:
+            if captured_element.new_element.is_some() {
+                // Step 3.6.1. Let new be a new ::view-transition-new(), with its view
+                // transition name set to transitionName.
+                // Step 3.6.2. Append new to imagePair.
+                let new = create(
+                    cx,
+                    image_pair.upcast(),
+                    local_name!("div"),
+                    Some(format!("n{index}")),
+                    Some(PseudoElement::ViewTransitionNew(name)),
+                )?;
+                captured_element.new_pseudo_element = Some(Dom::from_ref(&*new));
+
+                // The image of the new element is one that the renderer makes again in
+                // each frame, see `Self::update_pseudo_element_styles`.
+                let image_key = window
+                    .paint_api()
+                    .generate_image_key_blocking(window.webview_id())
+                    .ok_or(())?;
+                image_updates.push(ImageUpdate::AddSnapshotImage(image_key));
+                captured_element.new_image_key = Some(image_key);
+            }
+        }
+        if !image_updates.is_empty() {
+            window
+                .paint_api()
+                .update_images(window.webview_id().into(), image_updates.into());
+        }
+
+        *self.pseudo_element_nodes.borrow_mut() = pseudo_element_nodes;
+        Ok(())
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#update-pseudo-element-styles>
+    ///
+    /// The rules that
+    /// <https://drafts.csswg.org/css-view-transitions-1/#setup-transition-pseudo-elements>
+    /// adds to the dynamic view transition style sheet are made here as well, as they are
+    /// all in one `<style>` element.
+    fn update_pseudo_element_styles(
+        &self,
+        cx: &mut JSContext,
+        elements: &ViewTransitionElements,
+    ) -> Result<(), ()> {
+        let elements_by_node: FxHashMap<OpaqueNode, &ViewTransitionElement> = elements
+            .elements
+            .iter()
+            .map(|element| {
+                let node = node_of(element);
+                (node.to_opaque(), element)
+            })
+            .collect();
+
+        let mut captures = ViewTransitionCaptures::default();
+        let mut css = String::new();
+
+        // Step 1. For each transitionName → capturedElement of transition’s named elements:
+        for (index, captured_element) in self.named_elements.borrow().iter().enumerate() {
+            // Step 1.2. If capturedElement’s new element is null, then: Set width to
+            // capturedElement’s old width. [..]
+            let geometry = match &captured_element.new_element {
+                None => captured_element.old_geometry.clone().ok_or(())?,
+                // Step 1.3. Otherwise:
+                Some(new_element) => {
+                    // Step 1.3.1. Return failure if any of the following conditions are
+                    // true:
+                    //  - capturedElement’s new element has a flat tree ancestor that skips
+                    //    its contents.
+                    //  - capturedElement’s new element is not rendered.
+                    //  - capturedElement has more than one box fragment.
+                    //
+                    // An element which changed its view transition name since the new
+                    // state was captured is not in `elements` either, like one which is not
+                    // rendered. That is not a failure in the specification, where the
+                    // element is captured regardless of its name from then on.
+                    let new_node = new_element.upcast::<Node>();
+                    let element = elements_by_node.get(&new_node.to_opaque()).ok_or(())?;
+                    if element.fragment_count > 1 {
+                        return Err(());
+                    }
+
+                    // Step 1.6. If capturedElement’s new element is not null, then: Let new
+                    // be the ::view-transition-new() with the view transition name
+                    // transitionName. Set new’s replaced element content to the result of
+                    // capturing the image of capturedElement’s new element.
+                    let image_key = captured_element.new_image_key.ok_or(())?;
+                    if element.is_root {
+                        captures.root = Some(image_key);
+                    } else {
+                        captures.elements.insert(new_node.to_opaque(), image_key);
+                    }
+                    if let Some(new_pseudo_element) = &captured_element.new_pseudo_element {
+                        let node = new_pseudo_element.upcast::<Node>();
+                        let image = Some(ViewTransitionImage {
+                            image_key,
+                            width: element.width,
+                            height: element.height,
+                        });
+                        if node.set_view_transition_image(image) {
+                            node.dirty(cx.no_gc(), NodeDamage::Other);
+                        }
+                    }
+
+                    // Steps 1.3.2 to 1.3.11. Let newRect be the snapshot containing block if
+                    // capturedElement’s new element is the document element, otherwise,
+                    // capturedElement’s border box. Set width to the current width of
+                    // newRect. [..]
+                    CapturedGeometry::new(element)
+                },
+            };
+
+            // Step 1.4. If capturedElement’s group styles rule is null, then set
+            // capturedElement’s group styles rule to a new CSSStyleRule representing the
+            // following CSS, and append it to transition’s relevant global object’s
+            // associated document’s dynamic view transition style sheet. Otherwise, update
+            // capturedElement’s group styles rule to match the following CSS:
+            let style = &geometry.style;
+            let _ = writeln!(
+                css,
+                "#g{index} {{ width: {}px; height: {}px; transform: {}; writing-mode: {}; \
+                 direction: {}; text-orientation: {}; mix-blend-mode: {}; \
+                 backdrop-filter: {}; color-scheme: {}; }}",
+                geometry.width,
+                geometry.height,
+                geometry.transform_property_value(),
+                style.writing_mode,
+                style.direction,
+                style.text_orientation,
+                style.mix_blend_mode,
+                style.backdrop_filter,
+                style.color_scheme,
+            );
+
+            // The rest are the rules of "setup transition pseudo-elements", which do not
+            // change during the transition.
+            let has_new = captured_element.new_element.is_some();
+            match (&captured_element.old_geometry, has_new) {
+                // > If capturedElement’s old image is null, then: [..] Set capturedElement’s
+                // > image animation name rule to a new CSSStyleRule representing the
+                // > following CSS [..]
+                (None, _) => {
+                    let _ = writeln!(
+                        css,
+                        "#n{index} {{ animation-name: -ua-view-transition-fade-in; }}"
+                    );
+                },
+                // > If capturedElement’s new element is null, then: [..]
+                (Some(_), false) => {
+                    let _ = writeln!(
+                        css,
+                        "#o{index} {{ animation-name: -ua-view-transition-fade-out; }}"
+                    );
+                },
+                // > If both of capturedElement’s old image and new element are not null,
+                // > then:
+                (Some(old_geometry), true) => {
+                    let mut animation_name = String::new();
+                    let _ = serialize_identifier(
+                        &format!("-ua-view-transition-group-anim-{}", captured_element.name),
+                        &mut animation_name,
+                    );
+                    let _ = writeln!(
+                        css,
+                        "@keyframes {animation_name} {{ from {{ transform: {}; width: {}px; \
+                         height: {}px; backdrop-filter: {}; }} }}\n\
+                         #g{index} {{ animation-name: {animation_name}; }}\n\
+                         #p{index} {{ isolation: isolate; }}\n\
+                         #o{index} {{ animation-name: -ua-view-transition-fade-out, \
+                         -ua-mix-blend-mode-plus-lighter; }}\n\
+                         #n{index} {{ animation-name: -ua-view-transition-fade-in, \
+                         -ua-mix-blend-mode-plus-lighter; }}",
+                        old_geometry.transform_property_value(),
+                        old_geometry.width,
+                        old_geometry.height,
+                        old_geometry.style.backdrop_filter,
+                    );
+                },
+            }
+        }
+
+        if *self.dynamic_style.borrow() != css {
+            if let Some(style_element) = self.style_element.get() {
+                style_element
+                    .upcast::<Node>()
+                    .set_text_content_for_element(cx, Some(DOMString::from(css.as_str())));
+            }
+            *self.dynamic_style.borrow_mut() = css;
+        }
+
+        self.document
+            .window()
+            .layout()
+            .set_view_transition_captures(Some(captures));
+        Ok(())
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#handle-transition-frame>
+    fn handle_transition_frame(&self, cx: &mut JSContext) {
+        // Step 2. Let hasActiveAnimations be a boolean, initially false.
+        // Step 3. For each element of transition’s transition root pseudo-element’s
+        // inclusive descendants: For each animation whose timeline is a document timeline
+        // associated with document, and contains at least one associated effect whose
+        // effect target is element, set hasActiveAnimations to true if any of the following
+        // conditions are true:
+        //  - animation’s play state is paused or running.
+        //  - document’s pending animation event queue has any events associated with
+        //    animation.
+        let has_active_animations = self
+            .document
+            .animation_manager()
+            .has_active_animations_for_nodes(&self.pseudo_element_nodes.borrow());
+
+        // Step 4. If hasActiveAnimations is false:
+        if !has_active_animations {
+            // Step 4.1. Set transition’s phase to "done".
+            self.phase.set(Phase::Done);
+            // Step 4.2. Clear view transition transition.
+            self.clear(cx);
+            // Step 4.3. Resolve transition’s finished promise.
+            self.finished.resolve_native(cx, &());
+            // Step 4.4. Return.
+            return;
+        }
+
+        // Step 5. If transition’s initial snapshot containing block size is not equal to
+        // the snapshot containing block size, then skip the view transition for transition
+        // with an "InvalidStateError" DOMException in transition’s relevant Realm, and
+        // return.
+        let elements = self.query_elements(cx);
+        if elements.snapshot_containing_block_size
+            != self.initial_snapshot_containing_block_size.get()
+        {
+            return self.skip(
+                cx,
+                SkipReason::Error(Error::InvalidState(Some(
+                    "The viewport was resized during the view transition".into(),
+                ))),
+            );
+        }
+
+        // Step 6. Update pseudo-element styles for transition. If failure is returned, then
+        // skip the view transition for transition with an "InvalidStateError" DOMException
+        // in transition’s relevant Realm, and return.
+        if self.update_pseudo_element_styles(cx, &elements).is_err() {
+            self.skip(
+                cx,
+                SkipReason::Error(Error::InvalidState(Some(
+                    "An element of the view transition is no longer rendered".into(),
+                ))),
+            );
+        }
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#skip-the-view-transition>
+    fn skip(&self, cx: &mut JSContext, reason: SkipReason) {
+        // Step 2. Assert: transition’s phase is not "done".
+        debug_assert_ne!(self.phase.get(), Phase::Done);
+        if self.phase.get() == Phase::Done {
+            return;
+        }
+
+        // Step 3. If transition’s phase is before "update-callback-called", then schedule
+        // the update callback for transition.
+        if self.phase.get() < Phase::UpdateCallbackCalled {
+            self.schedule_the_update_callback();
+        }
+
+        // Step 4. Set rendering suppression for view transitions to false.
+        //
+        // The suppression is the one of the active view transition of the document, which a
+        // transition that is skipped before it becomes that one has nothing to do with.
+        let is_active = self
+            .state()
+            .active
+            .get()
+            .is_some_and(|active| &*active == self);
+        if is_active {
+            self.state().rendering_suppressed.set(false);
+            // Step 5. If document’s active view transition is transition, Clear view
+            // transition transition.
+            self.clear(cx);
+        }
+
+        // Step 6. Set transition’s phase to "done".
+        self.phase.set(Phase::Done);
+
+        // Step 7. Reject transition’s ready promise with reason.
+        match reason {
+            SkipReason::Error(error) => self.ready.reject_error(cx, error),
+            SkipReason::Value(value) => self.ready.reject(cx, value),
+        }
+
+        // Step 8. Resolve transition’s finished promise with the result of reacting to
+        // transition’s update callback done promise: If the promise was fulfilled, then
+        // return undefined.
+        let global = self.global();
+        let mut realm = enter_auto_realm(cx, &*global);
+        let cx = &mut realm.current_realm();
+        let handler = PromiseNativeHandler::new(
+            cx,
+            &global,
+            Some(Box::new(FinishedHandler {
+                transition: Dom::from_ref(self),
+                is_rejection: false,
+            })),
+            Some(Box::new(FinishedHandler {
+                transition: Dom::from_ref(self),
+                is_rejection: true,
+            })),
+        );
+        self.update_callback_done
+            .append_native_handler(cx, &handler);
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#clear-view-transition>
+    fn clear(&self, cx: &mut JSContext) {
+        let state = self.state();
+        let window = self.document.window();
+
+        // Step 3. For each capturedElement of transition’s named elements' values: If
+        // capturedElement’s new element is not null, then set capturedElement’s new
+        // element’s captured in a view transition to false.
+        window.layout().set_view_transition_captures(None);
+
+        // Step 3.2. For each style of capturedElement’s style definitions: If style is not
+        // null, and style is in document’s dynamic view transition style sheet, then remove
+        // style from document’s dynamic view transition style sheet.
+        if let Some(style_element) = self.style_element.take() {
+            style_element.upcast::<Node>().remove_self(cx);
+        }
+
+        // Step 4. Set document’s show view transition tree to false.
+        if let Some(transition_root) = self.transition_root.take() {
+            transition_root.upcast::<Node>().remove_self(cx);
+        }
+        self.pseudo_element_nodes.borrow_mut().clear();
+        self.dynamic_style.borrow_mut().clear();
+
+        // The images are no longer needed, once the renderer has a display list without
+        // them.
+        let named_elements = std::mem::take(&mut *self.named_elements.borrow_mut());
+        state.delete_images(named_elements.iter().flat_map(|captured_element| {
+            captured_element
+                .old_image
+                .iter()
+                .map(|image| &image.image_key)
+                .chain(captured_element.new_image_key.iter())
+        }));
+        self.capture_state.set(CaptureState::Captured);
+
+        // Step 5. Set document’s active view transition to null.
+        state.active.set(None);
+        self.document
+            .add_rendering_update_reason(RenderingUpdateReason::ViewTransitionOperationPending);
+    }
+}
+
+impl DocumentViewTransitions {
+    /// Delete the given images of a transition once nothing shows them anymore.
+    fn delete_images<'a>(&self, image_keys: impl Iterator<Item = &'a ImageKey>) {
+        self.images_to_delete
+            .borrow_mut()
+            .extend(image_keys.map(|image_key| (None, *image_key)));
+        if !self.images_to_delete.borrow().is_empty() {
+            self.watching_rendering_updates.set(true);
+        }
+    }
+}
+
+impl Document {
+    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition>
+    pub(crate) fn start_view_transition(
+        &self,
+        cx: &mut JSContext,
+        update_callback: Option<RootedCallback<ViewTransitionUpdateCallback>>,
+    ) -> DomRoot<ViewTransition> {
+        // Step 1. Let transition be a new ViewTransition object in this’s relevant Realm.
+        // Step 2. If updateCallback is provided, set transition’s update callback to
+        // updateCallback.
+        let transition = ViewTransition::new(cx, self, update_callback);
+        let state = self.view_transitions();
+
+        // Step 4. If document’s visibility state is "hidden", then skip transition with an
+        // "InvalidStateError" DOMException, and return transition.
+        //
+        // The same goes for a document that is not fully active, which is never rendered.
+        if self.VisibilityState() == DocumentVisibilityState::Hidden || !self.is_fully_active() {
+            transition.skip(
+                cx,
+                SkipReason::Error(Error::InvalidState(Some(
+                    "The document is not visible".into(),
+                ))),
+            );
+            return transition;
+        }
+
+        // Step 5. If document’s active view transition is not null, then skip that view
+        // transition with an "AbortError" DOMException in this’s relevant Realm.
+        if let Some(active) = state.active.get() {
+            active.skip(
+                cx,
+                SkipReason::Error(Error::Abort(Some(
+                    "Another view transition was started".into(),
+                ))),
+            );
+        }
+
+        // Step 6. Set document’s active view transition to transition.
+        //
+        // > Note: The view transition process continues in setup view transition, via
+        // > perform pending transition operations.
+        state.active.set(Some(&transition));
+        self.add_rendering_update_reason(RenderingUpdateReason::ViewTransitionOperationPending);
+
+        // Step 7. Return transition.
+        transition
+    }
+
+    /// The element that is the given view transition pseudo-element of the given element,
+    /// which the document element has while its document has a view transition that is
+    /// animating.
+    pub(crate) fn view_transition_pseudo_element(
+        &self,
+        originating_element: &Element,
+        pseudo_element: PseudoElement,
+    ) -> Option<DomRoot<Element>> {
+        let transition = self.view_transitions().active.get()?;
+        let transition_root = transition.transition_root.get()?;
+        if self.GetDocumentElement().as_deref() != Some(originating_element) {
+            return None;
+        }
+        transition_root
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+            .filter_map(DomRoot::downcast::<Element>)
+            .find(|element| {
+                element.upcast::<Node>().implemented_pseudo_element() == Some(pseudo_element)
+            })
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions>
+    #[inline]
+    pub(crate) fn rendering_suppressed_for_view_transitions(&self) -> bool {
+        self.view_transitions().rendering_suppressed.get()
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#perform-pending-transition-operations>
+    pub(crate) fn perform_pending_view_transition_operations(&self, cx: &mut JSContext) {
+        // Step 1. If document’s active view transition is not null, then:
+        let Some(transition) = self.view_transitions().active.get() else {
+            return;
+        };
+        match transition.phase.get() {
+            // Step 1.1. If document’s active view transition’s phase is "pending-capture",
+            // then setup view transition for document’s active view transition.
+            Phase::PendingCapture => {
+                if transition.capture_state.get() == CaptureState::NotStarted {
+                    transition.setup(cx);
+                }
+            },
+            // Step 1.2. Otherwise, if document’s active view transition’s phase is
+            // "animating", then handle transition frame for document’s active view
+            // transition.
+            Phase::Animating => transition.handle_transition_frame(cx),
+            Phase::UpdateCallbackCalled | Phase::Done => {},
+        }
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#flush-the-update-callback-queue>
+    fn flush_view_transition_update_callback_queue(&self, cx: &mut JSContext) {
+        // Step 2. Set document’s update callback queue to an empty list.
+        let queue: Vec<_> = self
+            .view_transitions()
+            .update_callback_queue
+            .borrow_mut()
+            .drain(..)
+            .map(|transition| DomRoot::from_ref(&*transition))
+            .collect();
+        // Step 1. For each transition in document’s update callback queue, call the update
+        // callback given transition.
+        for transition in queue {
+            transition.call_the_update_callback(cx);
+        }
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#view-transition-page-visibility-change-steps>
+    pub(crate) fn run_view_transition_page_visibility_change_steps(&self) {
+        if self.view_transitions().active.get().is_none() {
+            return;
+        }
+        // Step 1. Queue a global task on the DOM manipulation task source, given document’s
+        // relevant global object, to perform the following steps:
+        let document = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(
+                task!(view_transition_page_visibility_change_steps: move |cx| {
+                    let document = document.root();
+                    // Step 1.1. If document’s visibility state is "hidden", then: If document’s
+                    // active view transition is not null, then skip document’s active view
+                    // transition with an "InvalidStateError" DOMException.
+                    if document.VisibilityState() != DocumentVisibilityState::Hidden {
+                        return;
+                    }
+                    if let Some(transition) = document.view_transitions().active.get() {
+                        transition.skip(
+                            cx,
+                            SkipReason::Error(Error::InvalidState(Some(
+                                "The document is no longer visible".into(),
+                            ))),
+                        );
+                    }
+                }),
+            );
+    }
+
+    /// The document went through "update the rendering" while its view transitions had
+    /// something to wait for: either the display list that captures the old state of a
+    /// transition, or one that no longer uses the images of a finished transition.
+    pub(crate) fn note_rendering_update_for_view_transitions(
+        &self,
+        cx: &mut JSContext,
+        phases: ReflowPhasesRun,
+        epoch: Epoch,
+    ) {
+        let state = self.view_transitions();
+        let window = self.window();
+        let built_display_list = phases.contains(ReflowPhasesRun::BuiltDisplayList);
+        let mut ask_for_epoch = false;
+
+        let transition = state.active.get().filter(|transition| {
+            transition.capture_state.get() == CaptureState::WaitingForDisplayList
+        });
+        if let Some(transition) = &transition {
+            if built_display_list {
+                transition
+                    .capture_state
+                    .set(CaptureState::WaitingForEpoch(epoch));
+                ask_for_epoch = true;
+            }
+        }
+
+        // A display list made after a transition is cleared does not use its images.
+        if built_display_list {
+            for (deletion_epoch, _) in state.images_to_delete.borrow_mut().iter_mut() {
+                if deletion_epoch.is_none() {
+                    *deletion_epoch = Some(epoch);
+                    ask_for_epoch = true;
+                }
+            }
+        }
+
+        if ask_for_epoch {
+            window.paint_api().notify_when_epoch_is_rendered(
+                self.webview_id(),
+                window.pipeline_id(),
+                epoch,
+            );
+        }
+
+        let waiting_for_capture = state.active.get().is_some_and(|transition| {
+            matches!(
+                transition.capture_state.get(),
+                CaptureState::WaitingForDisplayList | CaptureState::WaitingForEpoch(_)
+            )
+        });
+        state
+            .watching_rendering_updates
+            .set(waiting_for_capture || !state.images_to_delete.borrow().is_empty());
+
+        // No display list captures the old state of the transition, when layout is not
+        // allowed to make one for instance. The transition cannot go on without it.
+        if let Some(transition) = transition {
+            if !built_display_list {
+                transition.skip(
+                    cx,
+                    SkipReason::Error(Error::InvalidState(Some(
+                        "The document is not being rendered".into(),
+                    ))),
+                );
+            }
+        }
+    }
+
+    /// The renderer rendered a frame with the display list of the given epoch, which
+    /// [`Self::note_rendering_update_for_view_transitions`] asked to hear about.
+    pub(crate) fn handle_view_transition_epoch_rendered(&self, cx: &mut JSContext, epoch: Epoch) {
+        let state = self.view_transitions();
+
+        // The renderer no longer shows the images of the finished transitions that the
+        // display list of this epoch was the first one without.
+        let mut image_updates = Vec::new();
+        state
+            .images_to_delete
+            .borrow_mut()
+            .retain(|(deletion_epoch, image_key)| {
+                let delete = deletion_epoch.is_some_and(|deletion_epoch| deletion_epoch <= epoch);
+                if delete {
+                    image_updates.push(ImageUpdate::DeleteSnapshotImage(*image_key));
+                }
+                !delete
+            });
+        if !image_updates.is_empty() {
+            let window = self.window();
+            window
+                .paint_api()
+                .update_images(window.webview_id().into(), image_updates.into());
+        }
+
+        // The frame which captures the images of the old state of the active transition was
+        // rendered.
+        let Some(transition) = state.active.get() else {
+            return;
+        };
+        if let CaptureState::WaitingForEpoch(capture_epoch) = transition.capture_state.get() {
+            if capture_epoch <= epoch {
+                transition.old_state_was_captured(cx);
+            }
+        }
+    }
+
+    /// Give the renderer a new display list now, rather than in the next rendering update.
+    /// This is for the changes that a view transition makes to what is captured, while the
+    /// rendering of the document is suppressed.
+    fn update_the_rendering_outside_of_a_rendering_update(&self, cx: &mut JSContext) {
+        if self.is_render_blocked() || !self.is_fully_active() {
+            return;
+        }
+        if self.update_the_rendering(cx).0.needs_frame() {
+            self.window()
+                .paint_api()
+                .generate_frame(vec![self.webview_id().into()]);
+        }
+    }
+
+    /// The user agent shadow tree of the document element that the pseudo-element tree of a
+    /// view transition goes in, made if it does not exist. The children of the document
+    /// element are all in its one slot, so they are rendered as they are without it.
+    fn ensure_view_transition_shadow_root(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<ShadowRoot>> {
+        let document_element = self.GetDocumentElement()?;
+        if let Some(shadow_root) = self.view_transitions().shadow_root.get() {
+            if document_element
+                .shadow_root()
+                .is_some_and(|current| current == shadow_root)
+            {
+                return Some(shadow_root);
+            }
+        }
+        // A shadow tree that is not this one is not a place for the pseudo-elements.
+        if document_element.shadow_root().is_some() {
+            return None;
+        }
+
+        let shadow_root = document_element
+            .attach_shadow(
+                cx,
+                IsUserAgentWidget::Yes,
+                ShadowRootMode::Closed,
+                false,
+                false,
+                false,
+                SlotAssignmentMode::Named,
+            )
+            .ok()?;
+        shadow_root.upcast::<Node>().mark_in_ua_widget();
+
+        let slot = Element::create(
+            cx,
+            QualName::new(None, ns!(html), local_name!("slot")),
+            None,
+            self,
+            ElementCreator::ScriptCreated,
+            CustomElementCreationMode::Asynchronous,
+            None,
+        );
+        shadow_root
+            .upcast::<Node>()
+            .AppendChild(cx, slot.upcast::<Node>())
+            .ok()?;
+        document_element
+            .upcast::<Node>()
+            .dirty(cx.no_gc(), NodeDamage::Other);
+
+        self.view_transitions().shadow_root.set(Some(&shadow_root));
+        Some(shadow_root)
+    }
+}
+
+impl ViewTransitionMethods<crate::DomTypeHolder> for ViewTransition {
+    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-viewtransition-updatecallbackdone>
+    fn UpdateCallbackDone(&self, cx: &mut JSContext) -> RootedPromise {
+        self.update_callback_done.root(cx)
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-viewtransition-ready>
+    fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
+        self.ready.root(cx)
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-viewtransition-finished>
+    fn Finished(&self, cx: &mut JSContext) -> RootedPromise {
+        self.finished.root(cx)
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-viewtransition-skiptransition>
+    fn SkipTransition(&self, cx: &mut JSContext) {
+        // Step 1. If this's phase is not "done", then skip the view transition for this
+        // with an "AbortError" DOMException.
+        if self.phase.get() != Phase::Done {
+            self.skip(
+                cx,
+                SkipReason::Error(Error::Abort(Some("The view transition was skipped".into()))),
+            );
+        }
+    }
+}

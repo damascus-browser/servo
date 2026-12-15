@@ -124,6 +124,11 @@ pub enum PaintMessage {
         /// The new [`Epoch`] value.
         epoch: Epoch,
     },
+    /// Ask to be told, with `ScriptThreadMessage::ViewTransitionCaptureRendered`, once a
+    /// frame containing the display list of the given [`Epoch`] (or a later one) of the
+    /// given `Pipeline` has been rendered. This is how a view transition learns that the
+    /// images of its old state have really been captured.
+    NotifyWhenEpochIsRendered(WebViewId, PipelineId, Epoch),
     /// Inform WebRender of a new display list for the given pipeline.
     SendDisplayList {
         /// The [`WebViewId`] that this display list belongs to.
@@ -308,6 +313,23 @@ impl CrossProcessPaintApi {
             image_keys,
         )) {
             warn!("Error delaying frames for canvas image updates {error:?}");
+        }
+    }
+
+    /// Ask the renderer to notify the `ScriptThread` of the given `Pipeline` once a frame
+    /// containing the display list of the given [`Epoch`] has been rendered.
+    pub fn notify_when_epoch_is_rendered(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        epoch: Epoch,
+    ) {
+        if let Err(error) = self.0.send(PaintMessage::NotifyWhenEpochIsRendered(
+            webview_id,
+            pipeline_id,
+            epoch,
+        )) {
+            warn!("Error asking for a notification of a rendered epoch: {error:?}");
         }
     }
 
@@ -723,6 +745,12 @@ pub enum ImageUpdate {
     /// Update an [`ImageDescriptor`] for an existing image. This is used primarily
     /// to modify the data offset for image animations.
     UpdateImageForAnimation(ImageKey, ImageDescriptor),
+    /// Register an image that the renderer fills in itself, with the contents of a
+    /// stacking context of a display list. This is used for the captured images of
+    /// view transitions.
+    AddSnapshotImage(ImageKey),
+    /// Delete an image registered with [`ImageUpdate::AddSnapshotImage`].
+    DeleteSnapshotImage(ImageKey),
 }
 
 impl Debug for ImageUpdate {
@@ -745,6 +773,13 @@ impl Debug for ImageUpdate {
                 .debug_tuple("UpdateAnimation")
                 .field(image_key)
                 .field(image_desc)
+                .finish(),
+            Self::AddSnapshotImage(image_key) => {
+                f.debug_tuple("AddSnapshotImage").field(image_key).finish()
+            },
+            Self::DeleteSnapshotImage(image_key) => f
+                .debug_tuple("DeleteSnapshotImage")
+                .field(image_key)
                 .finish(),
         }
     }

@@ -221,6 +221,13 @@ pub(crate) struct StackingContextTree {
     /// for things like `overflow`. More clips may be created later during WebRender
     /// display list construction, but they are never added here.
     pub clip_store: StackingContextTreeClipStore,
+
+    /// The [`StackingContext`] of the `::view-transition` pseudo-element, when the document
+    /// has an active view transition. It is kept out of the root stacking context, because it
+    /// paints in the view transition layer: above everything else in the document, including
+    /// the top layer, and outside of the snapshot of the document element.
+    /// <https://drafts.csswg.org/css-view-transitions-1/#view-transition-stacking-layer>
+    pub view_transition_layer: Option<StackingContext>,
 }
 
 impl StackingContextTree {
@@ -285,6 +292,7 @@ impl StackingContextTree {
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
             clip_store: Default::default(),
+            view_transition_layer: None,
         };
 
         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
@@ -891,6 +899,12 @@ impl BoxFragment {
             &mut child_stacking_context,
             parent_info,
         );
+
+        if style.pseudo() == Some(PseudoElement::ViewTransition) {
+            child_stacking_context.sort();
+            stacking_context_tree.view_transition_layer = Some(child_stacking_context);
+            return;
+        }
 
         let mut stolen_children = vec![];
         if stacking_context_type != StackingContextType::StackingContext {

@@ -1190,7 +1190,7 @@ impl ScriptThread {
             // documents aren't currently correctly set to the visible state when navigating
 
             // doc's rendering is suppressed for view transitions; or
-            // TODO
+            || document.rendering_suppressed_for_view_transitions()
 
             // doc's node navigable doesn't currently have a rendering opportunity.
             //
@@ -1269,8 +1269,9 @@ impl ScriptThread {
             // > focus changed during ongoing navigation to false.
             document.focus_handler().perform_focus_fixup_rule(cx);
 
-            // TODO: Perform pending transition operations from
-            // https://drafts.csswg.org/css-view-transitions/#perform-pending-transition-operations.
+            // > 18. For each doc of docs, perform pending transition operations for doc.
+            // > [CSSVIEWTRANSITIONS]
+            document.perform_pending_view_transition_operations(cx);
 
             // > 19. For each doc of docs, run the update intersection observations steps for doc,
             // > passing in the relative high resolution time given now and
@@ -2018,6 +2019,12 @@ impl ScriptThread {
             ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(pipeline_id) => {
                 if let Some(document) = self.documents.borrow().find_document(pipeline_id) {
                     document.handle_no_longer_waiting_on_asynchronous_image_updates();
+                }
+            },
+            ScriptThreadMessage::ViewTransitionCaptureRendered(pipeline_id, epoch) => {
+                let document = self.documents.borrow().find_document(pipeline_id);
+                if let Some(document) = document {
+                    document.handle_view_transition_epoch_rendered(cx, epoch);
                 }
             },
             msg @ ScriptThreadMessage::SpawnPipeline(..) |

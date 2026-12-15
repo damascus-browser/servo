@@ -40,7 +40,7 @@ use layout_api::{
     OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
     ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry, SegmentGranularity,
-    TrustedNodeAddress, with_layout_state,
+    TrustedNodeAddress, ViewTransitionCaptures, ViewTransitionElements, with_layout_state,
 };
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
@@ -110,6 +110,7 @@ use crate::query::{
     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
     process_box_area_request, process_box_areas_request, process_client_rect_request,
     process_containing_block_descendant_query, process_containing_block_query,
+    process_view_transition_elements_query,
     process_current_css_zoom_query, process_effective_overflow_query,
     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
     process_resolved_font_style_query, process_resolved_style_request,
@@ -199,6 +200,9 @@ pub struct LayoutThread {
     /// layout requests a display list, it is produced unconditionally, even when the
     /// layout trees remain the same.
     need_new_display_list: Cell<bool>,
+
+    /// The elements that the document's active view transition captures, if there is one.
+    view_transition_captures: RefCell<Option<ViewTransitionCaptures>>,
 
     /// Whether or not cumulative containing blocks offsets have been set into the
     /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
@@ -385,6 +389,28 @@ impl Layout for LayoutThread {
                 return NodeRenderingType::NotRendered;
             };
             node.rendering_type()
+        })
+    }
+
+    fn set_view_transition_captures(&self, captures: Option<ViewTransitionCaptures>) {
+        if *self.view_transition_captures.borrow() == captures {
+            return;
+        }
+        *self.view_transition_captures.borrow_mut() = captures;
+        self.need_new_display_list.set(true);
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_view_transition_elements(&self) -> ViewTransitionElements {
+        with_layout_state(|| {
+            let fragment_tree = self.fragment_tree.borrow();
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let (Some(fragment_tree), Some(stacking_context_tree)) =
+                (fragment_tree.as_ref(), stacking_context_tree.as_ref())
+            else {
+                return Default::default();
+            };
+            process_view_transition_elements_query(self, fragment_tree, stacking_context_tree)
         })
     }
 
@@ -986,6 +1012,7 @@ impl LayoutThread {
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
+            view_transition_captures: Default::default(),
             need_new_stacking_context_tree: Cell::new(false),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
@@ -2118,6 +2145,7 @@ impl LayoutThread {
             paint_timing_handler,
             reflow_statistics,
             reflow_request.frame_focused,
+            self.view_transition_captures.borrow().as_ref(),
         );
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;

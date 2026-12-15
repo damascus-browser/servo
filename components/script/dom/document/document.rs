@@ -109,6 +109,7 @@ use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     NamedPropertyValue,
 };
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
+use crate::dom::bindings::codegen::Bindings::ViewTransitionBinding::ViewTransitionUpdateCallback;
 use crate::dom::bindings::codegen::Bindings::EventBinding::Event_Binding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElement_Binding::HTMLIFrameElementMethods;
@@ -156,6 +157,7 @@ use crate::dom::document::animation_manager::AnimationManager;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document::iframe_collection::IFrameCollection;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
+use crate::dom::document::viewtransition::{DocumentViewTransitions, ViewTransition};
 use crate::dom::document::websocket::WebSocket;
 use crate::dom::document_embedder_controls::DocumentEmbedderControls;
 use crate::dom::document_event_handler::DocumentEventHandler;
@@ -418,6 +420,9 @@ bitflags! {
         /// one more rendering update possibility after this happens, so that any potential screenshot
         /// reflects the up-to-date contents.
         const FontReadyPromiseFulfilled = 1 << 2;
+        /// A view transition of this [`Document`] has an operation to perform in the next
+        /// rendering update.
+        const ViewTransitionOperationPending = 1 << 3;
     }
 }
 
@@ -743,6 +748,8 @@ pub(crate) struct Document {
     ///     more rendering updates.
     #[no_trace]
     current_rendering_epoch: Cell<Epoch>,
+    /// The state of the view transitions of this [`Document`].
+    view_transitions: DocumentViewTransitions,
     /// The global custom element reaction stack for this script thread.
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
@@ -3630,7 +3637,15 @@ impl Document {
             current_rendering_epoch,
         );
 
+        if self.view_transitions.needs_notification_of_rendering_updates() {
+            self.note_rendering_update_for_view_transitions(cx, phases, current_rendering_epoch);
+        }
+
         (phases, statistics)
+    }
+
+    pub(crate) fn view_transitions(&self) -> &DocumentViewTransitions {
+        &self.view_transitions
     }
 
     pub(crate) fn handle_no_longer_waiting_on_asynchronous_image_updates(&self) {
@@ -4689,6 +4704,7 @@ impl Document {
             waiting_on_canvas_image_updates: Cell::new(false),
             root_removal_noted: Cell::new(true),
             current_rendering_epoch: Default::default(),
+            view_transitions: Default::default(),
             custom_element_reaction_stack,
             active_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
             creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
@@ -5834,7 +5850,7 @@ impl Document {
         // TODO ScreenOrientation hasn't implemented yet
 
         // Step 5 Run the view transition page visibility change steps with document.
-        // TODO ViewTransition hasn't implemented yet
+        self.run_view_transition_page_visibility_change_steps();
 
         // Step 6 Run any page visibility change steps which may be defined in other specifications, with visibility
         // state and document. Any other specs' visibility steps will go here.
@@ -7975,6 +7991,15 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         } else {
             None
         }
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition>
+    fn StartViewTransition(
+        &self,
+        cx: &mut JSContext,
+        update_callback: Option<RootedCallback<ViewTransitionUpdateCallback>>,
+    ) -> DomRoot<ViewTransition> {
+        self.start_view_transition(cx, update_callback)
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#font-face-source>

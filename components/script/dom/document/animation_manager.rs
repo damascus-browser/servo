@@ -776,6 +776,33 @@ impl AnimationManager {
         ));
     }
 
+    /// Whether any of the given nodes has a CSS animation or transition that is running,
+    /// paused or yet to start, or has an event of one that is yet to be dispatched. This is
+    /// what keeps a view transition going, see
+    /// <https://drafts.csswg.org/css-view-transitions-1/#handle-transition-frame>.
+    pub(crate) fn has_active_animations_for_nodes(&self, nodes: &FxHashSet<OpaqueNode>) -> bool {
+        let is_active = |state: &AnimationState| {
+            matches!(
+                state,
+                AnimationState::Pending | AnimationState::Running | AnimationState::Paused(_)
+            )
+        };
+        let has_active_animations = self.sets.sets.read().iter().any(|(key, set)| {
+            nodes.contains(&key.node) &&
+                (set.animations
+                    .iter()
+                    .any(|animation| is_active(&animation.state)) ||
+                    set.transitions
+                        .iter()
+                        .any(|transition| is_active(&transition.state)))
+        });
+        has_active_animations ||
+            self.pending_events
+                .borrow()
+                .iter()
+                .any(|event| nodes.contains(&event.node))
+    }
+
     pub(crate) fn running_animation_count(&self) -> usize {
         self.sets
             .sets

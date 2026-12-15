@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use euclid::Rect;
 use html5ever::LocalName;
+use layout_api::ViewTransitionImage;
 use rustc_hash::FxBuildHasher;
 use script_bindings::cell::DomRefCell;
 use style::selector_parser::PseudoElement;
@@ -60,6 +61,11 @@ pub(crate) struct NodeRareData {
     /// An example of this is the element matching the `::placeholder` selector.
     #[no_trace]
     pub(crate) implemented_pseudo_element: Option<PseudoElement>,
+
+    /// The image this node displays as its replaced content, if it is the element backing a
+    /// `::view-transition-old()` or `::view-transition-new()` pseudo-element.
+    #[no_trace]
+    pub(crate) view_transition_image: Option<ViewTransitionImage>,
 }
 
 #[derive(Default, JSTraceable, MallocSizeOf)]

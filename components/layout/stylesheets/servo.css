@@ -565,3 +565,71 @@ slot {
 *::selection {
   background: rgba(176, 214, 255, 1.0);
 }
+
+/*
+ * The global view transition user agent style sheet.
+ * https://drafts.csswg.org/css-view-transitions-1/#ua-styles
+ *
+ * These rules only parse when `layout.css.view-transitions.enabled` is set.
+ */
+:root {
+  view-transition-name: root;
+}
+
+/*
+ * The specification has `position: absolute` here, with the snapshot containing block as
+ * the containing block. This box is laid out in the document, where the viewport is what
+ * `position: fixed` is relative to.
+ */
+:root::view-transition {
+  position: fixed;
+  inset: 0;
+}
+
+:root::view-transition-group(*) {
+  position: absolute;
+  top: 0;
+  left: 0;
+  animation-duration: 0.25s;
+  animation-fill-mode: both;
+}
+
+:root::view-transition-image-pair(*) {
+  position: absolute;
+  inset: 0;
+}
+
+:root::view-transition-old(*),
+:root::view-transition-new(*) {
+  position: absolute;
+  inset-block-start: 0;
+  inline-size: 100%;
+  block-size: auto;
+}
+
+:root::view-transition-image-pair(*),
+:root::view-transition-old(*),
+:root::view-transition-new(*) {
+  animation-duration: inherit;
+  animation-fill-mode: inherit;
+  animation-delay: inherit;
+  animation-timing-function: inherit;
+  animation-iteration-count: inherit;
+  animation-direction: inherit;
+  animation-play-state: inherit;
+}
+
+/* Default cross-fade transition */
+@keyframes -ua-view-transition-fade-out {
+  to { opacity: 0; }
+}
+
+@keyframes -ua-view-transition-fade-in {
+  from { opacity: 0; }
+}
+
+/* Keyframes for blending when there are 2 images */
+@keyframes -ua-mix-blend-mode-plus-lighter {
+  from { mix-blend-mode: plus-lighter }
+  to { mix-blend-mode: plus-lighter }
+}

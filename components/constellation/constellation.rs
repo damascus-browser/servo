@@ -1507,6 +1507,15 @@ where
             EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
                 pipeline_ids,
             ) => self.handle_no_longer_waiting_on_asynchronous_image_updates(pipeline_ids),
+            EmbedderToConstellationMessage::ViewTransitionCaptureRendered(pipelines) => {
+                for (pipeline_id, epoch) in pipelines.into_iter() {
+                    if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
+                        let _ = pipeline.event_loop.send(
+                            ScriptThreadMessage::ViewTransitionCaptureRendered(pipeline_id, epoch),
+                        );
+                    }
+                }
+            },
             EmbedderToConstellationMessage::WebDriverCommand(command) => {
                 self.handle_webdriver_msg(command);
             },

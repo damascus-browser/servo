@@ -10,6 +10,7 @@ use std::fmt;
 use atomic_refcell::AtomicRef;
 use layout_api::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutDataTrait, LayoutElement, LayoutNode,
+    ViewTransitionImage,
     LayoutNodeType, PseudoElementChain, SVGElementData, TextAreaSize, TrustedNodeAddress,
 };
 use net_traits::image_cache::Image;
@@ -303,6 +304,10 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
 
     fn media_data(&self) -> Option<HTMLMediaData> {
         self.node.media_data()
+    }
+
+    fn view_transition_image(&self) -> Option<ViewTransitionImage> {
+        self.node.view_transition_image()
     }
 
     fn svg_data(&self) -> Option<SVGElementData<'dom>> {

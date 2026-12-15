@@ -12,11 +12,11 @@ use std::sync::Arc;
 use app_units::Au;
 use bitflags::bitflags;
 use embedder_traits::UntrustedNodeAddress;
-use euclid::{Point2D, Rect, Size2D, Vector2D};
+use euclid::{Point2D, Rect, Size2D, Vector2D, Vector3D};
 use layout_api::{
     AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
     LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, ScrollContainerQueryFlags,
-    ScrollContainerResponse, ScrollTimelineGeometry,
+    ScrollContainerResponse, ScrollTimelineGeometry, ViewTransitionElement, ViewTransitionElements,
 };
 use paint_api::display_list::ScrollTree;
 use script::layout_dom::ServoLayoutNode;
@@ -50,7 +50,8 @@ use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
 use style::values::specified::box_::DisplayInside;
 use style_traits::{CSSPixel, ParsingMode, ToCss};
-use webrender_api::units::{LayoutPixel, LayoutVector2D};
+use rustc_hash::FxHashMap;
+use webrender_api::units::{LayoutPixel, LayoutTransform, LayoutVector2D};
 
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
@@ -1881,4 +1882,84 @@ fn au_or_auto_sides(sides: PhysicalSides<Au>) -> PhysicalSides<AuOrAuto> {
         AuOrAuto::LengthPercentage(sides.bottom),
         AuOrAuto::LengthPercentage(sides.left),
     )
+}
+
+/// Find the rendered elements with a `view-transition-name`, in the order of the fragment
+/// tree, along with the geometry needed to capture them in a view transition.
+///
+/// TODO: The specification asks for paint order here, which differs from the order of the
+/// fragment tree when `z-index` reorders stacking contexts. This order only decides how the
+/// `::view-transition-group()` pseudo-elements of unrelated elements stack.
+pub(crate) fn process_view_transition_elements_query(
+    layout_thread: &LayoutThread,
+    fragment_tree: &FragmentTree,
+    stacking_context_tree: &StackingContextTree,
+) -> ViewTransitionElements {
+    let snapshot_containing_block = au_rect_to_f32_rect(fragment_tree.initial_containing_block);
+    let scroll_tree = &stacking_context_tree.paint_info.scroll_tree;
+
+    let mut elements: Vec<ViewTransitionElement> = Vec::new();
+    let mut indices: FxHashMap<OpaqueNode, usize> = FxHashMap::default();
+    fragment_tree.find(|fragment, _, _| -> Option<()> {
+        let (Fragment::Box(box_fragment) | Fragment::Float(box_fragment)) = fragment else {
+            return None;
+        };
+        let tag = box_fragment
+            .base
+            .tag
+            .filter(|tag| tag.pseudo_element_chain.is_empty())?;
+        let style = box_fragment.style();
+        let name = style.get_ui().view_transition_name.value.name()?.clone();
+        if let Some(index) = indices.get(&tag.node) {
+            elements[*index].fragment_count += 1;
+            return None;
+        }
+
+        let is_root = box_fragment
+            .base
+            .flags
+            .contains(FragmentFlags::IS_ROOT_ELEMENT);
+        let (size, transform) = if is_root {
+            (snapshot_containing_block.size, LayoutTransform::identity())
+        } else {
+            let border_box = au_rect_to_f32_rect(
+                box_fragment.cumulative_border_box_rect(layout_thread.into()),
+            );
+            let origin = border_box.origin.to_vector();
+            let transform = match box_fragment
+                .spatial_tree_node()
+                .map(|node_id| scroll_tree.cumulative_node_to_root_transform(node_id))
+            {
+                Some(FastLayoutTransform::Offset(offset)) => {
+                    LayoutTransform::translation(origin.x + offset.x, origin.y + offset.y, 0.)
+                },
+                Some(FastLayoutTransform::Transform { transform, .. }) => {
+                    transform.pre_translate(Vector3D::new(origin.x, origin.y, 0.))
+                },
+                None => LayoutTransform::translation(origin.x, origin.y, 0.),
+            };
+            (border_box.size, transform)
+        };
+
+        indices.insert(tag.node, elements.len());
+        elements.push(ViewTransitionElement {
+            node: tag.node.into(),
+            name,
+            is_root,
+            fragment_count: 1,
+            width: size.width,
+            height: size.height,
+            transform: transform.to_array(),
+            style: style.clone(),
+        });
+        None
+    });
+
+    ViewTransitionElements {
+        snapshot_containing_block_size: (
+            snapshot_containing_block.size.width,
+            snapshot_containing_block.size.height,
+        ),
+        elements,
+    }
 }

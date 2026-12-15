@@ -24,6 +24,7 @@ use crate::layout_dom::{DangerousStyleNodeOf, LayoutElementOf, LayoutNodeOf};
 use crate::pseudo_element_chain::PseudoElementChain;
 use crate::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutDataTrait, LayoutDomTypeBundle,
+    ViewTransitionImage,
     LayoutNodeType, SVGElementData, TextAreaSize,
 };
 
@@ -245,6 +246,10 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
 
     /// Return the [`HTMLMediaData`] for this node, if it is a media element.
     fn media_data(&self) -> Option<HTMLMediaData>;
+
+    /// Return the [`ViewTransitionImage`] this node displays, if it backs a
+    /// `::view-transition-old()` or `::view-transition-new()` pseudo-element.
+    fn view_transition_image(&self) -> Option<ViewTransitionImage>;
 
     /// If this node is an iframe element, returns its browsing context ID. If this node is
     /// not an iframe element, fails. Returns None if there is no nested browsing context.

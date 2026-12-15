@@ -27,7 +27,8 @@ use js::rust::HandleObject;
 use keyboard_types::Modifiers;
 use layout_api::{
     AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec, GenericLayoutData,
-    NodeRenderingType, PhysicalSides, QueryMsg, TrustedNodeAddress, with_layout_state,
+    NodeRenderingType, PhysicalSides, QueryMsg, TrustedNodeAddress, ViewTransitionImage,
+    with_layout_state,
 };
 use libc::{self, uintptr_t};
 use script_bindings::cell::{DomRefCell, Ref, RefMut};
@@ -2261,6 +2262,25 @@ impl Node {
         debug_assert!(self.is_in_ua_widget());
         debug_assert!(pseudo_element.is_element_backed());
         self.ensure_rare_data().implemented_pseudo_element = Some(pseudo_element);
+    }
+
+    /// Set the image that this node, which backs a `::view-transition-old()` or
+    /// `::view-transition-new()` pseudo-element, displays as its replaced content.
+    ///
+    /// Returns whether this changed the image, in which case the box of this node is to be
+    /// made again.
+    pub(crate) fn set_view_transition_image(&self, image: Option<ViewTransitionImage>) -> bool {
+        if self
+            .rare_data
+            .borrow()
+            .as_ref()
+            .and_then(|rare_data| rare_data.view_transition_image) ==
+            image
+        {
+            return false;
+        }
+        self.ensure_rare_data().view_transition_image = image;
+        true
     }
 
     pub(crate) fn implemented_pseudo_element(&self) -> Option<PseudoElement> {

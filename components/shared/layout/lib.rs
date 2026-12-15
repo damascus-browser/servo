@@ -250,6 +250,74 @@ pub struct HTMLMediaData {
     pub poster_or_src_url: Option<ServoUrl>,
 }
 
+/// The image that an element backing a `::view-transition-old()` or `::view-transition-new()`
+/// pseudo-element displays as its replaced content.
+/// <https://drafts.csswg.org/css-view-transitions-1/#::view-transition-old>
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub struct ViewTransitionImage {
+    /// The WebRender snapshot image holding the captured painting of the element.
+    pub image_key: ImageKey,
+    /// The natural width of the image in CSS pixels.
+    pub width: f32,
+    /// The natural height of the image in CSS pixels.
+    pub height: f32,
+}
+
+/// The elements that a view transition captures, given to layout so that it has WebRender
+/// render them into snapshot images instead of painting them in place.
+/// <https://drafts.csswg.org/css-view-transitions-1/#capture-the-image>
+#[derive(Clone, Debug, Default, MallocSizeOf, PartialEq)]
+pub struct ViewTransitionCaptures {
+    /// The snapshot image that the document element is captured into, if it is captured. This
+    /// image has the size of the snapshot containing block and also holds the canvas
+    /// background and the top layer.
+    pub root: Option<ImageKey>,
+    /// The snapshot image of every other captured element.
+    pub elements: FxHashMap<OpaqueNode, ImageKey>,
+    /// Whether to also paint every snapshot where its element is, so that the frame that
+    /// captures the old state looks the same as one without captures. When this is false the
+    /// snapshots are only visible through the view transition pseudo-elements.
+    pub paint_snapshots_in_place: bool,
+}
+
+/// A rendered element with a `view-transition-name`, as found by
+/// [`Layout::query_view_transition_elements`].
+#[derive(Clone, Debug)]
+pub struct ViewTransitionElement {
+    /// The element.
+    pub node: UntrustedNodeAddress,
+    /// Its computed `view-transition-name`.
+    pub name: Atom,
+    /// Whether this is the document element, whose image is the snapshot containing block.
+    pub is_root: bool,
+    /// The number of box fragments of the element. Elements with more than one do not take
+    /// part in a view transition.
+    pub fragment_count: usize,
+    /// The width of the element's border box, or of the snapshot containing block for the
+    /// document element, in CSS pixels.
+    pub width: f32,
+    /// The height of the element's border box, or of the snapshot containing block for the
+    /// document element, in CSS pixels.
+    pub height: f32,
+    /// The transform that maps the element's border box from the origin of the snapshot
+    /// containing block to where it is displayed, as a row-major 4x4 matrix in the order of
+    /// the arguments of the CSS `matrix3d()` function.
+    pub transform: [f32; 16],
+    /// The element's computed style, for the properties that the
+    /// `::view-transition-group()` copies.
+    pub style: ServoArc<ComputedValues>,
+}
+
+/// The result of [`Layout::query_view_transition_elements`].
+#[derive(Clone, Debug, Default)]
+pub struct ViewTransitionElements {
+    /// The size of the snapshot containing block in CSS pixels.
+    /// <https://drafts.csswg.org/css-view-transitions-1/#snapshot-containing-block>
+    pub snapshot_containing_block_size: (f32, f32),
+    /// The rendered elements with a `view-transition-name`, bottom of the paint stack first.
+    pub elements: Vec<ViewTransitionElement>,
+}
+
 #[derive(Debug)]
 pub struct AccessibilityActionRequest {
     pub action: Action,
@@ -368,6 +436,15 @@ pub trait Layout {
         node: TrustedNodeAddress,
         pseudo: Option<PseudoElement>,
     ) -> NodeRenderingType;
+
+    /// Set, or clear with `None`, the elements that the document's active view transition
+    /// captures. This affects the next display list.
+    fn set_view_transition_captures(&self, captures: Option<ViewTransitionCaptures>);
+
+    /// Find the rendered elements that have a `view-transition-name`, with the geometry a view
+    /// transition needs to capture them. Layout and the stacking context tree must be
+    /// up-to-date.
+    fn query_view_transition_elements(&self) -> ViewTransitionElements;
 
     fn query_containing_block(&self, node: TrustedNodeAddress) -> Option<UntrustedNodeAddress>;
     fn query_containing_block_is_descendant(

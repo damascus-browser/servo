@@ -260,6 +260,10 @@ pub struct Preferences {
     pub dom_touch_events_legacy_apis_enabled: bool,
     /// <https://html.spec.whatwg.org/multipage/#transient-activation-duration>
     pub dom_transient_activation_duration_ms: i64,
+    /// Damascus: enable same-document view transitions
+    /// (<https://drafts.csswg.org/css-view-transitions-1/>). The matching Stylo preference
+    /// is `layout.css.view-transitions.enabled`.
+    pub dom_view_transitions_enabled: bool,
     // feature: Web Animations | #36950 | Web/API/Web_Animations_API
     pub dom_web_animations_enabled: bool,
     /// Damascus: enable the WebCodecs API (<https://w3c.github.io/webcodecs/>).
@@ -549,6 +553,7 @@ impl Preferences {
             dom_touch_events_legacy_apis_enabled: cfg!(target_os = "android") |
                 cfg!(target_env = "ohos"),
             dom_transient_activation_duration_ms: 5000,
+            dom_view_transitions_enabled: false,
             dom_web_animations_enabled: false,
             dom_webcodecs_enabled: false,
             dom_webgl2_enabled: false,

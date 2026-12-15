@@ -76,6 +76,9 @@ mod from_embedder {
                 Self::NoLongerWaitingOnAsynchronousImageUpdates(..) => {
                     target!("NoLongerWaitingOnCanvas")
                 },
+                Self::ViewTransitionCaptureRendered(..) => {
+                    target!("ViewTransitionCaptureRendered")
+                },
                 Self::RequestScreenshotReadiness(..) => target!("RequestScreenshotReadiness"),
                 Self::EmbedderControlResponse(..) => target!("EmbedderControlResponse"),
                 Self::UserContentManagerAction(..) => target!("UserContentManagerAction"),

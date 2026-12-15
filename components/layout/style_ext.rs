@@ -839,6 +839,18 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
+        // From <https://drafts.csswg.org/css-view-transitions-1/#named-and-transitioning>:
+        // > An element with a `view-transition-name` other than `none` forms a stacking
+        // > context.
+        //
+        // The `::view-transition` pseudo-element also always generates one, which is the view
+        // transition layer.
+        if !self.get_ui().view_transition_name.value.is_none() ||
+            self.pseudo() == Some(PseudoElement::ViewTransition)
+        {
+            return true;
+        }
+
         // From <https://www.w3.org/TR/CSS2/visuren.html#z-index>, values different than `auto`
         // make the box establish a stacking context.
         if self.z_index_applies(fragment_flags) &&
