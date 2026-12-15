@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use dom_struct::dom_struct;
@@ -11,7 +12,7 @@ use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use script_bindings::callback::TracedCallback;
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::reflect_dom_object_with_proto;
+use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
 use script_bindings::trace::RootedTraceableBox;
 use servo_media::codec::{
     CodecConfig, CodecInput, CodecOutput, H264Format, MAX_VIDEO_DIMENSION, RawColorInfo,
@@ -316,9 +317,9 @@ impl VideoEncoderMethods<crate::DomTypeHolder> for VideoEncoder {
     ) -> DomRoot<Self> {
         // Steps 1 to 10. Let e be a new VideoEncoder object, with its internal slots
         // initialized from init.
-        reflect_dom_object_with_proto(
+        reflect_weak_referenceable_dom_object_with_proto(
             cx,
-            Box::new(Self {
+            Rc::new(Self {
                 eventtarget: EventTarget::new_inherited(),
                 core: CodecCore::new(),
                 output_callback: init.output.clone(),
@@ -346,13 +347,13 @@ impl VideoEncoderMethods<crate::DomTypeHolder> for VideoEncoder {
     event_handler!(dequeue, GetOndequeue, SetOndequeue);
 
     /// <https://w3c.github.io/webcodecs/#dom-videoencoder-configure>
-    fn Configure(&self, config: &VideoEncoderConfig) -> ErrorResult {
+    fn Configure(&self, cx: &mut JSContext, config: &VideoEncoderConfig) -> ErrorResult {
         // Step 1. If config is not a valid VideoEncoderConfig, throw a TypeError.
         let (backend, output_config) = Self::parse_config(config)?;
         // Step 2. If [[state]] is "closed", throw an InvalidStateError DOMException.
         // Step 3. Set [[state]] to "configured".
         // Step 5. Queue a control message to configure the encoder using config.
-        let config_id = codec::configure(self, backend.map(CodecConfig::VideoEncoder))?;
+        let config_id = codec::configure(cx, self, backend.map(CodecConfig::VideoEncoder))?;
         // Step 4. Set [[active orientation]] to null.
         self.active_orientation.set(None);
         // Assign config to [[active encoder config]].
@@ -363,7 +364,12 @@ impl VideoEncoderMethods<crate::DomTypeHolder> for VideoEncoder {
     }
 
     /// <https://w3c.github.io/webcodecs/#dom-videoencoder-encode>
-    fn Encode(&self, frame: &VideoFrame, options: &VideoEncoderEncodeOptions) -> ErrorResult {
+    fn Encode(
+        &self,
+        cx: &mut JSContext,
+        frame: &VideoFrame,
+        options: &VideoEncoderEncodeOptions,
+    ) -> ErrorResult {
         // Step 1. If the value of frame's [[Detached]] internal slot is true, throw a
         // TypeError.
         let Some(resource) = frame.resource() else {
@@ -420,6 +426,7 @@ impl VideoEncoderMethods<crate::DomTypeHolder> for VideoEncoder {
         // Step 7. Queue a control message to encode frameClone.
         let key_frame = options.keyFrame;
         codec::enqueue(
+            cx,
             self,
             PendingInput {
                 size: VideoFrameBuffer::byte_length(

@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use dom_struct::dom_struct;
@@ -11,7 +12,7 @@ use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use script_bindings::callback::TracedCallback;
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::reflect_dom_object_with_proto;
+use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
 use script_bindings::trace::RootedTraceableBox;
 use servo_media::codec::{
     AudioCodec, AudioEncoderConfig as BackendAudioEncoderConfig, CodecConfig, CodecInput,
@@ -287,9 +288,9 @@ impl AudioEncoderMethods<crate::DomTypeHolder> for AudioEncoder {
     ) -> DomRoot<Self> {
         // Steps 1 to 10. Let e be a new AudioEncoder object, with its internal slots
         // initialized from init.
-        reflect_dom_object_with_proto(
+        reflect_weak_referenceable_dom_object_with_proto(
             cx,
-            Box::new(Self {
+            Rc::new(Self {
                 eventtarget: EventTarget::new_inherited(),
                 core: CodecCore::new(),
                 output_callback: init.output.clone(),
@@ -316,13 +317,13 @@ impl AudioEncoderMethods<crate::DomTypeHolder> for AudioEncoder {
     event_handler!(dequeue, GetOndequeue, SetOndequeue);
 
     /// <https://w3c.github.io/webcodecs/#dom-audioencoder-configure>
-    fn Configure(&self, config: &AudioEncoderConfig) -> ErrorResult {
+    fn Configure(&self, cx: &mut JSContext, config: &AudioEncoderConfig) -> ErrorResult {
         // Step 1. If config is not a valid AudioEncoderConfig, throw a TypeError.
         let (backend, output_config) = Self::parse_config(config)?;
         // Step 2. If [[state]] is "closed", throw an InvalidStateError DOMException.
         // Step 3. Set [[state]] to "configured".
         // Step 4. Queue a control message to configure the encoder using config.
-        let config_id = codec::configure(self, backend.map(CodecConfig::AudioEncoder))?;
+        let config_id = codec::configure(cx, self, backend.map(CodecConfig::AudioEncoder))?;
         // Assign config to [[active encoder config]].
         self.encoder_configs
             .borrow_mut()
@@ -331,7 +332,7 @@ impl AudioEncoderMethods<crate::DomTypeHolder> for AudioEncoder {
     }
 
     /// <https://w3c.github.io/webcodecs/#dom-audioencoder-encode>
-    fn Encode(&self, data: &AudioData) -> ErrorResult {
+    fn Encode(&self, cx: &mut JSContext, data: &AudioData) -> ErrorResult {
         // Step 1. If the value of data's [[Detached]] internal slot is true, throw a
         // TypeError.
         let Some(resource) = data.resource() else {
@@ -349,6 +350,7 @@ impl AudioEncoderMethods<crate::DomTypeHolder> for AudioEncoder {
         // Step 5. Queue a control message to encode dataClone.
         let timestamp = data.timestamp();
         codec::enqueue(
+            cx,
             self,
             PendingInput {
                 size: resource.number_of_frames as usize *

@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use dom_struct::dom_struct;
@@ -13,7 +14,7 @@ use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use js::typedarray::ArrayBufferU8;
 use script_bindings::callback::TracedCallback;
-use script_bindings::reflector::reflect_dom_object_with_proto;
+use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
 use script_bindings::trace::RootedTraceableBox;
 use servo_media::codec::{
     CodecConfig, CodecInput, CodecOutput, EncodedChunk, MAX_VIDEO_DIMENSION, RawColorMatrix,
@@ -274,9 +275,9 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
     ) -> DomRoot<Self> {
         // Steps 1 to 10. Let d be a new VideoDecoder object, with its internal slots
         // initialized from init.
-        reflect_dom_object_with_proto(
+        reflect_weak_referenceable_dom_object_with_proto(
             cx,
-            Box::new(Self {
+            Rc::new(Self {
                 eventtarget: EventTarget::new_inherited(),
                 core: CodecCore::new(),
                 output_callback: init.output.clone(),
@@ -309,7 +310,7 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
         // Step 2. If [[state]] is "closed", throw an InvalidStateError DOMException.
         // Step 3. Set [[state]] to "configured".
         // Step 5. Queue a control message to configure the decoder with config.
-        codec::configure(self, parsed.backend.map(CodecConfig::VideoDecoder))?;
+        codec::configure(cx, self, parsed.backend.map(CodecConfig::VideoDecoder))?;
         // Step 4. Set [[key chunk required]] to true.
         self.key_chunk_required.set(true);
         self.color_space_override.set(parsed.color_space);
@@ -317,7 +318,7 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
     }
 
     /// <https://w3c.github.io/webcodecs/#dom-videodecoder-decode>
-    fn Decode(&self, chunk: &EncodedVideoChunk) -> ErrorResult {
+    fn Decode(&self, cx: &mut JSContext, chunk: &EncodedVideoChunk) -> ErrorResult {
         // Step 1. If [[state]] is not "configured", throw an InvalidStateError.
         if self.core.state() != CodecState::Configured {
             return Err(Error::InvalidState(Some(
@@ -340,6 +341,7 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
         let data = chunk.data();
         let (key, timestamp, duration) = (chunk.is_key(), chunk.timestamp(), chunk.duration());
         codec::enqueue(
+            cx,
             self,
             PendingInput {
                 size: data.len(),

@@ -13,9 +13,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use js::context::JSContext;
+use js::jsapi::GCReason;
 use js::realm::CurrentRealm;
+use js::rust::wrappers2::JS_GC;
 use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::DomObject;
@@ -31,6 +34,7 @@ use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::error::{Error, ErrorResult, create_dom_exception};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::weakref::{WeakRef, WeakReferenceable};
 use crate::dom::domexception::DOMException;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
@@ -116,14 +120,25 @@ pub(crate) fn backend_supports(config: &CodecConfig) -> bool {
 }
 
 /// The number of codec implementations that the codecs of one global can have at the same
-/// time. Every implementation has a thread and a media pipeline, and keeps its interface
-/// alive until its work is done.
+/// time. Every implementation has a thread and a media pipeline.
 const MAX_LIVE_CODECS: usize = 32;
 
 /// The same, including the implementations that the codecs let go of and that have not
 /// released their thread and pipeline yet. That normally takes next to no time, and is not
 /// waited for.
 const MAX_LIVE_AND_ENDING_CODECS: usize = 4 * MAX_LIVE_CODECS;
+
+/// The number of codec implementations that the codecs of all globals of one thread can
+/// have at the same time. It is well below what the media backend lets the process have,
+/// and it is shared: see [`reclaim_codec_for`].
+const MAX_LIVE_CODECS_OF_THREAD: usize = 4 * MAX_LIVE_CODECS;
+
+/// How long a codec has made no progress when it counts as inactive.
+/// <https://w3c.github.io/webcodecs/#inactive-codec>
+const INACTIVE_AFTER: Duration = Duration::from_secs(10);
+
+/// How long a collection that did not make room for a codec is not repeated for.
+const FUTILE_COLLECTION_PAUSE: Duration = Duration::from_secs(2);
 
 /// The number of inputs that a codec implementation is given before it reported that it
 /// processed earlier ones. With that many inputs in flight the codec is saturated.
@@ -136,13 +151,166 @@ const MAX_BYTES_IN_FLIGHT: usize = 32 * 1024 * 1024;
 /// <https://w3c.github.io/webcodecs/#dom-videodecoder-codec-implementation-slot>
 type CodecSlot = RefCell<Option<Box<dyn MediaCodec>>>;
 
-thread_local! {
+/// What is known of a codec implementation of a global.
+struct LiveCodec {
+    /// Where the implementation is kept.
+    slot: Weak<CodecSlot>,
+    /// Tells whether the implementation still holds resources. An implementation that was
+    /// let go of can take a while to release its thread and pipeline, and counts until it
+    /// has.
+    resources: std::sync::Weak<()>,
+    /// The [`CodecCore::id`] of the interface.
+    host: u64,
+}
+
+impl LiveCodec {
+    /// Whether the implementation is still the one of its interface.
+    fn is_in_use(&self) -> bool {
+        self.slot.upgrade().is_some_and(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|codec| codec.resources().ptr_eq(&self.resources))
+        })
+    }
+}
+
+/// A codec interface, as the events of its implementation and the other codecs of the thread
+/// get to it. It does not keep the interface alive.
+trait LiveHost {
+    fn handle_event(&self, cx: &mut JSContext, epoch: u64, event: CodecEvent);
+
+    /// When the codec made progress last, if it is an inactive codec.
+    /// <https://w3c.github.io/webcodecs/#inactive-codec>
+    fn inactive_since(&self, now: Instant) -> Option<Instant>;
+
+    /// <https://w3c.github.io/webcodecs/#reclaim-a-codec>
+    fn reclaim(&self);
+
+    /// Makes the codec stop its work and let go of its interface, when its global goes
+    /// away.
+    fn abandon(&self);
+}
+
+impl<T: CodecHost + WeakReferenceable + 'static> LiveHost for WeakRef<T> {
+    fn handle_event(&self, cx: &mut JSContext, epoch: u64, event: CodecEvent) {
+        if let Some(host) = self.root() {
+            handle_event(cx, &*host, epoch, event);
+        }
+    }
+
+    fn inactive_since(&self, now: Instant) -> Option<Instant> {
+        let last_progress = self.root()?.core().last_progress.get();
+        (now.saturating_duration_since(last_progress) >= INACTIVE_AFTER).then_some(last_progress)
+    }
+
+    fn reclaim(&self) {
+        let Some(host) = self.root() else {
+            return;
+        };
+        // The system resources are released right away, for the codec that needs them.
+        let codec = host.core().codec.borrow_mut().take();
+        drop(codec);
+        // "To reclaim a codec, a User Agent MUST run the appropriate close algorithm with a
+        // QuotaExceededError."
+        queue_close(
+            &*host,
+            Error::QuotaExceeded {
+                quota: None,
+                requested: None,
+            },
+        );
+    }
+
+    fn abandon(&self) {
+        let Some(host) = self.root() else {
+            return;
+        };
+        let core = host.core();
+        let codec = core.codec.borrow_mut().take();
+        drop(codec);
+        core.epoch.set(core.epoch.get() + 1);
+        core.in_flight.borrow_mut().clear();
+        core.control_messages.borrow_mut().clear();
+        core.keep_alive.borrow_mut().take();
+    }
+}
+
+#[derive(Default)]
+struct LiveCodecs {
     /// The codec implementations of the globals of this thread, by the address of the
-    /// global: where each of them is kept, and what tells whether it still holds resources.
-    /// An implementation that was let go of can take a while to release its thread and
-    /// pipeline, and counts until it has.
-    static LIVE_CODECS: RefCell<HashMap<usize, Vec<(Weak<CodecSlot>, std::sync::Weak<()>)>>> =
-        RefCell::default();
+    /// global.
+    by_global: HashMap<usize, Vec<LiveCodec>>,
+    /// The codec interfaces of this thread that have had an implementation, by
+    /// [`CodecCore::id`]. They are removed when they are finalized.
+    hosts: HashMap<u64, Rc<dyn LiveHost>>,
+    /// The source of [`CodecCore::id`].
+    next_host: u64,
+    /// When a garbage collection last failed to make room for a codec.
+    futile_collection: Option<Instant>,
+}
+
+impl LiveCodecs {
+    /// Forgets the implementations that have released their resources, and returns the
+    /// number of implementations in use by the codecs of the global with `key`, and by the
+    /// codecs of the thread.
+    fn count(&mut self, key: usize) -> (usize, usize) {
+        let mut of_thread = 0;
+        let mut of_global = 0;
+        self.by_global.retain(|global, codecs| {
+            codecs.retain(|codec| codec.resources.strong_count() > 0);
+            let in_use = codecs.iter().filter(|codec| codec.is_in_use()).count();
+            of_thread += in_use;
+            if *global == key {
+                of_global = in_use;
+            }
+            !codecs.is_empty()
+        });
+        (of_global, of_thread)
+    }
+
+    /// Whether the global with `key` can have one more codec implementation.
+    fn has_room(&mut self, key: usize) -> bool {
+        let (of_global, of_thread) = self.count(key);
+        of_global < MAX_LIVE_CODECS &&
+            of_thread < MAX_LIVE_CODECS_OF_THREAD &&
+            self.by_global.get(&key).map_or(0, Vec::len) < MAX_LIVE_AND_ENDING_CODECS
+    }
+
+    /// The codec that is reclaimed so that the global with `key` can have one more codec
+    /// implementation: see [`reclaim_codec_for`].
+    fn codec_to_reclaim_for(&mut self, key: usize) -> Option<Rc<dyn LiveHost>> {
+        let (of_global, of_thread) = self.count(key);
+        if of_global >= MAX_LIVE_CODECS || of_thread < MAX_LIVE_CODECS_OF_THREAD {
+            return None;
+        }
+        let now = Instant::now();
+        self.by_global
+            .iter()
+            .filter(|(global, _)| **global != key)
+            .filter_map(|(_, codecs)| {
+                let in_use = codecs.iter().filter(|codec| codec.is_in_use()).count();
+                if in_use <= of_global {
+                    return None;
+                }
+                // The codec of this global that has been inactive for longest.
+                codecs
+                    .iter()
+                    .filter(|codec| codec.is_in_use())
+                    .filter_map(|codec| {
+                        let host = self.hosts.get(&codec.host)?;
+                        Some((host.inactive_since(now)?, host))
+                    })
+                    .min_by_key(|(since, _)| *since)
+                    .map(|(since, host)| (in_use, since, host))
+            })
+            // Of the global that has most codecs.
+            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
+            .map(|(_, _, host)| host.clone())
+    }
+}
+
+thread_local! {
+    static LIVE_CODECS: RefCell<LiveCodecs> = RefCell::default();
 }
 
 fn global_key(global: &GlobalScope) -> usize {
@@ -154,10 +322,38 @@ fn global_key(global: &GlobalScope) -> usize {
 /// This is done when the global goes away: codecs with unfinished work would otherwise stay
 /// around for as long as the thread.
 pub(crate) fn release_codecs_of_global(global: &GlobalScope) {
-    let slots = LIVE_CODECS.with_borrow_mut(|codecs| codecs.remove(&global_key(global)));
-    for (slot, _) in slots.into_iter().flatten() {
-        let codec = slot.upgrade().and_then(|slot| slot.borrow_mut().take());
-        drop(codec);
+    let hosts: Vec<Rc<dyn LiveHost>> = LIVE_CODECS.with_borrow_mut(|live| {
+        let codecs = live.by_global.remove(&global_key(global));
+        codecs
+            .into_iter()
+            .flatten()
+            .filter_map(|codec| live.hosts.get(&codec.host).cloned())
+            .collect()
+    });
+    for host in hosts {
+        host.abandon();
+    }
+}
+
+/// Makes room for a codec implementation of the global with `key` when the codecs of the
+/// thread have as many as they can have together, by reclaiming a codec of another global.
+/// Returns whether a codec was reclaimed.
+///
+/// <https://w3c.github.io/webcodecs/#resource-reclamation>: "When resources are constrained,
+/// a User Agent MAY proactively reclaim codecs", but not "a codec that is both active and
+/// in the foreground", and not most active codecs in the background either. Only inactive
+/// codecs are reclaimed here, wherever they are: those that made no progress for ten
+/// seconds. The codec is taken from the global that has most of them, and only from one
+/// that has more than the global that is asking, so that globals with many idle codecs make
+/// way for those with few, and not the other way around.
+fn reclaim_codec_for(key: usize) -> bool {
+    let host = LIVE_CODECS.with_borrow_mut(|live| live.codec_to_reclaim_for(key));
+    match host {
+        Some(host) => {
+            host.reclaim();
+            true
+        },
+        None => false,
     }
 }
 
@@ -207,10 +403,22 @@ pub(crate) struct CodecCore {
     in_flight: DomRefCell<VecDeque<usize>>,
     /// <https://w3c.github.io/webcodecs/#dom-videodecoder-codec-implementation-slot>
     ///
-    /// The codec only exists while it has work to do: it keeps the interface alive.
+    /// It is created when there is work for it, and released after a flush. In between it
+    /// holds the state that decoding or encoding the next input depends on.
     #[no_trace]
     #[ignore_malloc_size_of = "owned by the media backend"]
     codec: Rc<CodecSlot>,
+    /// Keeps the interface alive while it has unfinished work: control messages to run,
+    /// inputs that the implementation has not processed, or flushes to complete. A codec
+    /// without such work that the page can not reach any more is collected, which releases
+    /// its implementation.
+    #[ignore_malloc_size_of = "a reference to this object"]
+    keep_alive: DomRefCell<Option<Trusted<EventTarget>>>,
+    /// Identifies the interface among the codecs of the thread.
+    id: u64,
+    /// When the interface last got an implementation, or an event of it.
+    #[ignore_malloc_size_of = "a point in time"]
+    last_progress: Cell<Instant>,
     /// The configuration that the codec implementation was configured with last, with its
     /// identifier. It is `None` if that configuration is not supported.
     #[no_trace]
@@ -233,6 +441,12 @@ impl CodecCore {
             control_messages: DomRefCell::new(VecDeque::new()),
             in_flight: DomRefCell::new(VecDeque::new()),
             codec: Rc::new(RefCell::new(None)),
+            keep_alive: DomRefCell::new(None),
+            id: LIVE_CODECS.with_borrow_mut(|live| {
+                live.next_host += 1;
+                live.next_host
+            }),
+            last_progress: Cell::new(Instant::now()),
             config: DomRefCell::new(None),
             epoch: Cell::new(0),
             next_id: Cell::new(1),
@@ -259,11 +473,39 @@ impl CodecCore {
         in_flight.len() >= MAX_INPUTS_IN_FLIGHT ||
             in_flight.iter().sum::<usize>() >= MAX_BYTES_IN_FLIGHT
     }
+
+    fn has_unfinished_work(&self) -> bool {
+        !self.control_messages.borrow().is_empty() ||
+            !self.in_flight.borrow().is_empty() ||
+            !self.pending_flush_promises.borrow().is_empty()
+    }
+}
+
+impl Drop for CodecCore {
+    fn drop(&mut self) {
+        // The thread may be shutting down, in which case there is nothing to remove.
+        let host = LIVE_CODECS
+            .try_with(|live| live.try_borrow_mut().ok()?.hosts.remove(&self.id))
+            .ok()
+            .flatten();
+        drop(host);
+    }
+}
+
+/// Makes `host` stay alive for exactly as long as it has unfinished work.
+fn update_keep_alive<T: CodecHost + 'static>(host: &T) {
+    let core = host.core();
+    let mut keep_alive = core.keep_alive.borrow_mut();
+    if !core.has_unfinished_work() {
+        keep_alive.take();
+    } else if keep_alive.is_none() {
+        *keep_alive = Some(Trusted::new(host.upcast::<EventTarget>()));
+    }
 }
 
 /// Implemented by the four codec interfaces.
 pub(crate) trait CodecHost:
-    DomObject + DomGlobal + Castable + DerivedFrom<EventTarget>
+    DomObject + DomGlobal + Castable + DerivedFrom<EventTarget> + WeakReferenceable
 {
     fn core(&self) -> &CodecCore;
 
@@ -279,50 +521,72 @@ pub(crate) trait CodecHost:
     fn clear_configuration(&self) {}
 }
 
-/// A sink that turns the events of a codec implementation into tasks for `host`.
+/// A sink that turns the events of a codec implementation into tasks for `host`, for as long
+/// as `host` exists. The sink does not keep it alive: see [`CodecCore::keep_alive`].
 fn event_sink<T: CodecHost + 'static>(host: &T) -> CodecEventSink {
-    let epoch = host.core().epoch.get();
+    let core = host.core();
+    let epoch = core.epoch.get();
+    let id = core.id;
+    LIVE_CODECS.with_borrow_mut(|live| {
+        live.hosts
+            .entry(id)
+            .or_insert_with(|| Rc::new(WeakRef::new(host)));
+    });
     let task_source = host
         .global()
         .task_manager()
         .media_element_task_source()
         .to_sendable();
-    let state = Mutex::new((Trusted::new(host), task_source));
+    let task_source = Mutex::new(task_source);
     Box::new(move |event| {
-        let state = state.lock().unwrap();
-        let host = state.0.clone();
-        state.1.queue(task!(webcodecs_codec_event: move |cx| {
-            let host = host.root();
-            handle_event(cx, &*host, epoch, event);
-        }));
+        task_source
+            .lock()
+            .unwrap()
+            .queue(task!(webcodecs_codec_event: move |cx| {
+                let host = LIVE_CODECS.with_borrow(|live| live.hosts.get(&id).cloned());
+                if let Some(host) = host {
+                    host.handle_event(cx, epoch, event);
+                }
+            }));
     })
 }
 
+#[expect(unsafe_code)]
+fn collect_garbage(cx: &mut JSContext) {
+    // SAFETY: `cx` is the context of this thread, and it is borrowed mutably: no unrooted
+    // reference to a garbage-collected thing is live.
+    unsafe { JS_GC(cx, GCReason::API) };
+}
+
 /// Makes sure that `host` has a codec implementation, set up with the active configuration.
-fn ensure_codec<T: CodecHost + 'static>(host: &T) -> Result<(), Error> {
+fn ensure_codec<T: CodecHost + 'static>(cx: &mut JSContext, host: &T) -> Result<(), Error> {
     let core = host.core();
     if core.codec.borrow().is_some() {
         return Ok(());
     }
-    // A page can not have more codec implementations than a generous number: each of them
-    // takes a thread and a pipeline.
+    // A page can not have more codec implementations than a generous number, and neither
+    // can the pages of a thread together: each of them takes a thread and a pipeline.
     let key = global_key(&host.global());
-    let has_room = LIVE_CODECS.with_borrow_mut(|codecs| {
-        let codecs = codecs.entry(key).or_default();
-        codecs.retain(|(_, resources)| resources.strong_count() > 0);
-        let in_use = codecs
-            .iter()
-            .filter(|(slot, resources)| {
-                slot.upgrade().is_some_and(|slot| {
-                    slot.borrow()
-                        .as_ref()
-                        .is_some_and(|codec| codec.resources().ptr_eq(resources))
-                })
-            })
-            .count();
-        in_use < MAX_LIVE_CODECS && codecs.len() < MAX_LIVE_AND_ENDING_CODECS
-    });
-    if !has_room {
+    let mut collected = false;
+    while !LIVE_CODECS.with_borrow_mut(|live| live.has_room(key)) {
+        // Codecs without unfinished work that the page can not reach any more only hold on
+        // to their implementations until they are collected: do that now.
+        let now = Instant::now();
+        let futile = LIVE_CODECS.with_borrow(|live| {
+            live.futile_collection
+                .is_some_and(|at| now.saturating_duration_since(at) < FUTILE_COLLECTION_PAUSE)
+        });
+        if !collected && !futile {
+            collected = true;
+            collect_garbage(cx);
+            continue;
+        }
+        if collected {
+            LIVE_CODECS.with_borrow_mut(|live| live.futile_collection = Some(now));
+        }
+        if reclaim_codec_for(key) {
+            continue;
+        }
         return Err(Error::QuotaExceeded {
             quota: None,
             requested: None,
@@ -342,11 +606,13 @@ fn ensure_codec<T: CodecHost + 'static>(host: &T) -> Result<(), Error> {
     }
     let resources = codec.resources();
     *core.codec.borrow_mut() = Some(codec);
-    LIVE_CODECS.with_borrow_mut(|codecs| {
-        codecs
-            .entry(key)
-            .or_default()
-            .push((Rc::downgrade(&core.codec), resources))
+    core.last_progress.set(Instant::now());
+    LIVE_CODECS.with_borrow_mut(|live| {
+        live.by_global.entry(key).or_default().push(LiveCodec {
+            slot: Rc::downgrade(&core.codec),
+            resources,
+            host: core.id,
+        })
     });
     Ok(())
 }
@@ -371,7 +637,7 @@ fn queue_close<T: CodecHost + 'static>(host: &T, error: Error) {
 ///
 /// Runs the control messages, in order, until the queue is empty or a message can not be
 /// processed because the codec is saturated.
-fn process_control_messages<T: CodecHost + 'static>(host: &T) {
+fn process_control_messages<T: CodecHost + 'static>(cx: &mut JSContext, host: &T) {
     let core = host.core();
     loop {
         let Some(message) = ({
@@ -413,7 +679,7 @@ fn process_control_messages<T: CodecHost + 'static>(host: &T) {
                     // The configuration is not supported: the codec is about to be closed.
                     continue;
                 }
-                if let Err(error) = ensure_codec(host) {
+                if let Err(error) = ensure_codec(cx, host) {
                     queue_close(host, error);
                     core.config.borrow_mut().take();
                     continue;
@@ -458,6 +724,7 @@ fn process_control_messages<T: CodecHost + 'static>(host: &T) {
 /// Returns the identifier of the new configuration.
 /// <https://w3c.github.io/webcodecs/#dom-videodecoder-configure>
 pub(crate) fn configure<T: CodecHost + 'static>(
+    cx: &mut JSContext,
     host: &T,
     config: Option<CodecConfig>,
 ) -> Result<u64, Error> {
@@ -481,13 +748,14 @@ pub(crate) fn configure<T: CodecHost + 'static>(
             config.filter(backend_supports),
         ));
     // Step 6. Process the control message queue.
-    process_control_messages(host);
+    process_control_messages(cx, host);
+    update_keep_alive(host);
     Ok(config_id)
 }
 
 /// The steps that the `decode()` and `encode()` methods have in common, after their checks.
 /// <https://w3c.github.io/webcodecs/#dom-videodecoder-decode>
-pub(crate) fn enqueue<T: CodecHost + 'static>(host: &T, input: PendingInput) {
+pub(crate) fn enqueue<T: CodecHost + 'static>(cx: &mut JSContext, host: &T, input: PendingInput) {
     let core = host.core();
     // Increment [[decodeQueueSize]].
     core.queue_size.set(core.queue_size.get().saturating_add(1));
@@ -496,7 +764,8 @@ pub(crate) fn enqueue<T: CodecHost + 'static>(host: &T, input: PendingInput) {
         .borrow_mut()
         .push_back(ControlMessage::Input(input));
     // Process the control message queue.
-    process_control_messages(host);
+    process_control_messages(cx, host);
+    update_keep_alive(host);
 }
 
 /// <https://w3c.github.io/webcodecs/#dom-videodecoder-flush>
@@ -523,7 +792,8 @@ pub(crate) fn flush<T: CodecHost + 'static>(host: &T, cx: &mut CurrentRealm) -> 
         .borrow_mut()
         .push_back(ControlMessage::Flush(flush_id));
     // Step 6. Process the control message queue.
-    process_control_messages(host);
+    process_control_messages(cx, host);
+    update_keep_alive(host);
     // Step 7. Return promise.
     promise
 }
@@ -570,6 +840,7 @@ pub(crate) fn reset<T: CodecHost + 'static>(
         .map(|(_, promise)| promise.root(cx))
         .collect();
     core.pending_flush_promises.borrow_mut().clear();
+    update_keep_alive(host);
     for promise in pending {
         promise.reject_error(cx, error.clone());
     }
@@ -639,6 +910,7 @@ fn handle_event<T: CodecHost + 'static>(
     if core.epoch.get() != epoch {
         return;
     }
+    core.last_progress.set(Instant::now());
     match event {
         // Queue a task to run the Output algorithm with the decoded or encoded outputs.
         CodecEvent::Output(output) => host.handle_output(cx, output),
@@ -647,7 +919,7 @@ fn handle_event<T: CodecHost + 'static>(
         // [[codec saturated]], and process the control message queue.
         CodecEvent::InputProcessed => {
             core.in_flight.borrow_mut().pop_front();
-            process_control_messages(host);
+            process_control_messages(cx, host);
         },
         // Queue a task to perform these steps: remove promise from
         // [[pending flush promises]], and resolve promise.
@@ -665,8 +937,9 @@ fn handle_event<T: CodecHost + 'static>(
             if let Some(promise) = promise {
                 promise.resolve_native(cx, &());
             }
-            // After a flush the codec implementation is idle. Unless more work was queued
-            // in the meantime, release it, so that it no longer keeps this object alive.
+            // After a flush the codec implementation is idle, and holds no state that
+            // later inputs depend on. Unless more work was queued in the meantime, release
+            // it and its system resources.
             if core.control_messages.borrow().is_empty() &&
                 core.in_flight.borrow().is_empty() &&
                 core.pending_flush_promises.borrow().is_empty()
@@ -679,4 +952,5 @@ fn handle_event<T: CodecHost + 'static>(
         // algorithm with EncodingError.
         CodecEvent::Error(message) => close(cx, host, Error::Encoding(Some(message))),
     }
+    update_keep_alive(host);
 }
