@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use dom_struct::dom_struct;
@@ -36,6 +37,7 @@ use crate::dom::domexception::DOMException;
 use crate::dom::errorevent::ErrorEvent;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::media::blobevent::BlobEvent;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::mediastreamtrack::MediaStreamTrack;
@@ -47,6 +49,53 @@ use crate::tasks::task_source::SendableTaskSource;
 const DEFAULT_VIDEO_BITS_PER_SECOND: u32 = 2_500_000;
 /// The audio bitrate used when the page does not constrain it.
 const DEFAULT_AUDIO_BITS_PER_SECOND: u32 = 128_000;
+
+/// The number of recordings that the `MediaRecorder`s of one global can have in progress at
+/// the same time. Each of them takes a thread and a media pipeline with an encoder for every
+/// track. (The media backend limits the recordings of the whole process on top of this.)
+const MAX_ACTIVE_RECORDINGS: usize = 8;
+
+thread_local! {
+    /// The number of recordings in progress of the globals of this thread, by the address
+    /// of the global.
+    static ACTIVE_RECORDINGS: RefCell<HashMap<usize, usize>> = RefCell::default();
+}
+
+fn global_key(global: &GlobalScope) -> usize {
+    std::ptr::from_ref(global) as usize
+}
+
+fn has_room_for_recording(global: &GlobalScope) -> bool {
+    ACTIVE_RECORDINGS.with_borrow(|recordings| {
+        recordings.get(&global_key(global)).copied().unwrap_or(0) < MAX_ACTIVE_RECORDINGS
+    })
+}
+
+fn recording_started(global: &GlobalScope) {
+    ACTIVE_RECORDINGS.with_borrow_mut(|recordings| {
+        *recordings.entry(global_key(global)).or_default() += 1;
+    });
+}
+
+fn recording_ended(global: &GlobalScope) {
+    ACTIVE_RECORDINGS.with_borrow_mut(|recordings| {
+        let key = global_key(global);
+        match recordings.get_mut(&key) {
+            Some(count) if *count > 1 => *count -= 1,
+            _ => {
+                recordings.remove(&key);
+            },
+        }
+    });
+}
+
+/// Forgets the recordings of `global`, which is done when the global goes away: its
+/// address may be used for another global later.
+pub(crate) fn forget_recordings_of_global(global: &GlobalScope) {
+    ACTIVE_RECORDINGS.with_borrow_mut(|recordings| {
+        recordings.remove(&global_key(global));
+    });
+}
 
 /// <https://w3c.github.io/mediacapture-record/#mediarecorder-api>
 #[dom_struct]
@@ -187,7 +236,11 @@ impl MediaRecorder {
             track.unregister_recorder(self);
         }
         self.recorded_tracks.borrow_mut().clear();
-        self.recorder.borrow_mut().take()
+        let recorder = self.recorder.borrow_mut().take();
+        if recorder.is_some() {
+            recording_ended(&self.global());
+        }
+        recorder
     }
 
     /// Whether `generation` identifies a recording of this object which has not been
@@ -519,12 +572,27 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
         // Step 14. For each track in tracks, if the User Agent cannot record the track
         // using the current configuration, then throw a NotSupportedError DOMException
         // and abort these steps.
+        //
+        // A recording takes a thread and a media pipeline with its encoders, so that the
+        // recordings of one global, and those of the whole process, are limited in number.
+        // Beyond that the user agent cannot record the tracks.
+        let global = self.global();
+        if !has_room_for_recording(&global) {
+            return Err(Error::NotSupported(Some(format!(
+                "A page cannot record with more than {MAX_ACTIVE_RECORDINGS} MediaRecorders at the same time"
+            ))));
+        }
         let generation = self.generation.get() + 1;
         let sink = self.event_sink(generation, mime_type);
         let recorder = match media.create_media_recorder(&ids, options, sink) {
             Ok(recorder) => recorder,
             Err(MediaRecorderError::NotSupported(message)) => {
                 return Err(Error::NotSupported(Some(message)));
+            },
+            Err(MediaRecorderError::TooManyRecordings) => {
+                return Err(Error::NotSupported(Some(
+                    "Too many recordings are in progress".to_owned(),
+                )));
             },
             Err(MediaRecorderError::Backend(message)) => {
                 return Err(Error::Operation(Some(message)));
@@ -536,6 +604,7 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
         // through the event sink.
         self.generation.set(generation);
         *self.recorder.borrow_mut() = Some(recorder);
+        recording_started(&global);
         self.state.set(RecordingState::Recording);
         self.stream.register_recorder(self);
         for track in &tracks {

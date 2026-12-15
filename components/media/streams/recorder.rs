@@ -104,6 +104,8 @@ pub trait MediaRecorderEventSink: Send {
 pub enum MediaRecorderError {
     /// The MIME type, or the combination of MIME type and tracks, cannot be recorded.
     NotSupported(String),
+    /// The process already has as many recordings as it can have.
+    TooManyRecordings,
     Backend(String),
 }
 

@@ -778,6 +778,7 @@ impl GlobalScope {
 
         // Stop the threads and pipelines of the WebCodecs codecs of this global.
         crate::dom::webcodecs::codec::release_codecs_of_global(self);
+        crate::dom::media::mediarecorder::forget_recordings_of_global(self);
     }
 
     /// Update our state to un-managed,

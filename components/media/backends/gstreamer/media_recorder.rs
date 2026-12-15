@@ -23,7 +23,7 @@
 //! the muxed output into chunks and tears everything down, so that none of the
 //! media processing happens on the thread of the caller.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -362,6 +362,33 @@ impl MediaRecorder for GStreamerMediaRecorder {
 
 type RegisteredStream = Arc<Mutex<dyn MediaStream>>;
 
+/// The number of recordings of this process whose threads have not ended yet.
+static LIVE_RECORDINGS: AtomicUsize = AtomicUsize::new(0);
+
+/// The number of recordings that a process can have, including the ones that were stopped
+/// and are still releasing their pipelines. A recording has a thread of its own and a
+/// pipeline with an encoder for each track and a muxer.
+const MAX_LIVE_RECORDINGS: usize = 128;
+
+/// Owned by the thread of a recording, and dropped when the thread ends.
+struct LiveRecording;
+
+impl LiveRecording {
+    fn reserve() -> Option<Self> {
+        if LIVE_RECORDINGS.fetch_add(1, Ordering::AcqRel) >= MAX_LIVE_RECORDINGS {
+            LIVE_RECORDINGS.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(LiveRecording)
+    }
+}
+
+impl Drop for LiveRecording {
+    fn drop(&mut self) {
+        LIVE_RECORDINGS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub fn create(
     streams: &[MediaStreamId],
     options: MediaRecorderOptions,
@@ -416,6 +443,8 @@ pub fn create(
         )));
     }
 
+    let live_recording = LiveRecording::reserve().ok_or(MediaRecorderError::TooManyRecordings)?;
+
     let (commands, receiver) = mpsc::channel();
     let tracks: Vec<RecordedTrack> = tracks
         .into_iter()
@@ -429,7 +458,11 @@ pub fn create(
         .collect();
     thread::Builder::new()
         .name("MediaRecorder".to_owned())
-        .spawn(move || Recording::run(format, options, tracks, sink, receiver))
+        .spawn(move || {
+            // Released when the recording has let go of its pipeline.
+            let _live_recording = live_recording;
+            Recording::run(format, options, tracks, sink, receiver)
+        })
         .map_err(|error| MediaRecorderError::Backend(error.to_string()))?;
     Ok(Box::new(GStreamerMediaRecorder {
         commands,
