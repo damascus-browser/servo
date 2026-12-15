@@ -14,6 +14,7 @@ use js::context::JSContext;
 use js::conversions::{ConversionResult, FromJSValConvertible};
 use js::jsval::UndefinedValue;
 use js::rust::{HandleObject, HandleValue};
+use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::conversions::root_from_handlevalue;
 use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_object_with_proto};
@@ -35,7 +36,6 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::USVString;
-use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::csp::GlobalCspReporting;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
@@ -133,9 +133,9 @@ pub(crate) struct WebTransport {
     /// <https://w3c.github.io/webtransport/#dom-webtransport-incomingunidirectionalstreams-slot>
     incoming_unidirectional_streams: MutNullableDom<ReadableStream>,
     /// <https://w3c.github.io/webtransport/#dom-webtransport-sendstreams-slot>
-    send_streams: DomRefCell<HashMapTracedValues<u64, Dom<WebTransportSendStream>>>,
+    send_streams: DomRefCell<FxHashMap<u64, Dom<WebTransportSendStream>>>,
     /// <https://w3c.github.io/webtransport/#dom-webtransport-receivestreams-slot>
-    receive_streams: DomRefCell<HashMapTracedValues<u64, Dom<WebTransportReceiveStream>>>,
+    receive_streams: DomRefCell<FxHashMap<u64, Dom<WebTransportReceiveStream>>>,
     /// Stream requests waiting for the session to be established.
     pending_stream_requests: DomRefCell<Vec<PendingStreamRequest>>,
     /// Bidirectional streams the peer opened that the page has not pulled out of
@@ -153,7 +153,7 @@ pub(crate) struct WebTransport {
     #[conditional_malloc_size_of]
     queued_datagram_events: Arc<AtomicUsize>,
     /// Operations handed to the session and not yet acknowledged, by operation id.
-    pending_sends: DomRefCell<HashMapTracedValues<u64, PendingSend>>,
+    pending_sends: DomRefCell<FxHashMap<u64, PendingSend>>,
     next_send_id: Cell<u64>,
     /// <https://w3c.github.io/webtransport/#dom-webtransport-session-slot>
     #[no_trace]
@@ -176,15 +176,15 @@ impl WebTransport {
             datagrams: Default::default(),
             incoming_bidirectional_streams: Default::default(),
             incoming_unidirectional_streams: Default::default(),
-            send_streams: DomRefCell::new(HashMapTracedValues::new()),
-            receive_streams: DomRefCell::new(HashMapTracedValues::new()),
+            send_streams: DomRefCell::new(FxHashMap::default()),
+            receive_streams: DomRefCell::new(FxHashMap::default()),
             pending_stream_requests: Default::default(),
             pending_incoming_bidirectional: Default::default(),
             pending_incoming_unidirectional: Default::default(),
             incoming_bidirectional_pull_pending: Cell::new(false),
             incoming_unidirectional_pull_pending: Cell::new(false),
             queued_datagram_events: Arc::new(AtomicUsize::new(0)),
-            pending_sends: DomRefCell::new(HashMapTracedValues::new()),
+            pending_sends: DomRefCell::new(FxHashMap::default()),
             next_send_id: Cell::new(0),
             session: RefCell::new(None),
         }
@@ -409,10 +409,8 @@ impl WebTransport {
                     datagrams.set_max_datagram_size(max_datagram_size);
                 }
                 self.ready.root(cx).resolve_native(cx, &());
-                let pending = std::mem::take(&mut *self.pending_stream_requests.borrow_mut());
-                for request in pending {
-                    let promise = request.promise.root(cx);
-                    self.create_stream(cx, &global, &promise, request.bidirectional);
+                for (promise, bidirectional) in self.take_pending_stream_requests(cx) {
+                    self.create_stream(cx, &global, &promise, bidirectional);
                 }
             },
             WebTransportSessionEvent::Datagram(datagram) => {
@@ -434,7 +432,6 @@ impl WebTransport {
                 let stream = self
                     .receive_streams
                     .borrow()
-                    .0
                     .get(&stream_id)
                     .map(|stream| DomRoot::from_ref(&**stream));
                 let Some(stream) = stream else {
@@ -446,8 +443,7 @@ impl WebTransport {
                 self.after_receive_stream_progress(stream_id, &stream, handed_over);
             },
             WebTransportSessionEvent::StreamReset { stream_id, code } => {
-                let stream = self.receive_streams.borrow_mut().0.remove(&stream_id);
-                let Some(stream) = stream.map(|stream| DomRoot::from_ref(&*stream)) else {
+                let Some(stream) = self.remove_receive_stream(stream_id) else {
                     return;
                 };
                 rooted!(&in(cx) let mut error = UndefinedValue());
@@ -466,8 +462,14 @@ impl WebTransport {
                     .error(cx, error.handle());
             },
             WebTransportSessionEvent::StreamStopped { stream_id, code } => {
-                let stream = self.send_streams.borrow_mut().0.remove(&stream_id);
-                let Some(stream) = stream.map(|stream| DomRoot::from_ref(&*stream)) else {
+                // Root the stream before it leaves the traced map.
+                let stream = self
+                    .send_streams
+                    .borrow()
+                    .get(&stream_id)
+                    .map(|stream| DomRoot::from_ref(&**stream));
+                self.send_streams.borrow_mut().remove(&stream_id);
+                let Some(stream) = stream else {
                     return;
                 };
                 rooted!(&in(cx) let mut error = UndefinedValue());
@@ -536,7 +538,7 @@ impl WebTransport {
         handed_over: usize,
     ) {
         if stream.is_finished() {
-            self.receive_streams.borrow_mut().0.remove(&stream_id);
+            self.receive_streams.borrow_mut().remove(&stream_id);
         } else if handed_over > 0 &&
             let Some(session) = self.session.borrow().as_ref()
         {
@@ -550,7 +552,6 @@ impl WebTransport {
         let stream = self
             .receive_streams
             .borrow()
-            .0
             .get(&stream_id)
             .map(|stream| DomRoot::from_ref(&**stream));
         if let Some(stream) = stream {
@@ -580,15 +581,25 @@ impl WebTransport {
             return;
         };
         rooted!(&in(cx) let mut chunk = UndefinedValue());
+        // The stream is rooted before it leaves the traced queue.
         let found = if bidirectional {
-            let stream = self.pending_incoming_bidirectional.borrow_mut().pop_front();
-            stream.map(|stream| DomRoot::from_ref(&*stream).to_jsval(cx, chunk.handle_mut()))
+            let stream = self
+                .pending_incoming_bidirectional
+                .borrow()
+                .front()
+                .map(|stream| DomRoot::from_ref(&**stream));
+            self.pending_incoming_bidirectional.borrow_mut().pop_front();
+            stream.map(|stream| stream.to_jsval(cx, chunk.handle_mut()))
         } else {
             let stream = self
                 .pending_incoming_unidirectional
+                .borrow()
+                .front()
+                .map(|stream| DomRoot::from_ref(&**stream));
+            self.pending_incoming_unidirectional
                 .borrow_mut()
                 .pop_front();
-            stream.map(|stream| DomRoot::from_ref(&*stream).to_jsval(cx, chunk.handle_mut()))
+            stream.map(|stream| stream.to_jsval(cx, chunk.handle_mut()))
         };
         if found.is_none() {
             pull_pending.set(true);
@@ -620,7 +631,6 @@ impl WebTransport {
         };
         self.receive_streams
             .borrow_mut()
-            .0
             .insert(stream_id, Dom::from_ref(&*receive));
         let pull_pending = if bidirectional {
             let Ok(send) = WebTransportSendStream::new(cx, global, self, stream_id) else {
@@ -628,7 +638,6 @@ impl WebTransport {
             };
             self.send_streams
                 .borrow_mut()
-                .0
                 .insert(stream_id, Dom::from_ref(&*send));
             let stream = WebTransportBidirectionalStream::new(cx, global, &receive, &send);
             self.pending_incoming_bidirectional
@@ -673,7 +682,6 @@ impl WebTransport {
         };
         self.send_streams
             .borrow_mut()
-            .0
             .insert(stream_id, Dom::from_ref(&*send));
         if !bidirectional {
             return promise.resolve_native(cx, &send);
@@ -684,7 +692,6 @@ impl WebTransport {
         };
         self.receive_streams
             .borrow_mut()
-            .0
             .insert(stream_id, Dom::from_ref(&*receive));
         let stream = WebTransportBidirectionalStream::new(cx, global, &receive, &send);
         promise.resolve_native(cx, &stream);
@@ -725,13 +732,12 @@ impl WebTransport {
         let rejected: Vec<RootedPromise> = {
             let mut pending = self.pending_sends.borrow_mut();
             let ids: Vec<u64> = pending
-                .0
                 .iter()
                 .filter(|(_, send)| sink.is_none_or(|sink| send.sink == sink))
                 .map(|(id, _)| *id)
                 .collect();
             ids.iter()
-                .filter_map(|id| pending.0.remove(id))
+                .filter_map(|id| pending.remove(id))
                 .map(|send| send.promise.root(cx))
                 .collect()
         };
@@ -753,14 +759,12 @@ impl WebTransport {
         let send_streams: Vec<DomRoot<WebTransportSendStream>> = self
             .send_streams
             .borrow_mut()
-            .0
             .drain()
             .map(|(_, stream)| DomRoot::from_ref(&*stream))
             .collect();
         let receive_streams: Vec<DomRoot<WebTransportReceiveStream>> = self
             .receive_streams
             .borrow_mut()
-            .0
             .drain()
             .map(|(_, stream)| DomRoot::from_ref(&*stream))
             .collect();
@@ -793,9 +797,8 @@ impl WebTransport {
                 .get_byte_controller()
                 .error(cx, error);
         }
-        let pending = std::mem::take(&mut *self.pending_stream_requests.borrow_mut());
-        for request in pending {
-            request.promise.root(cx).reject_error(
+        for (promise, _) in self.take_pending_stream_requests(cx) {
+            promise.reject_error(
                 cx,
                 Error::InvalidState(Some("The WebTransport session is closed".into())),
             );
@@ -918,7 +921,6 @@ impl WebTransport {
         let pending = self
             .pending_sends
             .borrow()
-            .0
             .values()
             .any(|send| send.sink == sink);
         if !pending {
@@ -933,7 +935,7 @@ impl WebTransport {
     fn add_pending_send(&self, promise: &RootedPromise, sink: WebTransportSink, fin: bool) -> u64 {
         let id = self.next_send_id.get();
         self.next_send_id.set(id + 1);
-        self.pending_sends.borrow_mut().0.insert(
+        self.pending_sends.borrow_mut().insert(
             id,
             PendingSend {
                 promise: promise.to_traced(),
@@ -966,22 +968,53 @@ impl WebTransport {
         })
     }
 
+    /// Take the stream requests that wait for the session, with their promises rooted
+    /// before they leave the traced list: settling one of them runs code that can trigger
+    /// a collection, and nothing else may refer to the promises that are still to be
+    /// settled.
+    fn take_pending_stream_requests(&self, cx: &mut JSContext) -> Vec<(RootedPromise, bool)> {
+        let pending = self
+            .pending_stream_requests
+            .borrow()
+            .iter()
+            .map(|request| (request.promise.root(cx), request.bidirectional))
+            .collect();
+        self.pending_stream_requests.borrow_mut().clear();
+        pending
+    }
+
+    /// Remove a stream from transport.[[ReceiveStreams]], rooting it before it leaves the
+    /// traced map.
+    fn remove_receive_stream(&self, stream_id: u64) -> Option<DomRoot<WebTransportReceiveStream>> {
+        let stream = self
+            .receive_streams
+            .borrow()
+            .get(&stream_id)
+            .map(|stream| DomRoot::from_ref(&**stream));
+        self.receive_streams.borrow_mut().remove(&stream_id);
+        stream
+    }
+
     /// The session handed the bytes of a pending operation to the network, or failed to.
     fn finish_pending_send(&self, cx: &mut JSContext, id: u64, result: Result<(), String>) {
-        let Some(send) = self.pending_sends.borrow_mut().0.remove(&id) else {
+        // The promise is rooted before the operation leaves the traced map.
+        let send = self
+            .pending_sends
+            .borrow()
+            .get(&id)
+            .map(|send| (send.promise.root(cx), send.sink, send.fin));
+        let Some((promise, sink, fin)) = send else {
             // The operation was already rejected by an abort or by cleanup.
             return;
         };
+        self.pending_sends.borrow_mut().remove(&id);
         let global = self.global();
         let mut realm = enter_auto_realm(cx, &*global);
         let cx = &mut realm.current_realm();
-        let promise = send.promise.root(cx);
-        if send.fin &&
-            let WebTransportSink::Stream(stream_id) = send.sink
-        {
-            self.send_streams.borrow_mut().0.remove(&stream_id);
+        if fin && let WebTransportSink::Stream(stream_id) = sink {
+            self.send_streams.borrow_mut().remove(&stream_id);
         }
-        match (result, send.sink) {
+        match (result, sink) {
             // Datagrams are unreliable: one that could not be sent is dropped, not an error.
             (Ok(()), _) | (Err(_), WebTransportSink::Datagrams) => promise.resolve_native(cx, &()),
             (Err(message), WebTransportSink::Stream(_)) => {
@@ -1127,7 +1160,7 @@ impl WebTransport {
     ) -> RootedPromise {
         if let WebTransportSink::Stream(stream_id) = sink {
             // Remove stream from transport.[[SendStreams]].
-            self.send_streams.borrow_mut().0.remove(&stream_id);
+            self.send_streams.borrow_mut().remove(&stream_id);
             // If stream.[[PendingOperation]] is not null, reject it with reason.
             self.reject_pending_sends(cx, Some(sink), reason);
             // Let code be reason's streamErrorCode if reason is a WebTransportError, and 0
@@ -1150,7 +1183,7 @@ impl WebTransport {
         reason: HandleValue,
     ) -> RootedPromise {
         // Remove stream from transport.[[ReceiveStreams]].
-        if let Some(stream) = self.receive_streams.borrow_mut().0.remove(&stream_id) {
+        if let Some(stream) = self.remove_receive_stream(stream_id) {
             stream.discard_buffered();
         }
         // Let code be reason's streamErrorCode if reason is a WebTransportError, and 0
