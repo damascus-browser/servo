@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::time::Instant;
 
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
@@ -22,6 +23,17 @@ use crate::constellation::BrowsingContextGroup;
 use crate::pipeline::Pipeline;
 use crate::screenshot_readiness_request::{ScreenshotReadinessRequest, ScreenshotRequestState};
 use crate::session_history::{JointSessionHistory, SessionHistoryChange};
+
+/// A session history traversal that waits for a document to fire the navigation API's
+/// cancelable `navigate` event.
+pub struct TraversalAwaitingNavigateEvent {
+    /// The traversal.
+    pub traversal_request: SessionHistoryTraversalRequest,
+    /// The pipeline of the document that fires the event.
+    pub pipeline_id: PipelineId,
+    /// When the traversal stops waiting and is applied, whatever the document does.
+    pub deadline: Instant,
+}
 
 /// The `Constellation`'s view of a `WebView` in the embedding layer. This tracks all of the
 /// `Constellation` state for this `WebView`.
@@ -71,8 +83,7 @@ pub(crate) struct ConstellationWebView {
 
     /// A session history traversal that has not been applied yet, because the document of
     /// the given pipeline is firing the navigation API's cancelable `navigate` event for it.
-    pub history_traversal_awaiting_navigate_event:
-        Option<(SessionHistoryTraversalRequest, PipelineId)>,
+    pub history_traversal_awaiting_navigate_event: Option<TraversalAwaitingNavigateEvent>,
 
     /// Pending viewport changes for browsing contexts that are not
     /// yet known to the constellation.

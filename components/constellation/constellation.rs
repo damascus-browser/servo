@@ -94,6 +94,7 @@ use std::mem::replace;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use std::{process, thread};
 
 use accesskit::{ActionRequest, TreeId};
@@ -192,7 +193,9 @@ use crate::browsingcontext::{
     AllBrowsingContextsIterator, BrowsingContext, FullyActiveBrowsingContextsIterator,
     NewBrowsingContextInfo,
 };
-use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversalRequest};
+use crate::constellation_webview::{
+    ConstellationWebView, OngoingHistoryTraversalRequest, TraversalAwaitingNavigateEvent,
+};
 use crate::event_loop::EventLoop;
 use crate::pipeline::Pipeline;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
@@ -200,6 +203,10 @@ use crate::session_history::{
     NeedsToReload, ReplacedNavigationEntry, SessionHistoryChange, SessionHistoryDiff,
 };
 use crate::sharedworker::{SharedWorkerManagerHost, SharedWorkerUnprivilegedContent};
+
+/// How long a session history traversal waits for a document to fire the navigation API's
+/// cancelable `navigate` event before it is applied anyway.
+const NAVIGATE_EVENT_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct PendingApprovalNavigation {
     load_data: LoadData,
@@ -1244,12 +1251,37 @@ where
         #[cfg(feature = "multiprocess")]
         self.process_manager.register(&mut sel);
 
+        // Wake up when a traversal has waited long enough for a `navigate` event.
+        let navigate_event_timeout = self
+            .webviews
+            .values()
+            .filter_map(|webview| {
+                webview
+                    .history_traversal_awaiting_navigate_event
+                    .as_ref()
+                    .map(|awaiting| awaiting.deadline)
+            })
+            .min()
+            .map(crossbeam_channel::at);
+        let navigate_event_timeout_index = navigate_event_timeout
+            .as_ref()
+            .map(|receiver| sel.recv(receiver));
+
         let request = {
             let oper = {
                 let _span = profile_traits::trace_span!("handle_request::select").entered();
                 sel.select()
             };
             let index = oper.index();
+
+            if let Some(receiver) = navigate_event_timeout.as_ref() &&
+                navigate_event_timeout_index == Some(index)
+            {
+                let _ = oper.recv(receiver);
+                drop(sel);
+                self.handle_navigate_event_timeouts();
+                return;
+            }
 
             match index {
                 0 => oper
@@ -1894,7 +1926,14 @@ where
                 self.handle_navigated_to_fragment(source_pipeline_id, new_url, replacement_enabled);
             },
             // Handle a forward or back request
-            ScriptToConstellationMessage::TraverseHistory(request) => {
+            ScriptToConstellationMessage::TraverseHistory(mut request) => {
+                // A document can only ask for a traversal of its own `WebView`, in its own
+                // name.
+                request.webview_id = webview_id;
+                request.source = HistoryTraversalSource::Script;
+                if let Some(target) = request.navigation_api_target.as_mut() {
+                    target.pipeline_id = source_pipeline_id;
+                }
                 self.handle_traverse_session_history_msg(request);
             },
             // Handle a push history state request.
@@ -1923,7 +1962,12 @@ where
                 ));
             },
             ScriptToConstellationMessage::TraverseNavigateEventResult(traversal_id, proceed) => {
-                self.handle_traverse_navigate_event_result(webview_id, traversal_id, proceed);
+                self.handle_traverse_navigate_event_result(
+                    webview_id,
+                    source_pipeline_id,
+                    traversal_id,
+                    proceed,
+                );
             },
             ScriptToConstellationMessage::JointSessionHistoryLength(response_sender) => {
                 self.handle_joint_session_history_length(webview_id, response_sender);
@@ -4917,9 +4961,21 @@ where
             return warn!("Ignoring history traversal in non-existent WebView ({webview_id:?}).");
         };
 
+        // A traversal that the user asked for does not wait for a page to be done with the
+        // `navigate` event of a traversal of its own: a page could keep the user from
+        // leaving that way. The traversal of the page is dropped.
+        let abandoned_traversal_request =
+            if traversal_request.source == HistoryTraversalSource::Embedder {
+                webview.history_traversal_awaiting_navigate_event.take()
+            } else {
+                None
+            };
         webview
             .session_history_traversal_request_queue
             .push_back(traversal_request);
+        if let Some(abandoned) = abandoned_traversal_request {
+            self.abandon_session_history_traversal_request(abandoned.traversal_request);
+        }
         // Report the traversal as a navigation before applying it: it may have to wait for a
         // previous traversal to finish, and nothing else reports its start.
         self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
@@ -4967,7 +5023,11 @@ where
             let Some(webview) = self.webviews.get_mut(&webview_id)
         {
             webview.history_traversal_awaiting_navigate_event =
-                Some((traversal_request, pipeline_id));
+                Some(TraversalAwaitingNavigateEvent {
+                    traversal_request,
+                    pipeline_id,
+                    deadline: Instant::now() + NAVIGATE_EVENT_TIMEOUT,
+                });
             return None;
         }
 
@@ -5563,19 +5623,58 @@ where
     fn handle_traverse_navigate_event_result(
         &mut self,
         webview_id: WebViewId,
+        source_pipeline_id: PipelineId,
         traversal_id: TraversalId,
         proceed: bool,
     ) {
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
             return;
         };
-        let Some((traversal_request, _)) = webview
-            .history_traversal_awaiting_navigate_event
-            .take_if(|(traversal_request, _)| traversal_request.id == traversal_id)
+        // Only the document that was asked can answer.
+        let Some(awaiting) =
+            webview
+                .history_traversal_awaiting_navigate_event
+                .take_if(|awaiting| {
+                    awaiting.traversal_request.id == traversal_id &&
+                        awaiting.pipeline_id == source_pipeline_id
+                })
         else {
             return;
         };
-        self.resume_session_history_traversal_request(traversal_request, proceed);
+        self.resume_session_history_traversal_request(awaiting.traversal_request, proceed);
+    }
+
+    /// Apply the traversals that have waited long enough for a `navigate` event: a document
+    /// that is slow, or stuck, does not hold up the session history.
+    fn handle_navigate_event_timeouts(&mut self) {
+        let now = Instant::now();
+        let timed_out: Vec<_> = self
+            .webviews
+            .values_mut()
+            .filter_map(|webview| {
+                webview
+                    .history_traversal_awaiting_navigate_event
+                    .take_if(|awaiting| awaiting.deadline <= now)
+            })
+            .collect();
+        for awaiting in timed_out {
+            self.resume_session_history_traversal_request(awaiting.traversal_request, true);
+        }
+    }
+
+    /// Drop a traversal that was waiting for a `navigate` event, without applying it.
+    fn abandon_session_history_traversal_request(
+        &mut self,
+        traversal_request: SessionHistoryTraversalRequest,
+    ) {
+        if let Some(target) = traversal_request.navigation_api_target.clone() {
+            self.send_message_to_pipeline(
+                target.pipeline_id,
+                ScriptThreadMessage::NavigationApiTraversalRejected(target.pipeline_id, target.key),
+                "Navigation API traversal abandoned after closure",
+            );
+        }
+        self.notify_embedder_of_completed_session_history_traversal_request(&traversal_request);
     }
 
     /// Continue with a traversal that was waiting for a `navigate` event.
@@ -7168,15 +7267,15 @@ where
         }
 
         // A traversal that was waiting for this pipeline's `navigate` event will not get an
-        // answer anymore.
-        if let Some((traversal_request, _)) =
-            self.webviews.get_mut(&webview_id).and_then(|webview| {
-                webview
-                    .history_traversal_awaiting_navigate_event
-                    .take_if(|(_, awaited_pipeline_id)| *awaited_pipeline_id == pipeline_id)
-            })
-        {
-            self.resume_session_history_traversal_request(traversal_request, true);
+        // answer anymore. The document that asked for it is gone, and so the traversal is
+        // dropped.
+        if let Some(awaiting) = self.webviews.get_mut(&webview_id).and_then(|webview| {
+            webview
+                .history_traversal_awaiting_navigate_event
+                .take_if(|awaiting| awaiting.pipeline_id == pipeline_id)
+        }) {
+            self.abandon_session_history_traversal_request(awaiting.traversal_request);
+            self.apply_queued_session_history_traversal_requests(webview_id);
         }
 
         // Store information about the browsing contexts to be closed. Then close the
