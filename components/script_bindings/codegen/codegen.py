@@ -1120,8 +1120,9 @@ def getJSToNativeConversionInfo(
         typeName = type.unroll().name  # unroll because it may be nullable
 
         # For safety, we want to return types that are already rooted so callers
-        # don't have to think about it.
-        require_heap_root = isMember == "Union" or sourceDescription == "return value"
+        # don't have to think about it. A dictionary member has to be rooted as well:
+        # the members that follow it are read with getters, which run script.
+        require_heap_root = isMember in ("Union", "Dictionary") or sourceDescription == "return value"
 
         if require_heap_root:
             typeName = f"Heap{typeName}"
