@@ -222,7 +222,9 @@ impl<T: CodecHost + WeakReferenceable + 'static> LiveHost for WeakRef<T> {
     fn inactive_since(&self, now: Instant) -> Option<Instant> {
         let host = self.root()?;
         let core = host.core();
-        (core.quiet_for(now) >= INACTIVE_AFTER).then_some(core.last_active.get())
+        // A codec with unfinished work is active, however long that work takes.
+        (!core.has_unfinished_work() && core.quiet_for(now) >= INACTIVE_AFTER)
+            .then_some(core.last_active.get())
     }
 
     fn reclaim(&self) {
@@ -381,8 +383,9 @@ pub(crate) fn release_codecs_of_global(global: &GlobalScope) {
 /// <https://w3c.github.io/webcodecs/#resource-reclamation>: "When resources are constrained,
 /// a User Agent MAY proactively reclaim codecs", but not "a codec that is both active and
 /// in the foreground", and not most active codecs in the background either. Only inactive
-/// codecs are reclaimed here, wherever they are: those that have been quiet for ten
-/// seconds. The codec is taken from the global that has most of them, and only from one
+/// codecs are reclaimed here, wherever they are: those without unfinished work that have
+/// been quiet for ten seconds, not counting time in which their thread did not get to
+/// run. The codec is taken from the global that has most of them, and only from one
 /// that has more than the global that is asking, so that globals with many idle codecs make
 /// way for those with few, and not the other way around.
 fn reclaim_codec_for(key: usize) -> bool {
@@ -540,9 +543,15 @@ impl CodecCore {
 
     /// For how long the codec has been quiet: without being given work, and without an
     /// event of its implementation.
+    ///
+    /// This is not the time since it was last active. It is added up in steps, each time
+    /// that the codec is looked at, and a step counts for no more than two check intervals.
+    /// Time in which the thread of the codec did not get to run, for instance because a
+    /// page kept it busy, therefore hardly counts: in that time the codec could neither be
+    /// given work nor handle its events, so that it says nothing about the codec.
     fn quiet_for(&self, now: Instant) -> Duration {
         let step = now.saturating_duration_since(self.quiet_checked_at.get());
-        self.quiet_for.get() + step
+        self.quiet_for.get() + step.min(2 * QUIET_CHECK_INTERVAL)
     }
 }
 
