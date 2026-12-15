@@ -17,6 +17,7 @@ use embedder_traits::ScriptToEmbedderChan;
 use js::context::JSContext;
 use net_traits::ResourceThreads;
 use net_traits::image_cache::ImageCache;
+use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{Destination, UpgradeInsecureNavigations};
 use profile_traits::{mem, time};
 use script_bindings::cell::DomRefCell;
@@ -82,6 +83,13 @@ pub(crate) struct WorkletGlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-module-map>
     #[ignore_malloc_size_of = "mozjs"]
     module_map: DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>>,
+
+    /// The policy container of this global, a copy of the one of the document that
+    /// created the worklet.
+    /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>
+    #[no_trace]
+    #[conditional_malloc_size_of]
+    policy_container: DomRefCell<Arc<PolicyContainer>>,
 }
 
 impl WorkletGlobalScope {
@@ -91,6 +99,7 @@ impl WorkletGlobalScope {
         scope_type: WorkletGlobalScopeType,
         pipeline_id: PipelineId,
         base_url: ServoUrl,
+        policy_container: Arc<PolicyContainer>,
         inherited_secure_context: Option<bool>,
         executor: WorkletExecutor,
         init: &WorkletGlobalScopeInit,
@@ -127,6 +136,9 @@ impl WorkletGlobalScope {
                 closing,
             )),
         };
+
+        // No script has run in the new global yet.
+        *scope.policy_container.borrow_mut() = policy_container;
 
         let mut realm = enter_auto_realm(cx, &*scope);
         let mut realm = realm.current_realm();
@@ -178,7 +190,13 @@ impl WorkletGlobalScope {
             origin: MutableOrigin::new(ImmutableOrigin::new_opaque()),
             closing,
             module_map: Default::default(),
+            policy_container: Default::default(),
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>
+    pub(crate) fn policy_container(&self) -> Arc<PolicyContainer> {
+        self.policy_container.borrow().clone()
     }
 
     pub(crate) fn module_map(

@@ -2448,6 +2448,9 @@ impl GlobalScope {
         if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
             return worker.policy_container().clone();
         }
+        if let Some(worklet) = self.downcast::<WorkletGlobalScope>() {
+            return worklet.policy_container();
+        }
         unreachable!();
     }
 
@@ -2504,6 +2507,9 @@ impl GlobalScope {
         }
         if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
             return worker.policy_container().get_referrer_policy();
+        }
+        if let Some(worklet) = self.downcast::<WorkletGlobalScope>() {
+            return worklet.policy_container().get_referrer_policy();
         }
         unreachable!();
     }

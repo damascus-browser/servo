@@ -1106,6 +1106,7 @@ impl WorkletThread {
         inherited_secure_context: Option<bool>,
         global_type: WorkletGlobalScopeType,
         base_url: ServoUrl,
+        policy_container: Arc<PolicyContainer>,
     ) -> DomRoot<WorkletGlobalScope> {
         match self.global_scopes.entry(worklet_id) {
             hash_map::Entry::Occupied(entry) => DomRoot::from_ref(entry.get()),
@@ -1127,6 +1128,7 @@ impl WorkletThread {
                     global_type,
                     pipeline_id,
                     base_url,
+                    policy_container,
                     inherited_secure_context,
                     executor,
                     &self.global_init,
@@ -1347,6 +1349,7 @@ impl WorkletThread {
                     inherited_secure_context,
                     global_type,
                     base_url,
+                    policy_container.clone(),
                 );
                 self.fetch_and_invoke_a_worklet_script(
                     &global,
