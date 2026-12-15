@@ -231,7 +231,12 @@ impl CodecHost for AudioEncoder {
         // Step 1.6. If outputConfig and [[active output config]] are not equal
         // dictionaries, assign outputConfig to chunkMetadata.decoderConfig and to
         // [[active output config]].
-        let mut decoder_config = None;
+        //
+        // The metadata is rooted from the start, so that the configuration is never held
+        // outside of it.
+        let mut metadata = RootedTraceableBox::new(EncodedAudioChunkMetadata {
+            decoderConfig: None,
+        });
         if self.active_output_config.get() != Some(config_id) {
             let output_config = {
                 let mut configs = self.encoder_configs.borrow_mut();
@@ -246,7 +251,7 @@ impl CodecHost for AudioEncoder {
                 let description = description
                     .filter(|_| output_config.with_description)
                     .and_then(|description| new_array_buffer(cx, &description));
-                decoder_config = Some(AudioDecoderConfig {
+                metadata.decoderConfig = Some(AudioDecoderConfig {
                     codec: DOMString::from(output_config.codec),
                     description,
                     numberOfChannels: output_config.number_of_channels,
@@ -255,9 +260,6 @@ impl CodecHost for AudioEncoder {
                 self.active_output_config.set(Some(config_id));
             }
         }
-        let metadata = RootedTraceableBox::new(EncodedAudioChunkMetadata {
-            decoderConfig: decoder_config,
-        });
         // Step 1.7. Invoke [[output callback]] with chunk and chunkMetadata.
         let _ = self.output_callback.root(cx).Call__(
             cx,
@@ -374,12 +376,12 @@ impl AudioEncoderMethods<crate::DomTypeHolder> for AudioEncoder {
     fn Reset(&self, cx: &mut JSContext) -> ErrorResult {
         // Step 1. If [[state]] is "closed", throw an InvalidStateError DOMException.
         // Step 2. Run the Reset AudioEncoder algorithm with an AbortError DOMException.
-        codec::reset(self, cx, Error::Abort(None))
+        codec::reset(cx, self, Error::Abort(None))
     }
 
     /// <https://w3c.github.io/webcodecs/#dom-audioencoder-close>
     fn Close(&self, cx: &mut JSContext) -> ErrorResult {
-        codec::close_method(self, cx)
+        codec::close_method(cx, self)
     }
 
     /// <https://w3c.github.io/webcodecs/#dom-audioencoder-isconfigsupported>

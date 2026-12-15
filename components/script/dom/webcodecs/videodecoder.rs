@@ -369,12 +369,12 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
     fn Reset(&self, cx: &mut JSContext) -> ErrorResult {
         // Step 1. If [[state]] is "closed", throw an InvalidStateError DOMException.
         // Step 2. Run the Reset VideoDecoder algorithm with an AbortError DOMException.
-        codec::reset(self, cx, Error::Abort(None))
+        codec::reset(cx, self, Error::Abort(None))
     }
 
     /// <https://w3c.github.io/webcodecs/#dom-videodecoder-close>
     fn Close(&self, cx: &mut JSContext) -> ErrorResult {
-        codec::close_method(self, cx)
+        codec::close_method(cx, self)
     }
 
     /// <https://w3c.github.io/webcodecs/#dom-videodecoder-isconfigsupported>

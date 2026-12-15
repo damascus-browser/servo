@@ -33,12 +33,14 @@ pub(crate) struct ImageTrackList {
 
 impl ImageTrackList {
     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
-        let ready_promise = Promise::new(cx, global).to_traced();
+        // The promise stays rooted until the list that refers to it has its reflector,
+        // which is created by an allocation that can trigger a collection.
+        let ready_promise = Promise::new(cx, global);
         reflect_dom_object(
             cx,
             Box::new(Self {
                 reflector_: Reflector::new(),
-                ready_promise,
+                ready_promise: ready_promise.to_traced(),
                 track_list: DomRefCell::new(Vec::new()),
                 selected_index: Cell::new(-1),
                 established: Cell::new(false),

@@ -250,7 +250,14 @@ impl CodecHost for VideoEncoder {
         // Step 1.6. If outputConfig and [[active output config]] are not equal
         // dictionaries, assign outputConfig to chunkMetadata.decoderConfig and to
         // [[active output config]].
-        let mut decoder_config = None;
+        //
+        // The metadata is rooted from the start, so that the configuration is never held
+        // outside of it. Steps 1.7 and 1.8: neither temporal layers nor alpha are encoded.
+        let mut metadata = RootedTraceableBox::new(EncodedVideoChunkMetadata {
+            alphaSideData: None,
+            decoderConfig: None,
+            svc: None,
+        });
         if self.active_output_config.get() != Some(config_id) {
             let output_config = {
                 let mut configs = self.encoder_configs.borrow_mut();
@@ -265,7 +272,7 @@ impl CodecHost for VideoEncoder {
                 let (rotation, flip) = self.active_orientation.get().unwrap_or((0.0, false));
                 let description =
                     description.and_then(|description| new_array_buffer(cx, &description));
-                decoder_config = Some(VideoDecoderConfig {
+                metadata.decoderConfig = Some(VideoDecoderConfig {
                     codec: DOMString::from(output_config.codec),
                     codedHeight: Some(output_config.height),
                     codedWidth: Some(output_config.width),
@@ -281,12 +288,6 @@ impl CodecHost for VideoEncoder {
                 self.active_output_config.set(Some(config_id));
             }
         }
-        // Steps 1.7 and 1.8. Neither temporal layers nor alpha are encoded.
-        let metadata = RootedTraceableBox::new(EncodedVideoChunkMetadata {
-            alphaSideData: None,
-            decoderConfig: decoder_config,
-            svc: None,
-        });
         // Step 1.9. Invoke [[output callback]] with chunk and chunkMetadata.
         let _ = self.output_callback.root(cx).Call__(
             cx,
@@ -454,12 +455,12 @@ impl VideoEncoderMethods<crate::DomTypeHolder> for VideoEncoder {
     fn Reset(&self, cx: &mut JSContext) -> ErrorResult {
         // Step 1. If [[state]] is "closed", throw an InvalidStateError DOMException.
         // Step 2. Run the Reset VideoEncoder algorithm with an AbortError DOMException.
-        codec::reset(self, cx, Error::Abort(None))
+        codec::reset(cx, self, Error::Abort(None))
     }
 
     /// <https://w3c.github.io/webcodecs/#dom-videoencoder-close>
     fn Close(&self, cx: &mut JSContext) -> ErrorResult {
-        codec::close_method(self, cx)
+        codec::close_method(cx, self)
     }
 
     /// <https://w3c.github.io/webcodecs/#dom-videoencoder-isconfigsupported>

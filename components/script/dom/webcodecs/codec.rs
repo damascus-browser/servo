@@ -293,7 +293,7 @@ fn event_sink<T: CodecHost + 'static>(host: &T) -> CodecEventSink {
         let host = state.0.clone();
         state.1.queue(task!(webcodecs_codec_event: move |cx| {
             let host = host.root();
-            handle_event(&*host, cx, epoch, event);
+            handle_event(cx, &*host, epoch, event);
         }));
     })
 }
@@ -362,7 +362,7 @@ fn queue_close<T: CodecHost + 'static>(host: &T, error: Error) {
         .queue(task!(webcodecs_close_codec: move |cx| {
             let host = trusted.root();
             if host.core().epoch.get() == epoch && host.core().state() != CodecState::Closed {
-                close(&*host, cx, error);
+                close(cx, &*host, error);
             }
         }));
 }
@@ -444,7 +444,7 @@ fn process_control_messages<T: CodecHost + 'static>(host: &T) {
                         .media_element_task_source()
                         .queue(task!(webcodecs_empty_flush: move |cx| {
                             let host = trusted.root();
-                            handle_event(&*host, cx, epoch, CodecEvent::FlushDone(flush_id));
+                            handle_event(cx, &*host, epoch, CodecEvent::FlushDone(flush_id));
                         }));
                 },
             },
@@ -530,8 +530,8 @@ pub(crate) fn flush<T: CodecHost + 'static>(host: &T, cx: &mut CurrentRealm) -> 
 
 /// <https://w3c.github.io/webcodecs/#videodecoder-reset-videodecoder>
 pub(crate) fn reset<T: CodecHost + 'static>(
-    host: &T,
     cx: &mut JSContext,
+    host: &T,
     error: Error,
 ) -> ErrorResult {
     let core = host.core();
@@ -559,17 +559,27 @@ pub(crate) fn reset<T: CodecHost + 'static>(
     }
     // Step 6. For each promise in [[pending flush promises]]: reject promise with exception,
     // and remove promise from [[pending flush promises]].
-    let pending = std::mem::take(&mut *core.pending_flush_promises.borrow_mut());
-    for (_, promise) in pending {
-        promise.root(cx).reject_error(cx, error.clone());
+    //
+    // The promises are rooted before they leave the traced list: rejecting one creates an
+    // exception object, which can trigger a collection, and nothing else may refer to the
+    // promises that are still to be rejected.
+    let pending: Vec<RootedPromise> = core
+        .pending_flush_promises
+        .borrow()
+        .iter()
+        .map(|(_, promise)| promise.root(cx))
+        .collect();
+    core.pending_flush_promises.borrow_mut().clear();
+    for promise in pending {
+        promise.reject_error(cx, error.clone());
     }
     Ok(())
 }
 
 /// <https://w3c.github.io/webcodecs/#videodecoder-close-videodecoder>
-pub(crate) fn close<T: CodecHost + 'static>(host: &T, cx: &mut JSContext, error: Error) {
+pub(crate) fn close<T: CodecHost + 'static>(cx: &mut JSContext, host: &T, error: Error) {
     // Step 1. Run the Reset algorithm with exception.
-    let _ = reset(host, cx, error.clone());
+    let _ = reset(cx, host, error.clone());
     // Step 2. Set [[state]] to "closed".
     host.core().state.set(CodecState::Closed);
     // Step 3. Clear [[codec implementation]] and release associated system resources.
@@ -584,13 +594,13 @@ pub(crate) fn close<T: CodecHost + 'static>(host: &T, cx: &mut JSContext, error:
 
 /// The `close()` method of the codec interfaces.
 /// <https://w3c.github.io/webcodecs/#dom-videodecoder-close>
-pub(crate) fn close_method<T: CodecHost + 'static>(host: &T, cx: &mut JSContext) -> ErrorResult {
+pub(crate) fn close_method<T: CodecHost + 'static>(cx: &mut JSContext, host: &T) -> ErrorResult {
     // Step 1. If [[state]] is "closed", throw an InvalidStateError DOMException.
     if host.core().state() == CodecState::Closed {
         return Err(Error::InvalidState(Some("The codec is closed".to_owned())));
     }
     // Step 2. Run the Close algorithm with AbortError.
-    close(host, cx, Error::Abort(None));
+    close(cx, host, Error::Abort(None));
     Ok(())
 }
 
@@ -619,8 +629,8 @@ fn schedule_dequeue_event<T: CodecHost + 'static>(host: &T) {
 
 /// Handles an event of the codec implementation.
 fn handle_event<T: CodecHost + 'static>(
-    host: &T,
     cx: &mut JSContext,
+    host: &T,
     epoch: u64,
     event: CodecEvent,
 ) {
@@ -642,15 +652,18 @@ fn handle_event<T: CodecHost + 'static>(
         // Queue a task to perform these steps: remove promise from
         // [[pending flush promises]], and resolve promise.
         CodecEvent::FlushDone(flush_id) => {
-            let promise = {
-                let mut pending = core.pending_flush_promises.borrow_mut();
-                pending
-                    .iter()
-                    .position(|(id, _)| *id == flush_id)
-                    .map(|index| pending.remove(index).1)
-            };
+            // Root the promise before it is removed from the traced list.
+            let promise = core
+                .pending_flush_promises
+                .borrow()
+                .iter()
+                .find(|(id, _)| *id == flush_id)
+                .map(|(_, promise)| promise.root(cx));
+            core.pending_flush_promises
+                .borrow_mut()
+                .retain(|(id, _)| *id != flush_id);
             if let Some(promise) = promise {
-                promise.root(cx).resolve_native(cx, &());
+                promise.resolve_native(cx, &());
             }
             // After a flush the codec implementation is idle. Unless more work was queued
             // in the meantime, release it, so that it no longer keeps this object alive.
@@ -664,6 +677,6 @@ fn handle_event<T: CodecHost + 'static>(
         },
         // If decoding or encoding results in an error, queue a task to run the Close
         // algorithm with EncodingError.
-        CodecEvent::Error(message) => close(host, cx, Error::Encoding(Some(message))),
+        CodecEvent::Error(message) => close(cx, host, Error::Encoding(Some(message))),
     }
 }

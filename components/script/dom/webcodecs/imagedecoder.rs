@@ -276,9 +276,17 @@ impl ImageDecoder {
         if !self.tracks.is_established() {
             return;
         }
-        let pending = std::mem::take(&mut *self.pending_decode_promises.borrow_mut());
+        // The promises are rooted before they leave the traced list: settling one creates
+        // objects, which can trigger a collection, and nothing else may refer to the
+        // promises that are still to be settled.
+        let pending: Vec<(RootedPromise, u32)> = self
+            .pending_decode_promises
+            .borrow()
+            .iter()
+            .map(|(promise, frame_index)| (promise.root(cx), *frame_index))
+            .collect();
+        self.pending_decode_promises.borrow_mut().clear();
         for (promise, frame_index) in pending {
-            let promise = promise.root(cx);
             // If no track is selected any more, the decode can not be satisfied.
             if self.tracks.selected_index() < 0 {
                 promise.reject_error(
@@ -328,9 +336,16 @@ impl ImageDecoder {
         // Step 1. Signal [[codec implementation]] to abort any active decoding operation.
         // Step 2. For each decodePromise in [[pending decode promises]]: reject decodePromise
         // with exception, and remove it from [[pending decode promises]].
-        let pending = std::mem::take(&mut *self.pending_decode_promises.borrow_mut());
-        for (promise, _) in pending {
-            promise.root(cx).reject_error(cx, error.clone());
+        // Rooted before they leave the traced list, as in `process_pending_decodes`.
+        let pending: Vec<RootedPromise> = self
+            .pending_decode_promises
+            .borrow()
+            .iter()
+            .map(|(promise, _)| promise.root(cx))
+            .collect();
+        self.pending_decode_promises.borrow_mut().clear();
+        for promise in pending {
+            promise.reject_error(cx, error.clone());
         }
     }
 
@@ -410,14 +425,16 @@ impl ImageDecoderMethods<crate::DomTypeHolder> for ImageDecoder {
 
         // Steps 5 to 12. Create the ImageDecoder and initialize its internal slots.
         let tracks = ImageTrackList::new(cx, global);
-        let completed_promise = Promise::new(cx, global).to_traced();
+        // The promise stays rooted until the decoder that refers to it has its reflector,
+        // which is created by an allocation that can trigger a collection.
+        let completed_promise = Promise::new(cx, global);
         let decoder = reflect_dom_object_with_proto(
             cx,
             Box::new(Self {
                 reflector_: Reflector::new(),
                 type_: init.type_.clone(),
                 complete: Cell::new(false),
-                completed_promise,
+                completed_promise: completed_promise.to_traced(),
                 tracks: Dom::from_ref(&*tracks),
                 closed: Cell::new(false),
                 pending_decode_promises: DomRefCell::new(Vec::new()),
