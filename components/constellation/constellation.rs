@@ -4073,6 +4073,7 @@ where
         });
         for change in superseded_pending_changes {
             self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+            self.roll_back_abandoned_session_history_traversal(webview_id, change.new_pipeline_id);
         }
     }
 
@@ -4831,6 +4832,7 @@ where
         };
 
         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
+        self.roll_back_abandoned_session_history_traversal(webview_id, new_pipeline_id);
 
         if change.browsing_context_id == BrowsingContextId::from(webview_id) &&
             !self.webview_is_navigating(webview_id)
@@ -5911,6 +5913,135 @@ where
         let history_state_id = session_history.history_state(handle);
         self.pipelines.get_mut(&pipeline_id)?.history_state_id = history_state_id;
         history_state_id
+    }
+
+    /// A document that a session history traversal was loading again will not come: the
+    /// load was aborted, answered without content, or given up for another navigation. The
+    /// traversal had already made its destination the current session history entry, and
+    /// the document that is still there would be left with an entry that is not its own:
+    /// what it then did to the session history would not be recorded. The traversal is
+    /// undone instead, where that is still possible.
+    fn roll_back_abandoned_session_history_traversal(
+        &mut self,
+        webview_id: WebViewId,
+        abandoned_pipeline_id: PipelineId,
+    ) {
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+        let Some(ongoing) = webview.ongoing_history_traversal_request.as_mut() else {
+            return;
+        };
+        if !ongoing
+            .pipelines_awaiting_activation
+            .remove(&abandoned_pipeline_id)
+        {
+            return;
+        }
+        let (back, steps) = match ongoing.traversal_request.direction {
+            TraversalDirection::Back(steps) => (true, steps),
+            TraversalDirection::Forward(steps) => (false, steps),
+        };
+        let session_history = &mut webview.session_history;
+        // The diffs that the traversal went over are the nearest ones on the other side.
+        let traversed = if back {
+            &session_history.future
+        } else {
+            &session_history.past
+        };
+        if traversed.len() < steps {
+            return warn!(
+                "{abandoned_pipeline_id}: Cannot undo a traversal whose entries are gone"
+            );
+        }
+        // Going back over them has to give every browsing context an entry of the document
+        // that it has now. It does not when another document of the traversal did arrive.
+        let mut destinations = FxHashMap::<BrowsingContextId, NavigationEntryHandle>::default();
+        for diff in traversed.iter().rev().take(steps) {
+            let entry = if back {
+                diff.new_entry()
+            } else {
+                diff.old_entry()
+            };
+            destinations.insert(diff.browsing_context_id(), entry);
+        }
+        let consistent = destinations.iter().all(|(browsing_context_id, entry)| {
+            session_history
+                .navigation_entry(*entry)
+                .zip(self.browsing_contexts.get(browsing_context_id))
+                .is_some_and(|(entry, browsing_context)| {
+                    entry.pipeline_id == browsing_context.pipeline_id
+                })
+        });
+        if !consistent {
+            return warn!(
+                "{abandoned_pipeline_id}: Cannot undo a traversal that was partly applied"
+            );
+        }
+
+        // The documents that the traversal took to another of their entries go back too.
+        let mut pipeline_changes = Vec::new();
+        let traversed = if back {
+            &mut session_history.future
+        } else {
+            &mut session_history.past
+        };
+        let diffs: Vec<_> = traversed.drain(traversed.len() - steps..).rev().collect();
+        for diff in diffs {
+            let entry = if back {
+                diff.new_entry()
+            } else {
+                diff.old_entry()
+            };
+            if let Some(pipeline_id) = diff.same_document_pipeline_id() {
+                let (history_state_id, url) = match &diff {
+                    SessionHistoryDiff::Pipeline {
+                        new_history_state_id,
+                        new_url,
+                        old_history_state_id,
+                        old_url,
+                        ..
+                    } => {
+                        if back {
+                            (Some(*new_history_state_id), new_url.clone())
+                        } else {
+                            (*old_history_state_id, old_url.clone())
+                        }
+                    },
+                    SessionHistoryDiff::Hash {
+                        new_url,
+                        old_history_state_id,
+                        old_url,
+                        ..
+                    } => {
+                        if back {
+                            (None, new_url.clone())
+                        } else {
+                            (*old_history_state_id, old_url.clone())
+                        }
+                    },
+                    SessionHistoryDiff::BrowsingContext { .. } => continue,
+                };
+                pipeline_changes.push((pipeline_id, history_state_id, url, entry));
+            }
+            session_history.set_current_navigation_entry(diff.browsing_context_id(), entry);
+            if back {
+                session_history.past.push(diff);
+            } else {
+                session_history.future.push(diff);
+            }
+        }
+        for (pipeline_id, history_state_id, url, entry) in pipeline_changes {
+            self.update_pipeline_history_state(
+                webview_id,
+                pipeline_id,
+                history_state_id,
+                url,
+                entry,
+            );
+        }
+        self.notify_history_changed(webview_id);
+        self.notify_navigation_api_entries_changed(webview_id, None);
     }
 
     /// Whether a same-document change of the session history that the document of the
@@ -7612,8 +7743,15 @@ where
         }
 
         // Remove this pipeline from pending changes if it hasn't loaded yet.
+        if self
+            .webviews
+            .get_mut(&webview_id)
+            .and_then(|webview| webview.remove_pending_change_for_pipeline(pipeline_id))
+            .is_some()
+        {
+            self.roll_back_abandoned_session_history_traversal(webview_id, pipeline_id);
+        }
         if let Some(webview) = self.webviews.get_mut(&webview_id) {
-            webview.remove_pending_change_for_pipeline(pipeline_id);
             webview.send_screenshot_readiness_requests_to_pipelines(
                 &self.browsing_contexts,
                 &self.pipelines,
