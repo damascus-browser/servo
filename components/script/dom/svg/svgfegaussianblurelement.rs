@@ -76,7 +76,7 @@ impl SVGFEGaussianBlurElementMethods<crate::DomTypeHolder> for SVGFEGaussianBlur
         };
         let _ = self.upcast::<Element>().SetAttribute(
             cx,
-            DOMString::from("stdDeviation"),
+            DOMString::from_static("stdDeviation"),
             crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString::String(
                 DOMString::from(value),
             ),

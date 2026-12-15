@@ -312,7 +312,7 @@ impl WebGLRenderingContext {
             stylo_atoms::Atom::from("webglcontextlost"),
             crate::dom::event::EventBubbles::DoesNotBubble,
             crate::dom::event::EventCancelable::Cancelable,
-            DOMString::from("WEBGL_lose_context"),
+            DOMString::from_static("WEBGL_lose_context"),
         );
         event
             .upcast::<crate::dom::event::Event>()
@@ -338,7 +338,7 @@ impl WebGLRenderingContext {
             stylo_atoms::Atom::from("webglcontextrestored"),
             crate::dom::event::EventBubbles::DoesNotBubble,
             crate::dom::event::EventCancelable::NotCancelable,
-            DOMString::from("WEBGL_lose_context"),
+            DOMString::from_static("WEBGL_lose_context"),
         );
         event
             .upcast::<crate::dom::event::Event>()

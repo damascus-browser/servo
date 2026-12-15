@@ -295,7 +295,7 @@ impl SVGAnimationElement {
             let trusted = Trusted::new(self);
             let ms = (offset_sec * 1000.0).round().max(1.0) as i64;
             self.global().run_steps_after_a_timeout(
-                DOMString::from("svg-smil"),
+                DOMString::from_static("svg-smil"),
                 ms,
                 move |cx, _global| {
                     let this = trusted.root();
@@ -311,7 +311,7 @@ impl SVGAnimationElement {
         let trusted = Trusted::new(self);
         let ms = (delay_sec.max(0.016) * 1000.0).round() as i64;
         self.global().run_steps_after_a_timeout(
-            DOMString::from("svg-smil"),
+            DOMString::from_static("svg-smil"),
             ms,
             move |cx, _global| {
                 let this = trusted.root();

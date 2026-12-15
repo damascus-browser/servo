@@ -1458,8 +1458,8 @@ impl CanvasState {
 
     pub(super) fn create_conic_gradient(
         &self,
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
         start_angle: Finite<f64>,
         x: Finite<f64>,
         y: Finite<f64>,

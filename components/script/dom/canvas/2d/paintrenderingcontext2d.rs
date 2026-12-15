@@ -419,7 +419,7 @@ impl PaintRenderingContext2DMethods<crate::DomTypeHolder> for PaintRenderingCont
         y: Finite<f64>,
     ) -> DomRoot<CanvasGradient> {
         self.canvas_state
-            .create_conic_gradient(&self.global(), cx, start_angle, x, y)
+            .create_conic_gradient(cx, &self.global(), start_angle, x, y)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createpattern>
