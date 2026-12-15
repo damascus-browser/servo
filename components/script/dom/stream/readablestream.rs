@@ -2123,11 +2123,21 @@ impl ReadableStreamMethods<crate::DomTypeHolder> for ReadableStream {
         cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<SafeHandleObject>,
-        underlying_source: Option<*mut JSObject>,
+        underlying_source: SafeHandleValue,
         strategy: &QueuingStrategy,
     ) -> Fallible<DomRoot<Self>> {
+        // The argument is an `optional object`: it is either missing or an object.
+        if !underlying_source.is_undefined() && !underlying_source.is_object() {
+            return Err(Error::Type(
+                c"underlyingSource must be an object".to_owned(),
+            ));
+        }
         // If underlyingSource is missing, set it to null.
-        rooted!(&in(cx) let underlying_source_obj = underlying_source.unwrap_or(ptr::null_mut()));
+        rooted!(&in(cx) let underlying_source_obj = if underlying_source.is_object() {
+            underlying_source.to_object()
+        } else {
+            ptr::null_mut()
+        });
         // Let underlyingSourceDict be underlyingSource,
         // converted to an IDL value of type UnderlyingSource.
         let underlying_source_dict = if !underlying_source_obj.is_null() {

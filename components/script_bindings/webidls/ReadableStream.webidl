@@ -6,8 +6,12 @@
 
 [Exposed=*, Transferable]
 interface _ReadableStream {
+  // `underlyingSource` is `optional object` in the specification. It is declared as `any` so that
+  // it reaches the implementation as a handle to the rooted argument slot instead of as a raw
+  // pointer that converting the queuing strategies, which can run script, would leave dangling.
+  // The implementation rejects values that are neither an object nor undefined.
   [Throws]
-  constructor(optional object underlyingSource, optional QueuingStrategy strategy = {});
+  constructor(optional any underlyingSource, optional QueuingStrategy strategy = {});
 
   // [Throws]
   // static ReadableStream from(any asyncIterable);

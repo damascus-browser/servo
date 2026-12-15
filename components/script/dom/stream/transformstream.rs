@@ -7,7 +7,7 @@ use std::ptr::{self};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{Heap, JSObject};
+use js::jsapi::Heap;
 use js::jsval::{JSVal, ObjectValue, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
@@ -946,12 +946,20 @@ impl TransformStreamMethods<crate::DomTypeHolder> for TransformStream {
         cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<SafeHandleObject>,
-        transformer: Option<*mut JSObject>,
+        transformer: SafeHandleValue,
         writable_strategy: &QueuingStrategy,
         readable_strategy: &QueuingStrategy,
     ) -> Fallible<DomRoot<TransformStream>> {
+        // The argument is an `optional object`: it is either missing or an object.
+        if !transformer.is_undefined() && !transformer.is_object() {
+            return Err(Error::Type(c"transformer must be an object".to_owned()));
+        }
         // If transformer is missing, set it to null.
-        rooted!(&in(cx) let transformer_obj = transformer.unwrap_or(ptr::null_mut()));
+        rooted!(&in(cx) let transformer_obj = if transformer.is_object() {
+            transformer.to_object()
+        } else {
+            ptr::null_mut()
+        });
 
         // Let underlyingSinkDict be underlyingSink,
         // converted to an IDL value of type UnderlyingSink.

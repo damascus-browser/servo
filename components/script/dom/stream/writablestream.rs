@@ -11,7 +11,7 @@ use std::rc::Rc;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
-use js::jsapi::{Heap, JSObject};
+use js::jsapi::Heap;
 use js::jsval::{JSVal, ObjectValue, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::{
@@ -994,11 +994,19 @@ impl WritableStreamMethods<crate::DomTypeHolder> for WritableStream {
         cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<SafeHandleObject>,
-        underlying_sink: Option<*mut JSObject>,
+        underlying_sink: SafeHandleValue,
         strategy: &QueuingStrategy,
     ) -> Fallible<DomRoot<WritableStream>> {
+        // The argument is an `optional object`: it is either missing or an object.
+        if !underlying_sink.is_undefined() && !underlying_sink.is_object() {
+            return Err(Error::Type(c"underlyingSink must be an object".to_owned()));
+        }
         // If underlyingSink is missing, set it to null.
-        rooted!(&in(cx) let underlying_sink_obj = underlying_sink.unwrap_or(ptr::null_mut()));
+        rooted!(&in(cx) let underlying_sink_obj = if underlying_sink.is_object() {
+            underlying_sink.to_object()
+        } else {
+            ptr::null_mut()
+        });
 
         // Let underlyingSinkDict be underlyingSink,
         // converted to an IDL value of type UnderlyingSink.

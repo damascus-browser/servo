@@ -8,8 +8,12 @@
 
 [Exposed=*, Transferable]
 interface TransformStream {
+  // `transformer` is `optional object` in the specification. It is declared as `any` so that
+  // it reaches the implementation as a handle to the rooted argument slot instead of as a raw
+  // pointer that converting the queuing strategies, which can run script, would leave dangling.
+  // The implementation rejects values that are neither an object nor undefined.
   [Throws]
-  constructor(optional object transformer,
+  constructor(optional any transformer,
               optional QueuingStrategy writableStrategy = {},
               optional QueuingStrategy readableStrategy = {});
 
