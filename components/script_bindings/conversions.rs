@@ -541,6 +541,26 @@ pub fn object_sequence_from_jsval(
     cx: &mut JSContext,
     value: HandleValue,
 ) -> Result<ConversionResult<Vec<*mut JSObject>>, ()> {
+    Ok(match heap_object_sequence_from_jsval(cx, value)? {
+        ConversionResult::Success(objects) => {
+            ConversionResult::Success(objects.iter().map(|object| object.get()).collect())
+        },
+        ConversionResult::Failure(error) => ConversionResult::Failure(error),
+    })
+}
+
+/// Convert a JS value to a `sequence<object>` dictionary member.
+///
+/// This is what `Vec::<Box<Heap<*mut JSObject>>>::from_jsval` does, except that the objects
+/// that were already read are traced while the rest of the sequence is iterated. The
+/// barriers of a `Heap` keep it valid across a minor collection, but an object that nothing
+/// else refers to is freed by a full collection unless the `Heap` is traced as well.
+///
+/// The caller has to root the result before anything else can trigger a collection.
+pub fn heap_object_sequence_from_jsval(
+    cx: &mut JSContext,
+    value: HandleValue,
+) -> Result<ConversionResult<Vec<Box<Heap<*mut JSObject>>>>, ()> {
     if !value.is_object() {
         return Ok(ConversionResult::Failure(c"Value is not an object".into()));
     }
@@ -558,9 +578,8 @@ pub fn object_sequence_from_jsval(
     });
 
     match result {
-        Ok(_) => Ok(ConversionResult::Success(
-            objects.iter().map(|object| object.get()).collect(),
-        )),
+        // The boxes keep their addresses, so the barriers of the `Heap`s stay valid.
+        Ok(_) => Ok(ConversionResult::Success(std::mem::take(&mut *objects))),
         Err(ForOfIterationFailure::ValueIsNotIterable) => {
             Ok(ConversionResult::Failure(c"Value is not iterable".into()))
         },

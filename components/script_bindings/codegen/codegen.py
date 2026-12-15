@@ -954,6 +954,15 @@ def getJSToNativeConversionInfo(
                 "crate::conversions::object_sequence_from_jsval(cx, ${val})",
             )
             assert "object_sequence_from_jsval" in templateBody
+        elif type.isSequence() and not type.nullable() and innerInfo.declType.define() == "Box<Heap<*mut JSObject>>":
+            # The same for a dictionary member, whose objects are held in `Heap`s that
+            # nothing traces while the sequence is iterated.
+            assert config == "()"
+            templateBody = templateBody.replace(
+                "FromJSValConvertible::from_jsval(cx, ${val}, ())",
+                "crate::conversions::heap_object_sequence_from_jsval(cx, ${val})",
+            )
+            assert "heap_object_sequence_from_jsval" in templateBody
 
         return handleOptional(templateBody, declType, handleDefault("None"))
 
@@ -8418,11 +8427,11 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
         d = self.dictionary
         if d.parent:
             assert isinstance(d.parent, IDLDictionary)
-            modifier = ".into_inner()" if self.parentNeedsToBeTraced else ""
+            parentModifier = ".into_inner()" if self.parentNeedsToBeTraced else ""
             initParent = (
                 "{\n"
                 f"    match {self.makeModuleName(d.parent)}::{self.makeClassName(d.parent)}::new(cx, val)? {{\n"
-                f"        ConversionResult::Success(v) => v{modifier},\n"
+                "        ConversionResult::Success(v) => v,\n"
                 "        ConversionResult::Failure(error) => {\n"
                 "            throw_type_error(cx, error.as_ref());\n"
                 "            return Err(());\n"
@@ -8433,11 +8442,23 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
         else:
             initParent = ""
 
-        def memberInit(memberInfo: tuple[IDLArgument, JSToNativeConversionInfo]) -> CGThing:
+        # Converting a member runs script, which can trigger a garbage collection. Every
+        # member is therefore converted into a local variable that keeps it rooted, and
+        # the dictionary is only put together, which is when the members are turned into
+        # their traced forms, once all of them have been converted.
+        def memberLocal(index: int, memberInfo: tuple[IDLArgument, JSToNativeConversionInfo]) -> CGThing:
+            conversion, _, needsRoot = self.getMemberConversion(memberInfo)
+            if needsRoot:
+                conversion = f"RootedTraceableBox::new({conversion})"
+            return CGGeneric(f"let dictionary_member_{index} = {conversion};\n")
+
+        def memberInit(index: int, memberInfo: tuple[IDLArgument, JSToNativeConversionInfo]) -> CGThing:
             member, _ = memberInfo
             name = self.makeMemberName(member.identifier.name)
-            conversion = self.getMemberConversion(memberInfo)
-            return CGGeneric(f"{name}: {conversion.define()},\n")
+            _, modifier, needsRoot = self.getMemberConversion(memberInfo)
+            if needsRoot:
+                modifier = ".into_inner()"
+            return CGGeneric(f"{name}: dictionary_member_{index}{modifier},\n")
 
         def varInsert(varName: str, dictionaryName: str) -> CGThing:
             insertion = (
@@ -8470,8 +8491,10 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
             actualType = f"{selfName}{self.genericSuffix}"
             preInitial = f"let dictionary = {selfName} {{\n"
             postInitial = "};\n"
-        initParent = f"parent: {initParent},\n" if initParent else ""
-        memberInits = CGList([memberInit(member) for member in self.memberInfo])
+        parentLocal = f"let dictionary_parent = {initParent};\n" if initParent else ""
+        initParent = f"parent: dictionary_parent{parentModifier},\n" if initParent else ""
+        memberLocals = CGList([memberLocal(index, member) for index, member in enumerate(self.memberInfo)])
+        memberInits = CGList([memberInit(index, member) for index, member in enumerate(self.memberInfo)])
 
         return (
             f"impl{self.generic} {selfName}{self.genericSuffix} {{\n"
@@ -8486,6 +8509,8 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
             '                return Ok(ConversionResult::Failure(c"Value is not an object.".into()));\n'
             "            };\n"
             "            rooted!(&in(cx) let object = object);\n"
+            f"{CGIndenter(CGGeneric(parentLocal), indentLevel=8).define()}"
+            f"{CGIndenter(memberLocals, indentLevel=8).define()}"
             f"{CGIndenter(CGGeneric(preInitial), indentLevel=8).define()}"
             f"{CGIndenter(CGGeneric(initParent), indentLevel=16).define()}"
             f"{CGIndenter(memberInits, indentLevel=16).define()}"
@@ -8545,7 +8570,13 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
         memberType, _ = getTracingConversion(member.type, declType.define())
         return memberType
 
-    def getMemberConversion(self, memberInfo: tuple[IDLArgument, JSToNativeConversionInfo]) -> CGThing:
+    def getMemberConversion(self, memberInfo: tuple[IDLArgument, JSToNativeConversionInfo]) -> tuple[str, str, bool]:
+        """
+        Returns the expression that converts a member to its rooted form, the code that
+        turns that form into the traced form that the dictionary stores, and whether the
+        rooted form is in fact not rooted by itself and has to be rooted by the caller.
+        """
+
         def indent(s: str) -> str:
             return CGIndenter(CGGeneric(s), 12).define()
 
@@ -8591,11 +8622,20 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
             "    } else {\n"
             f"{indent(default)}\n"
             "    };\n"
-            f"    value{memberTypeConversion}\n"
+            "    value\n"
             "}"
         )
 
-        return CGGeneric(conversion)
+        # Members without a traced form hold their GC things directly. The only ones that
+        # are not rooted by themselves are the containers of `Heap`s.
+        needsRoot = (
+            modifier is None
+            and type_needs_tracing(member.type, "Dictionary")
+            and "RootedTraceableBox<" not in declType.define()
+            and "Heap<" in declType.define()
+        )
+
+        return (conversion, memberTypeConversion, needsRoot)
 
     def makeEmpty(self) -> str:
         if self.hasRequiredFields(self.dictionary):
