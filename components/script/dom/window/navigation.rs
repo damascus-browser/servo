@@ -70,6 +70,7 @@ use crate::realms::enter_auto_realm;
 
 /// <https://html.spec.whatwg.org/multipage/#navigation-api-method-tracker>
 #[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct NavigationApiMethodTracker {
     /// <https://html.spec.whatwg.org/multipage/#navigation-api-method-tracker-key>
     key: Option<String>,
@@ -932,10 +933,11 @@ impl Navigation {
         form_data: Option<&FormData>,
         navigation_api_state: NavigationDestinationState,
         classic_history_api_state: Option<Vec<u8>>,
-        api_method_tracker: Option<Rc<NavigationApiMethodTracker>>,
+        api_method_tracker: Option<&Rc<NavigationApiMethodTracker>>,
     ) -> NavigateEventOutcome {
         // Script runs below, before the tracker is stored anywhere that is traced.
-        let mut api_method_tracker = api_method_tracker.map(RootedTraceableBox::new);
+        let mut api_method_tracker =
+            api_method_tracker.map(|tracker| RootedTraceableBox::new(Rc::clone(tracker)));
         // Step 1. Let document be navigation's relevant global object's associated Document.
         let document = self.window.Document();
         // Step 2. Inform the navigation API about aborting navigation in document's node
@@ -1090,11 +1092,7 @@ impl Navigation {
         );
         event.set_abort_controller(&abort_controller);
         event.set_classic_history_api_state(classic_history_api_state);
-        event.set_api_method_tracker(
-            api_method_tracker
-                .as_ref()
-                .map(|tracker| Rc::clone(tracker)),
-        );
+        event.set_api_method_tracker(api_method_tracker.as_deref());
 
         // Step 23. Assert: navigation's ongoing navigate event is null.
         // Step 24. Set navigation's ongoing navigate event to event.
@@ -1518,7 +1516,7 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
             load_data,
             NavigateEventDetails {
                 navigation_api_state: Some(serialized_state),
-                api_method_tracker: Some(Rc::clone(&api_method_tracker)),
+                api_method_tracker: Some(&api_method_tracker),
                 ..Default::default()
             },
         );
@@ -1588,7 +1586,7 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
             load_data,
             NavigateEventDetails {
                 navigation_api_state: Some(serialized_state),
-                api_method_tracker: Some(Rc::clone(&api_method_tracker)),
+                api_method_tracker: Some(&api_method_tracker),
                 ..Default::default()
             },
         );

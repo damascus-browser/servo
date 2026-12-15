@@ -373,8 +373,8 @@ pub(crate) struct NavigateEventDetails<'a> {
     /// given. `Some(None)` is the serialization of `undefined`.
     pub(crate) navigation_api_state: Option<Option<Vec<u8>>>,
     /// The tracker for the promises that `navigation.navigate()` or `navigation.reload()`
-    /// returned.
-    pub(crate) api_method_tracker: Option<Rc<NavigationApiMethodTracker>>,
+    /// returned. Whoever made it keeps it rooted.
+    pub(crate) api_method_tracker: Option<&'a Rc<NavigationApiMethodTracker>>,
 }
 
 /// Whether the [navigation API](https://html.spec.whatwg.org/multipage/#navigation-api) of
@@ -666,7 +666,7 @@ pub(crate) fn navigate_with_details(
             details.form_data,
             NavigationDestinationState::NavigationApiState(navigation_api_state),
             None,
-            details.api_method_tracker.clone(),
+            details.api_method_tracker,
         );
         // Step 21.5. If continue is false, then return.
         if outcome != NavigateEventOutcome::Continue {

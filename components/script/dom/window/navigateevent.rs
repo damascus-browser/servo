@@ -207,8 +207,8 @@ impl NavigateEvent {
         self.api_method_tracker.borrow().clone()
     }
 
-    pub(crate) fn set_api_method_tracker(&self, tracker: Option<Rc<NavigationApiMethodTracker>>) {
-        *self.api_method_tracker.borrow_mut() = tracker;
+    pub(crate) fn set_api_method_tracker(&self, tracker: Option<&Rc<NavigationApiMethodTracker>>) {
+        *self.api_method_tracker.borrow_mut() = tracker.cloned();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#navigateevent-perform-shared-checks>
