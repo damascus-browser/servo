@@ -243,6 +243,16 @@ impl HTMLStyleElement {
         *self.stylesheetcontents_cache_key.safe_borrow_mut(no_gc) = cache_key;
         self.stylesheet_list_owner()
             .add_owned_stylesheet(no_gc, self.upcast(), stylesheet);
+        self.invalidate_stylesheets_of_shadow_root(no_gc);
+    }
+
+    /// A shadow root only looks at its style sheets again once it is told that they changed,
+    /// unlike a document, whose style sheets are added to and removed from the stylist as
+    /// they come and go.
+    fn invalidate_stylesheets_of_shadow_root(&self, no_gc: &NoGC) {
+        if let Some(shadow_root) = self.containing_shadow_root() {
+            shadow_root.invalidate_stylesheets(no_gc);
+        }
     }
 
     pub(crate) fn will_modify_stylesheet(&self, no_gc: &NoGC) {
@@ -331,6 +341,7 @@ impl HTMLStyleElement {
         if let Some(s) = self.stylesheet.safe_borrow_mut(no_gc).take() {
             self.stylesheet_list_owner()
                 .remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
+            self.invalidate_stylesheets_of_shadow_root(no_gc);
             let _ = self
                 .stylesheetcontents_cache_key
                 .safe_borrow_mut(no_gc)
