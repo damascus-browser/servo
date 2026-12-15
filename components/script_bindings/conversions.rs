@@ -541,7 +541,7 @@ pub fn object_sequence_from_jsval(
     cx: &mut JSContext,
     value: HandleValue,
 ) -> Result<ConversionResult<Vec<*mut JSObject>>, ()> {
-    Ok(match rooted_object_sequence_from_jsval(cx, value)? {
+    Ok(match heap_object_sequence_from_jsval(cx, value)? {
         ConversionResult::Success(objects) => {
             ConversionResult::Success(objects.iter().map(|object| object.get()).collect())
         },
@@ -551,28 +551,12 @@ pub fn object_sequence_from_jsval(
 
 /// Convert a JS value to a `sequence<object>` dictionary member.
 ///
-/// This is what `Vec::<Box<Heap<*mut JSObject>>>::from_jsval` does, except that the objects
-/// that were already read are traced while the rest of the sequence is iterated. The
+/// This is what `Vec::<Box<Heap<*mut JSObject>>>::from_jsval` does, except that the vector
+/// is rooted from before the first element is read, and is returned in that root. The
 /// barriers of a `Heap` keep it valid across a minor collection, but an object that nothing
-/// else refers to is freed by a full collection unless the `Heap` is traced as well.
-///
-/// The caller has to root the result before anything else can trigger a collection.
+/// else refers to is freed by a full collection unless the `Heap` is traced as well, and
+/// iterating the sequence runs the iterator and the getters of the page.
 pub fn heap_object_sequence_from_jsval(
-    cx: &mut JSContext,
-    value: HandleValue,
-) -> Result<ConversionResult<Vec<Box<Heap<*mut JSObject>>>>, ()> {
-    Ok(match rooted_object_sequence_from_jsval(cx, value)? {
-        // The boxes keep their addresses, so the barriers of the `Heap`s stay valid.
-        ConversionResult::Success(mut objects) => {
-            ConversionResult::Success(std::mem::take(&mut *objects))
-        },
-        ConversionResult::Failure(error) => ConversionResult::Failure(error),
-    })
-}
-
-/// Read a `sequence<object>` into a vector that is rooted from before the first element is
-/// read.
-fn rooted_object_sequence_from_jsval(
     cx: &mut JSContext,
     value: HandleValue,
 ) -> Result<ConversionResult<RootedTraceableBox<Vec<Box<Heap<*mut JSObject>>>>>, ()> {

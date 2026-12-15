@@ -8595,6 +8595,17 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
 
         _, modifier = getTracingConversion(member.type, declType.define())
 
+        # A `sequence<object>` is read by a helper that returns it in a root. It stays in
+        # that root until the dictionary is put together.
+        isRootedSequence = "crate::conversions::heap_object_sequence_from_jsval(" in templateBody
+        if isRootedSequence:
+            assert modifier is None
+            if default is not None:
+                default = f"RootedTraceableBox::new({default})"
+            rootedType = CGTemplatedType("RootedTraceableBox", info.declType)
+            declType = CGTemplatedType("Option", rootedType) if memberIsOptional else rootedType
+            modifier = ".into_inner()"
+
         memberTypeConversion = ""
         if modifier is not None:
             if memberIsOptional and memberIsNullable:
@@ -8631,6 +8642,7 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
         # are not rooted by themselves are the containers of `Heap`s.
         needsRoot = (
             modifier is None
+            and not isRootedSequence
             and type_needs_tracing(member.type, "Dictionary")
             and "RootedTraceableBox<" not in declType.define()
             and "Heap<" in declType.define()
