@@ -183,9 +183,10 @@ impl MediaRecorder {
         // Step 3 only applies to user agents which change the bitrate attributes
         // while recording.
         self.stream.unregister_recorder(self);
-        for track in self.recorded_tracks.borrow_mut().drain(..) {
+        for track in self.recorded_tracks.borrow().iter() {
             track.unregister_recorder(self);
         }
+        self.recorded_tracks.borrow_mut().clear();
         self.recorder.borrow_mut().take()
     }
 
