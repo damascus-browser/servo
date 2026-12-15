@@ -153,11 +153,12 @@ impl AnimationManager {
         self.rooted_image_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
         self.has_progress_timeline_animations.set(false);
-        for script_animation in self.script_progress_animations.borrow_mut().drain(..) {
+        for script_animation in self.script_progress_animations.borrow().iter() {
             script_animation
                 .animation
                 .clear_progress_timeline_registration();
         }
+        self.script_progress_animations.borrow_mut().clear();
         self.progress_timeline_animations_changed.set(false);
     }
 

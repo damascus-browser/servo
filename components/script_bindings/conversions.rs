@@ -541,7 +541,7 @@ pub fn object_sequence_from_jsval(
     cx: &mut JSContext,
     value: HandleValue,
 ) -> Result<ConversionResult<Vec<*mut JSObject>>, ()> {
-    Ok(match heap_object_sequence_from_jsval(cx, value)? {
+    Ok(match rooted_object_sequence_from_jsval(cx, value)? {
         ConversionResult::Success(objects) => {
             ConversionResult::Success(objects.iter().map(|object| object.get()).collect())
         },
@@ -561,6 +561,21 @@ pub fn heap_object_sequence_from_jsval(
     cx: &mut JSContext,
     value: HandleValue,
 ) -> Result<ConversionResult<Vec<Box<Heap<*mut JSObject>>>>, ()> {
+    Ok(match rooted_object_sequence_from_jsval(cx, value)? {
+        // The boxes keep their addresses, so the barriers of the `Heap`s stay valid.
+        ConversionResult::Success(mut objects) => {
+            ConversionResult::Success(std::mem::take(&mut *objects))
+        },
+        ConversionResult::Failure(error) => ConversionResult::Failure(error),
+    })
+}
+
+/// Read a `sequence<object>` into a vector that is rooted from before the first element is
+/// read.
+fn rooted_object_sequence_from_jsval(
+    cx: &mut JSContext,
+    value: HandleValue,
+) -> Result<ConversionResult<RootedTraceableBox<Vec<Box<Heap<*mut JSObject>>>>>, ()> {
     if !value.is_object() {
         return Ok(ConversionResult::Failure(c"Value is not an object".into()));
     }
@@ -578,8 +593,7 @@ pub fn heap_object_sequence_from_jsval(
     });
 
     match result {
-        // The boxes keep their addresses, so the barriers of the `Heap`s stay valid.
-        Ok(_) => Ok(ConversionResult::Success(std::mem::take(&mut *objects))),
+        Ok(_) => Ok(ConversionResult::Success(objects)),
         Err(ForOfIterationFailure::ValueIsNotIterable) => {
             Ok(ConversionResult::Failure(c"Value is not iterable".into()))
         },

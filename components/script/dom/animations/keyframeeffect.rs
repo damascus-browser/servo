@@ -613,7 +613,7 @@ fn process_a_property_indexed_keyframe(
                             computed_offset,
                             Keyframe {
                                 offset: None,
-                                easing_function: DOMString::from("linear"),
+                                easing_function: DOMString::from_static("linear"),
                                 composite: CompositeOperationOrAuto::Auto,
                                 declarations: Vec::new(),
                             },

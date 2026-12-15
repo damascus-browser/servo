@@ -554,11 +554,20 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.play_state.set(AnimationPlayState::Idle);
         self.held_progress_sample.set(None);
         self.update_progress_timeline_registration(cx, false);
-        if was_active &&
-            let Some(finished) = self.finished_promise.borrow_mut().take() &&
-            !finished.is_fulfilled()
-        {
-            finished.reject_error(cx, Error::Abort(None));
+        if was_active {
+            // Root the promise before it leaves the traced field: creating the error to
+            // reject it with can trigger a collection, and nothing else may refer to it.
+            let finished = self
+                .finished_promise
+                .borrow()
+                .as_ref()
+                .map(|finished| finished.root(cx));
+            *self.finished_promise.borrow_mut() = None;
+            if let Some(finished) = finished &&
+                !finished.is_fulfilled()
+            {
+                finished.reject_error(cx, Error::Abort(None));
+            }
         }
     }
 
