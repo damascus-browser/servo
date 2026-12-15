@@ -53,7 +53,6 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
-use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::bindings::transferable::Transferable;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageport::MessagePort;
@@ -259,10 +258,10 @@ pub(crate) struct AudioWorkletGlobalScope {
     current_time: Cell<f64>,
     /// <https://webaudio.github.io/web-audio-api/#node-name-to-processor-constructor-map>
     #[ignore_malloc_size_of = "mozjs"]
-    processor_constructors: DomRefCell<HashMapTracedValues<String, Box<Heap<JSVal>>>>,
+    processor_constructors: DomRefCell<HashMap<String, Box<Heap<JSVal>>>>,
     /// The processors that were constructed and did not throw so far.
     #[ignore_malloc_size_of = "mozjs"]
-    processors: DomRefCell<HashMapTracedValues<AudioWorkletProcessorId, Box<ConstructedProcessor>>>,
+    processors: DomRefCell<HashMap<AudioWorkletProcessorId, Box<ConstructedProcessor>>>,
     /// The port of the
     /// <https://webaudio.github.io/web-audio-api/#pending-processor-construction-data>
     pending_processor_port: MutNullableDom<MessagePort>,
