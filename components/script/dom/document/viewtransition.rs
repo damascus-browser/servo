@@ -228,6 +228,20 @@ pub(crate) struct DocumentViewTransitions {
     /// a transition is waiting for its old state to be captured in a display list, or
     /// there are images to delete. This is false for a document without view transitions.
     watching_rendering_updates: Cell<bool>,
+    /// The epoch of the latest display list made while a transition animates, until the
+    /// renderer has rendered it.
+    ///
+    /// An image item inside of an offscreen surface, which is what the pseudo-elements of a
+    /// transition are, shows what its WebRender snapshot was in the frame before: nothing
+    /// makes the renderer draw the snapshot before the surface which reads it. And the
+    /// renderer only makes a frame for a change. So the last display list of a series would
+    /// leave the images of the new state one frame behind the document, forever if nothing
+    /// else changes. Such a display list is sent once more when it has been rendered.
+    #[no_trace]
+    live_images_epoch: Cell<Option<Epoch>>,
+    /// Whether the display list being made is the one sent once more for
+    /// [`Self::live_images_epoch`], which is not itself sent again.
+    refreshing_live_images: Cell<bool>,
 }
 
 impl DocumentViewTransitions {
@@ -710,6 +724,7 @@ impl ViewTransition {
 
         // Step 8. Set transition’s phase to "animating".
         self.phase.set(Phase::Animating);
+        self.state().watching_rendering_updates.set(true);
 
         // The animations of the pseudo-elements only exist once their styles are computed,
         // and a transition without animations is finished. Compute them now, so that they
@@ -1406,6 +1421,15 @@ impl Document {
             }
         }
 
+        let animating = state
+            .active
+            .get()
+            .is_some_and(|transition| transition.phase.get() == Phase::Animating);
+        if animating && built_display_list && !state.refreshing_live_images.get() {
+            state.live_images_epoch.set(Some(epoch));
+            ask_for_epoch = true;
+        }
+
         // A display list made after a transition is cleared does not use its images.
         if built_display_list {
             for (deletion_epoch, _) in state.images_to_delete.borrow_mut().iter_mut() {
@@ -1432,7 +1456,7 @@ impl Document {
         });
         state
             .watching_rendering_updates
-            .set(waiting_for_capture || !state.images_to_delete.borrow().is_empty());
+            .set(waiting_for_capture || animating || !state.images_to_delete.borrow().is_empty());
 
         // No display list captures the old state of the transition, when layout is not
         // allowed to make one for instance. The transition cannot go on without it.
@@ -1471,6 +1495,26 @@ impl Document {
             window
                 .paint_api()
                 .update_images(window.webview_id().into(), image_updates.into());
+        }
+
+        // The renderer made the images of the new state of the active transition for the
+        // latest display list, and no newer display list is there to show them.
+        if state
+            .live_images_epoch
+            .get()
+            .is_some_and(|live_images_epoch| live_images_epoch <= epoch)
+        {
+            state.live_images_epoch.set(None);
+            let animating = state
+                .active
+                .get()
+                .is_some_and(|transition| transition.phase.get() == Phase::Animating);
+            if animating {
+                self.window().layout().set_needs_new_display_list();
+                state.refreshing_live_images.set(true);
+                self.update_the_rendering_outside_of_a_rendering_update(cx);
+                state.refreshing_live_images.set(false);
+            }
         }
 
         // The frame which captures the images of the old state of the active transition was
