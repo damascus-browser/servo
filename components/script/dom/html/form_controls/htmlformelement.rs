@@ -729,6 +729,7 @@ impl PlannedNavigateEventDetails {
         target: &Window,
         submitter: &Element,
         entry_list: Option<&[FormDatum]>,
+        submit_method_flag: SubmittedFrom,
     ) -> Self {
         if target.navigation_if_created().is_none() {
             return Self {
@@ -756,9 +757,12 @@ impl PlannedNavigateEventDetails {
             ))
         });
         Self {
-            // FIXME: This should be the user navigation involvement of the event whose
-            // activation behavior submitted the form.
-            user_involvement: if ScriptThread::is_user_interacting() {
+            // The `submit()` method is script's doing, whatever the user is up to.
+            // FIXME: Otherwise, this should be the user navigation involvement of the
+            // event whose activation behavior submitted the form.
+            user_involvement: if submit_method_flag == SubmittedFrom::NotFromForm &&
+                ScriptThread::is_user_interacting()
+            {
                 UserNavigationInvolvement::Activation
             } else {
                 UserNavigationInvolvement::None
@@ -1025,8 +1029,13 @@ impl HTMLFormElement {
                 load_data
                     .headers
                     .typed_insert(ContentType::from(mime::APPLICATION_WWW_FORM_URLENCODED));
-                let details =
-                    PlannedNavigateEventDetails::new(cx, target_window, submitter.element(), None);
+                let details = PlannedNavigateEventDetails::new(
+                    cx,
+                    target_window,
+                    submitter.element(),
+                    None,
+                    submit_method_flag,
+                );
                 self.mutate_action_url(
                     &mut form_data,
                     load_data,
@@ -1043,6 +1052,7 @@ impl HTMLFormElement {
                     target_window,
                     submitter.element(),
                     Some(&form_data),
+                    submit_method_flag,
                 );
                 self.submit_entity_body(
                     cx,
@@ -1061,8 +1071,13 @@ impl HTMLFormElement {
             ("data", FormMethod::Post) |
             ("ftp", _) |
             ("javascript", _) => {
-                let details =
-                    PlannedNavigateEventDetails::new(cx, target_window, submitter.element(), None);
+                let details = PlannedNavigateEventDetails::new(
+                    cx,
+                    target_window,
+                    submitter.element(),
+                    None,
+                    submit_method_flag,
+                );
                 self.plan_to_navigate(load_data, target_window, history_handling, details);
             },
             ("mailto", FormMethod::Post) => {
