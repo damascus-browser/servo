@@ -787,6 +787,52 @@ class JSToNativeConversionInfo:
         self.declType = declType
 
 
+# WebIDL files whose sequences and records of GC things are known to be harmless: the
+# dictionary of the iterator result is only ever converted to a JS value, never from one,
+# and the test interfaces are not exposed to content.
+UNROOTED_CONTAINER_EXEMPT_FILES = re.compile(r"^(IterableIterator|TestBinding[A-Za-z]*)\.webidl$")
+
+
+def holdsUnrootedGCThing(declType: str) -> bool:
+    """
+    Whether a native type refers to a GC thing without rooting it by itself: a bare
+    object pointer or value, a `Heap` that something else has to trace, or the
+    bare-pointer form of a typed array.
+    """
+    # What is inside of a RootedTraceableBox is rooted.
+    marker = "RootedTraceableBox<"
+    while marker in declType:
+        start = declType.index(marker)
+        end = start + len(marker)
+        depth = 1
+        while depth > 0 and end < len(declType):
+            depth += {"<": 1, ">": -1}.get(declType[end], 0)
+            end += 1
+        declType = declType[:start] + declType[end:]
+    return re.search(r"\*mut JSObject|JSVal|Heap<|typedarray::(?!Heap)", declType) is not None
+
+
+def rejectUnrootedContainer(type: IDLType, innerDeclType: str) -> None:
+    """
+    Converting a sequence or record from a JS value iterates it, which runs script, while
+    the elements that were already read sit in a plain vector or map. Elements that are not
+    rooted by themselves can then be moved or freed by a garbage collection. Only a
+    non-nullable `sequence<object>` has a conversion that keeps them rooted, so that every
+    other container of such elements is refused, rather than generating code that is
+    unsound.
+    """
+    if not holdsUnrootedGCThing(innerDeclType):
+        return
+    filename = os.path.basename(type.location.filename)
+    if UNROOTED_CONTAINER_EXEMPT_FILES.match(filename):
+        return
+    raise TypeError(
+        f"{type.location}: cannot convert '{type}' from a JS value: its elements ({innerDeclType}) "
+        "would not be rooted while the rest of it is read. Use a non-nullable sequence<object>, "
+        "or add a rooted conversion for this type to script_bindings/conversions.rs."
+    )
+
+
 def getJSToNativeConversionInfo(
     type: IDLType,
     descriptorProvider: DescriptorProvider,
@@ -944,6 +990,13 @@ def getJSToNativeConversionInfo(
             declType = CGWrapper(declType, pre="Option<", post=" >")
 
         templateBody = fromJSValTemplate(config, failOrPropagate, exceptionCode)
+        rootedByHelper = (
+            type.isSequence()
+            and not type.nullable()
+            and innerInfo.declType.define() in ("*mut JSObject", "Box<Heap<*mut JSObject>>")
+        )
+        if not rootedByHelper:
+            rejectUnrootedContainer(type, innerInfo.declType.define())
         if type.isSequence() and not type.nullable() and innerInfo.declType.define() == "*mut JSObject":
             # The generic conversion collects the objects into a plain vector while it
             # iterates the sequence, which runs script. This one keeps them rooted until
