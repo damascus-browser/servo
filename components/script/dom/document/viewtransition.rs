@@ -1147,6 +1147,23 @@ impl ViewTransition {
             .map(|element| (element.node.to_opaque(), &element.layout))
             .collect();
 
+        // The images of the new elements are made again in every frame, at the size that
+        // the elements have by then: what was true of their sizes when the new state was
+        // captured need not be true any more.
+        let sizes = self
+            .named_elements
+            .borrow()
+            .iter()
+            .filter_map(|captured_element| {
+                let new_node = captured_element.new_element.as_ref()?.upcast::<Node>();
+                let element = elements_by_node.get(&new_node.to_opaque())?;
+                Some((element.width, element.height))
+            })
+            .collect::<Vec<_>>();
+        if self.exceeds_image_budget(sizes.into_iter(), elements.snapshot_containing_block_size) {
+            return Err(());
+        }
+
         let mut captures = ViewTransitionCaptures::default();
         let mut css = String::new();
 
@@ -1341,7 +1358,9 @@ impl ViewTransition {
             self.skip(
                 cx,
                 SkipReason::Error(Error::InvalidState(Some(
-                    "An element of the view transition is no longer rendered".into(),
+                    "An element of the view transition is no longer rendered, or the \
+                     images of the view transition would need too much memory"
+                        .into(),
                 ))),
             );
         }
