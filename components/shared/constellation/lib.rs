@@ -230,6 +230,10 @@ pub struct NavigationApiTraversalTarget {
     pub key: String,
 }
 
+/// The largest navigation API state, in bytes of its serialization, that a session history
+/// entry can be given.
+pub const MAX_NAVIGATION_API_STATE_SIZE: usize = 4 * 1024 * 1024;
+
 /// The navigation API's view of one session history entry.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct NavigationApiEntry {
@@ -242,26 +246,67 @@ pub struct NavigationApiEntry {
     /// The pipeline of the document of this entry. Two entries are for the same document
     /// when their pipelines are equal.
     pub pipeline_id: PipelineId,
+    /// The origin of the document of this entry:
+    /// <https://html.spec.whatwg.org/multipage/#document-state-origin>. Whether a document
+    /// may know about an entry is decided by comparing origins, and nothing else.
+    pub origin: ImmutableOrigin,
+    /// Whether the URL of this entry is hidden from the other documents of its origin,
+    /// because the document was requested with a referrer policy of "no-referrer" or
+    /// "origin": <https://html.spec.whatwg.org/multipage/#dom-navigationhistoryentry-url>.
+    pub url_hidden_from_other_documents: bool,
     /// <https://html.spec.whatwg.org/multipage/#she-navigation-api-state>, structured
     /// serialized. `None` is the serialization of `undefined`.
+    ///
+    /// The list of entries that a document is given leaves this empty: a document asks for
+    /// the state of an entry when script wants to see it.
     pub state: Option<Vec<u8>>,
 }
 
 impl NavigationApiEntry {
     /// A new entry with a fresh key and ID and no state.
-    pub fn new(url: ServoUrl, pipeline_id: PipelineId) -> Self {
+    pub fn new(url: ServoUrl, pipeline_id: PipelineId, origin: ImmutableOrigin) -> Self {
         Self {
             key: uuid::Uuid::new_v4().to_string(),
             id: uuid::Uuid::new_v4().to_string(),
             url,
             pipeline_id,
+            origin,
+            url_hidden_from_other_documents: false,
             state: None,
+        }
+    }
+
+    /// A new entry for a same-document navigation away from this one, with a fresh key and
+    /// ID and no state.
+    pub fn new_for_same_document(&self, url: ServoUrl) -> Self {
+        Self {
+            url_hidden_from_other_documents: self.url_hidden_from_other_documents,
+            ..Self::new(url, self.pipeline_id, self.origin.clone())
         }
     }
 
     /// Give this entry a new ID, as happens when it is replaced.
     pub fn renew_id(&mut self) {
         self.id = uuid::Uuid::new_v4().to_string();
+    }
+
+    /// Give this entry a new key, as happens when it is replaced by an entry of another
+    /// origin.
+    pub fn renew_key(&mut self) {
+        self.key = uuid::Uuid::new_v4().to_string();
+    }
+
+    /// This entry as it is listed for a document: without its state.
+    pub fn without_state(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            id: self.id.clone(),
+            url: self.url.clone(),
+            pipeline_id: self.pipeline_id,
+            origin: self.origin.clone(),
+            url_hidden_from_other_documents: self.url_hidden_from_other_documents,
+            state: None,
+        }
     }
 }
 

@@ -461,10 +461,15 @@ fn navigate_to_fragment(
     // Step 10. Let scriptHistoryLength be history's length.
     // Step 11. If historyHandling is "push", then:
     // Step 13. Set navigable's active session history entry to historyEntry.
+    let replaced_entry = history_handling == NavigationHistoryBehavior::Replace;
     window.send_to_constellation(ScriptToConstellationMessage::NavigatedToFragment(
         url.clone(),
         history_handling,
     ));
+    // The classic history API state is never carried over to the new entry.
+    window
+        .History(cx)
+        .clear_state_for_fragment_navigation(replaced_entry);
     // Step 12. Set navigable's active document's URL to url.
     let old_url = doc.url();
     doc.set_url(url.clone());

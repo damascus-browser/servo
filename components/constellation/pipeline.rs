@@ -7,6 +7,7 @@ use std::rc::Rc;
 use embedder_traits::{AnimationState, FocusSequenceNumber};
 use layout_api::ScriptThreadFactory;
 use log::{debug, error, warn};
+use net_traits::ReferrerPolicy;
 use paint_api::{CompositionPipeline, PaintMessage, PaintProxy};
 use rustc_hash::FxHashSet;
 use script_traits::{
@@ -14,8 +15,8 @@ use script_traits::{
 };
 use servo_base::generic_channel::SendError;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
-use servo_constellation_traits::{LoadData, ServiceWorkerManagerFactory};
-use servo_url::ServoUrl;
+use servo_constellation_traits::{LoadData, NavigationApiEntry, ServiceWorkerManagerFactory};
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::Constellation;
 use crate::event_loop::EventLoop;
@@ -74,6 +75,10 @@ pub struct Pipeline {
     /// it does when script first uses `window.navigation`. Only such documents are told about
     /// traversals before they happen, so that they can fire `navigate` events.
     pub uses_navigation_api: bool,
+
+    /// The origin of the document of this pipeline, once script has reported it, which it
+    /// does before the document is activated.
+    pub document_origin: Option<ImmutableOrigin>,
 
     /// Has this pipeline reported the end of its load? (No matter aborted or not)
     pub load_finished: bool,
@@ -146,6 +151,7 @@ impl Pipeline {
             history_state_id: None,
             completely_loaded: false,
             uses_navigation_api: false,
+            document_origin: None,
             load_finished: false,
             title: String::new(),
             focus_sequence: FocusSequenceNumber::default(),
@@ -198,6 +204,29 @@ impl Pipeline {
     }
 
     /// Add a new child browsing context.
+    /// The origin of the document of this pipeline as far as the navigation API is
+    /// concerned. Before script reports it, it is the origin of the URL, which is a new
+    /// opaque origin for a document that inherits its origin.
+    pub fn navigation_api_origin(&self) -> ImmutableOrigin {
+        self.document_origin
+            .clone()
+            .unwrap_or_else(|| self.url.origin())
+    }
+
+    /// A new navigation API session history entry for the document of this pipeline.
+    pub fn new_navigation_api_entry(&self) -> NavigationApiEntry {
+        let mut entry =
+            NavigationApiEntry::new(self.url.clone(), self.id, self.navigation_api_origin());
+        // <https://html.spec.whatwg.org/multipage/#dom-navigationhistoryentry-url>
+        // The referrer policy of the load data is the one that the navigation asked for,
+        // or else that of the document that started it.
+        entry.url_hidden_from_other_documents = matches!(
+            self.load_data.referrer_policy,
+            ReferrerPolicy::NoReferrer | ReferrerPolicy::Origin
+        );
+        entry
+    }
+
     pub fn add_child(&mut self, browsing_context_id: BrowsingContextId) {
         self.children.push(browsing_context_id);
     }

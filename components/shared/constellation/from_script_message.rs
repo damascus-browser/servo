@@ -839,6 +839,9 @@ pub enum ScriptToConstellationMessage {
     /// this pipeline. The reply is `None` when this pipeline is not the active document of
     /// its browsing context.
     GetNavigationApiEntries(GenericSender<Option<NavigationApiEntries>>),
+    /// Gets the navigation API state of the session history entry with the given key, among
+    /// those that the navigation API exposes to the document of this pipeline.
+    GetNavigationApiEntryState(String, GenericSender<Option<Vec<u8>>>),
     /// Set the navigation API state of the current session history entry of this pipeline.
     SetNavigationApiState(Option<Vec<u8>>),
     /// The outcome of the cancelable `navigate` event of a traversal that the constellation
@@ -858,6 +861,10 @@ pub enum ScriptToConstellationMessage {
     ActivateDocument,
     /// Update the pipeline Url, which can change after redirections.
     SetFinalUrl(ServoUrl),
+    /// Tell the constellation the origin of the document of this pipeline, which decides
+    /// what the navigation API shows of the session history. This is sent before the
+    /// document is activated.
+    SetDocumentOrigin(ImmutableOrigin),
     /// A log entry, with the top-level browsing context id and thread name
     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
     /// Discard the document.

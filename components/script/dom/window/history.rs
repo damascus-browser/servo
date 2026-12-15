@@ -196,6 +196,19 @@ impl History {
         }
     }
 
+    /// A fragment navigation made a new session history entry for the document, which has
+    /// no classic history API state:
+    /// <https://html.spec.whatwg.org/multipage/#navigate-fragid>
+    pub(crate) fn clear_state_for_fragment_navigation(&self, replaced_entry: bool) {
+        let old_state_id = self.state_id.take();
+        // The state of an entry that was replaced has no use anymore. That of an entry
+        // that was left is wanted again when it is traversed to.
+        if replaced_entry && let Some(old_state_id) = old_state_id {
+            self.remove_states(vec![old_state_id]);
+        }
+        self.state.set(NullValue());
+    }
+
     pub(crate) fn remove_states(&self, states: Vec<HistoryStateId>) {
         let _ = self
             .window

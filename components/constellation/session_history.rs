@@ -9,7 +9,9 @@ use embedder_traits::ViewportDetails;
 use log::debug;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId};
-use servo_constellation_traits::{LoadData, NavigationApiEntries, NavigationApiEntry};
+use servo_constellation_traits::{
+    LoadData, MAX_NAVIGATION_API_STATE_SIZE, NavigationApiEntries, NavigationApiEntry,
+};
 use servo_url::ServoUrl;
 
 use crate::browsingcontext::NewBrowsingContextInfo;
@@ -43,11 +45,22 @@ pub struct JointSessionHistory {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct NavigationEntryHandle(u64);
 
+/// The most session history entries that the navigation API shows to a document: those
+/// nearest to the current one. Without a bound, a document that keeps adding entries would
+/// make every one of its navigations slower than the last.
+pub const MAX_NAVIGATION_API_ENTRIES: usize = 256;
+
+/// The most bytes of navigation API state that are kept for the session history entries of
+/// one browsing context. Past that, the entries farthest from the current one lose theirs.
+pub const MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT: usize = 32 * 1024 * 1024;
+
 /// A session history entry of a browsing context as seen by the navigation API, together
 /// with how far the joint session history has to be traversed to reach it.
-pub struct ReachableNavigationEntry {
+pub struct ReachableNavigationEntry<'a> {
+    /// The handle of the entry.
+    pub handle: NavigationEntryHandle,
     /// The entry.
-    pub entry: NavigationApiEntry,
+    pub entry: &'a NavigationApiEntry,
     /// The number of joint session history steps from the current position to the nearest
     /// step at which this entry is the current one of its browsing context: negative in the
     /// past, positive in the future.
@@ -83,18 +96,17 @@ impl JointSessionHistory {
             .copied()
     }
 
-    /// The current session history entry of the given browsing context. One is created if
-    /// the browsing context does not have one yet.
+    /// The current session history entry of the given browsing context. The given one is
+    /// recorded if the browsing context does not have one yet.
     pub fn ensure_current_navigation_entry(
         &mut self,
         browsing_context_id: BrowsingContextId,
-        pipeline_id: PipelineId,
-        url: &ServoUrl,
+        new_entry: impl FnOnce() -> NavigationApiEntry,
     ) -> NavigationEntryHandle {
         if let Some(handle) = self.current_navigation_entry_handle(browsing_context_id) {
             return handle;
         }
-        let handle = self.add_navigation_entry(NavigationApiEntry::new(url.clone(), pipeline_id));
+        let handle = self.add_navigation_entry(new_entry());
         self.current_navigation_entries
             .insert(browsing_context_id, handle);
         handle
@@ -157,13 +169,14 @@ impl JointSessionHistory {
     pub fn navigation_entries_of_browsing_context(
         &self,
         browsing_context_id: BrowsingContextId,
-    ) -> Option<(Vec<ReachableNavigationEntry>, usize)> {
+    ) -> Option<(Vec<ReachableNavigationEntry<'_>>, usize)> {
         let current = self.current_navigation_entry_handle(browsing_context_id)?;
         let reachable = |handle: NavigationEntryHandle, joint_delta: isize| {
             self.navigation_entries
                 .get(&handle)
                 .map(|entry| ReachableNavigationEntry {
-                    entry: entry.clone(),
+                    handle,
+                    entry,
                     joint_delta,
                 })
         };
@@ -188,37 +201,82 @@ impl JointSessionHistory {
     }
 
     /// The session history entries of the given browsing context that are exposed to its
-    /// active document: those contiguous with the current entry and of its origin.
+    /// active document: those contiguous with the current entry and of its origin, and no
+    /// more than [`MAX_NAVIGATION_API_ENTRIES`] of them.
     ///
     /// <https://html.spec.whatwg.org/multipage/#getting-session-history-entries-for-the-navigation-api>
     pub fn navigation_api_entries(
         &self,
         browsing_context_id: BrowsingContextId,
-    ) -> Option<(Vec<ReachableNavigationEntry>, usize)> {
-        let (mut entries, current_index) =
-            self.navigation_entries_of_browsing_context(browsing_context_id)?;
-        let current = entries[current_index].entry.clone();
-        let current_origin = current.url.origin();
-        // The origin of a document is not known here. Entries of the current document
-        // always share its origin; others are compared by the origin of their URL, which
-        // leaves out documents that inherited their origin (`about:blank`, `blob:`...).
-        let same_origin = |entry: &NavigationApiEntry| {
-            entry.pipeline_id == current.pipeline_id || entry.url.origin() == current_origin
+    ) -> Option<(Vec<ReachableNavigationEntry<'_>>, usize)> {
+        let current_handle = self.current_navigation_entry_handle(browsing_context_id)?;
+        let current = self.navigation_entries.get(&current_handle)?;
+        // Walk away from the current entry on both sides, for as long as the entries have
+        // its origin. Origins are the only thing compared here: that two entries have, or
+        // had, the same pipeline says nothing about who may see them.
+        let limit = MAX_NAVIGATION_API_ENTRIES - 1;
+        let contiguous = |handles: &mut dyn Iterator<Item = (NavigationEntryHandle, isize)>| {
+            let mut entries = Vec::new();
+            for (handle, joint_delta) in handles {
+                let Some(entry) = self.navigation_entries.get(&handle) else {
+                    break;
+                };
+                if entry.origin != current.origin {
+                    break;
+                }
+                entries.push(ReachableNavigationEntry {
+                    handle,
+                    entry,
+                    joint_delta,
+                });
+                if entries.len() == limit {
+                    break;
+                }
+            }
+            entries
         };
-        let first = entries[..current_index]
-            .iter()
-            .rposition(|reachable| !same_origin(&reachable.entry))
-            .map_or(0, |index| index + 1);
-        let end = entries[current_index + 1..]
-            .iter()
-            .position(|reachable| !same_origin(&reachable.entry))
-            .map_or(entries.len(), |index| current_index + 1 + index);
-        entries.truncate(end);
-        entries.drain(..first);
-        Some((entries, current_index - first))
+        // The most recent past diff is at the back of `past`, and the nearest future diff
+        // at the back of `future`.
+        let mut before = contiguous(
+            &mut self
+                .past
+                .iter()
+                .rev()
+                .enumerate()
+                .filter(|(_, diff)| diff.browsing_context_id() == browsing_context_id)
+                .map(|(steps, diff)| (diff.old_entry(), -(steps as isize + 1))),
+        );
+        let mut after = contiguous(
+            &mut self
+                .future
+                .iter()
+                .rev()
+                .enumerate()
+                .filter(|(_, diff)| diff.browsing_context_id() == browsing_context_id)
+                .map(|(steps, diff)| (diff.new_entry(), steps as isize + 1)),
+        );
+
+        // Keep the entries nearest to the current one, on both sides if there are too many.
+        let keep_after = after.len().min(MAX_NAVIGATION_API_ENTRIES / 2);
+        let keep_before = before.len().min(limit - keep_after);
+        let keep_after = after.len().min(limit - keep_before);
+        before.truncate(keep_before);
+        after.truncate(keep_after);
+
+        let mut entries = before;
+        entries.reverse();
+        let current_index = entries.len();
+        entries.push(ReachableNavigationEntry {
+            handle: current_handle,
+            entry: current,
+            joint_delta: 0,
+        });
+        entries.append(&mut after);
+        Some((entries, current_index))
     }
 
-    /// The reply to a document asking for its navigation API entries.
+    /// The reply to a document asking for its navigation API entries. The entries are
+    /// listed without their state, which a document asks for when script wants it.
     pub fn navigation_api_entries_for_script(
         &self,
         browsing_context_id: BrowsingContextId,
@@ -227,10 +285,56 @@ impl JointSessionHistory {
         Some(NavigationApiEntries {
             entries: entries
                 .into_iter()
-                .map(|reachable| reachable.entry)
+                .map(|reachable| reachable.entry.without_state())
                 .collect(),
             current_index,
         })
+    }
+
+    /// Set the navigation API state of the current session history entry of the given
+    /// browsing context. A state that is too large is not kept.
+    pub fn set_current_navigation_api_state(
+        &mut self,
+        browsing_context_id: BrowsingContextId,
+        state: Option<Vec<u8>>,
+    ) {
+        let Some(entry) = self.current_navigation_entry_mut(browsing_context_id) else {
+            return;
+        };
+        entry.state = state.filter(|state| state.len() <= MAX_NAVIGATION_API_STATE_SIZE);
+        self.limit_navigation_api_state(browsing_context_id);
+    }
+
+    /// Keep the navigation API state of the session history entries of the given browsing
+    /// context within [`MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT`], by dropping
+    /// the state of the entries that are farthest from the current one.
+    pub fn limit_navigation_api_state(&mut self, browsing_context_id: BrowsingContextId) {
+        let Some((entries, _)) = self.navigation_entries_of_browsing_context(browsing_context_id)
+        else {
+            return;
+        };
+        let mut with_state: Vec<(NavigationEntryHandle, usize, usize)> = entries
+            .iter()
+            .filter_map(|reachable| {
+                let size = reachable.entry.state.as_ref()?.len();
+                Some((reachable.handle, reachable.joint_delta.unsigned_abs(), size))
+            })
+            .collect();
+        let mut total: usize = with_state.iter().map(|&(_, _, size)| size).sum();
+        if total <= MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT {
+            return;
+        }
+        // Nearest first, so that the farthest are popped first.
+        with_state.sort_by_key(|&(_, distance, _)| distance);
+        while total > MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT {
+            let Some((handle, _, size)) = with_state.pop() else {
+                break;
+            };
+            if let Some(entry) = self.navigation_entries.get_mut(&handle) {
+                entry.state = None;
+            }
+            total -= size;
+        }
     }
 
     pub fn history_length(&self) -> usize {
@@ -255,17 +359,139 @@ impl JointSessionHistory {
         for diff in self.past.iter_mut().chain(self.future.iter_mut()) {
             diff.replace_reloader(&old_reloader, &new_reloader);
         }
-        // The session history entries of the old pipeline now belong to the document of the
-        // new one.
-        let old_pipeline_id = old_reloader.pipeline_id();
-        let new_pipeline_id = new_reloader.pipeline_id();
-        if old_pipeline_id != new_pipeline_id {
-            for entry in self.navigation_entries.values_mut() {
-                if entry.pipeline_id == old_pipeline_id {
-                    entry.pipeline_id = new_pipeline_id;
-                }
+    }
+
+    /// The session history entries of the document of the old pipeline now have the
+    /// document of the new one, which was loaded again for them and has the same origin.
+    pub fn repoint_navigation_entries(
+        &mut self,
+        old_pipeline_id: PipelineId,
+        new_pipeline_id: PipelineId,
+    ) {
+        for entry in self.navigation_entries.values_mut() {
+            if entry.pipeline_id == old_pipeline_id {
+                entry.pipeline_id = new_pipeline_id;
             }
         }
+    }
+
+    /// The document of the current session history entry of the given browsing context was
+    /// replaced by the document of `new_pipeline_id`, which does not take over the other
+    /// session history entries of the old document: it replaced only one of them, or it
+    /// has another origin. Those entries keep the old document, which is to be loaded again
+    /// if they are traversed to, as `dead_reloader` says.
+    ///
+    /// Without this, traversing to them would be taken for a same-document navigation of
+    /// the new document, which would be given the URLs of the old one.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#finalize-a-cross-document-navigation>
+    pub fn detach_replaced_document(
+        &mut self,
+        browsing_context_id: BrowsingContextId,
+        old_reloader: &NeedsToReload,
+        dead_reloader: &NeedsToReload,
+        new_pipeline_id: PipelineId,
+    ) {
+        let new_reloader = NeedsToReload::No(new_pipeline_id);
+        let dead_reloader_for = |url: &ServoUrl| match dead_reloader {
+            NeedsToReload::Yes(pipeline_id, load_data) => {
+                let mut load_data = load_data.clone();
+                load_data.url = url.clone();
+                NeedsToReload::Yes(*pipeline_id, load_data)
+            },
+            NeedsToReload::No(pipeline_id) => NeedsToReload::No(*pipeline_id),
+        };
+
+        // The diff that leads to the current entry from the past. The most recent past diff
+        // is at the back of `past`.
+        if let Some(diff) = self
+            .past
+            .iter_mut()
+            .rev()
+            .find(|diff| diff.browsing_context_id() == browsing_context_id)
+        {
+            match diff {
+                SessionHistoryDiff::BrowsingContext {
+                    new_reloader: reloader,
+                    ..
+                } => {
+                    if *reloader == *old_reloader {
+                        *reloader = new_reloader.clone();
+                    }
+                },
+                SessionHistoryDiff::Pipeline {
+                    pipeline_reloader,
+                    old_url,
+                    old_entry,
+                    new_entry,
+                    ..
+                } |
+                SessionHistoryDiff::Hash {
+                    pipeline_reloader,
+                    old_url,
+                    old_entry,
+                    new_entry,
+                    ..
+                } => {
+                    if *pipeline_reloader == *old_reloader {
+                        *diff = SessionHistoryDiff::BrowsingContext {
+                            browsing_context_id,
+                            old_reloader: dead_reloader_for(old_url),
+                            new_reloader: new_reloader.clone(),
+                            old_entry: *old_entry,
+                            new_entry: *new_entry,
+                        };
+                    }
+                },
+            }
+        }
+
+        // The diff that leads away from the current entry to the future. The nearest future
+        // diff is at the back of `future`.
+        if let Some(diff) = self
+            .future
+            .iter_mut()
+            .rev()
+            .find(|diff| diff.browsing_context_id() == browsing_context_id)
+        {
+            match diff {
+                SessionHistoryDiff::BrowsingContext {
+                    old_reloader: reloader,
+                    ..
+                } => {
+                    if *reloader == *old_reloader {
+                        *reloader = new_reloader.clone();
+                    }
+                },
+                SessionHistoryDiff::Pipeline {
+                    pipeline_reloader,
+                    new_url,
+                    old_entry,
+                    new_entry,
+                    ..
+                } |
+                SessionHistoryDiff::Hash {
+                    pipeline_reloader,
+                    new_url,
+                    old_entry,
+                    new_entry,
+                    ..
+                } => {
+                    if *pipeline_reloader == *old_reloader {
+                        *diff = SessionHistoryDiff::BrowsingContext {
+                            browsing_context_id,
+                            old_reloader: new_reloader.clone(),
+                            new_reloader: dead_reloader_for(new_url),
+                            old_entry: *old_entry,
+                            new_entry: *new_entry,
+                        };
+                    }
+                },
+            }
+        }
+
+        // Every other diff keeps the old document, which is gone.
+        self.replace_reloader(old_reloader.clone(), dead_reloader.clone());
     }
 
     /// Record that the current session history entry of the given browsing context was
@@ -315,7 +541,16 @@ impl JointSessionHistory {
                 }
                 *old_url = url;
             },
-            Some(SessionHistoryDiff::Hash { old_url, .. }) => *old_url = url,
+            Some(SessionHistoryDiff::Hash {
+                old_history_state_id,
+                old_url,
+                ..
+            }) => {
+                if history_state_id.is_some() {
+                    *old_history_state_id = history_state_id;
+                }
+                *old_url = url;
+            },
             Some(SessionHistoryDiff::BrowsingContext { .. }) | None => {},
         }
     }
@@ -474,6 +709,9 @@ pub enum SessionHistoryDiff {
         /// The browsing context of the pipeline.
         browsing_context_id: BrowsingContextId,
         pipeline_reloader: NeedsToReload,
+        /// The history state of the entry before this diff. The entry after it, which a
+        /// fragment navigation made, has none.
+        old_history_state_id: Option<HistoryStateId>,
         old_url: ServoUrl,
         new_url: ServoUrl,
         /// The session history entry before this diff.

@@ -3921,6 +3921,15 @@ impl ScriptThread {
             );
         }
 
+        // The constellation has to know the origin of the document by the time that the
+        // document becomes the active one: the origin decides what the navigation API shows
+        // of the session history.
+        let _ = self.senders.pipeline_to_constellation_sender.send((
+            webview_id,
+            incomplete.pipeline_id,
+            ScriptToConstellationMessage::SetDocumentOrigin(document.origin().immutable().clone()),
+        ));
+
         self.senders
             .pipeline_to_constellation_sender
             .send((

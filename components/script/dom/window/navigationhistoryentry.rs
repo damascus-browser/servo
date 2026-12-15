@@ -8,9 +8,13 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsval::UndefinedValue;
 use js::rust::{HandleValue, MutableHandleValue};
+use profile_traits::generic_channel;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object;
-use servo_constellation_traits::{NavigationApiEntry, StructuredSerializedData};
+use servo_constellation_traits::{
+    MAX_NAVIGATION_API_STATE_SIZE, NavigationApiEntry, ScriptToConstellationMessage,
+    StructuredSerializedData,
+};
 
 use crate::dom::bindings::codegen::Bindings::NavigationHistoryEntryBinding::NavigationHistoryEntryMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -31,8 +35,14 @@ pub(crate) struct NavigationHistoryEntry {
     /// about the [session history entry] of this object.
     ///
     /// [session history entry]: https://html.spec.whatwg.org/multipage/#nhe-she
+    ///
+    /// This does not include the navigation API state of the entry.
     #[no_trace]
     session_history_entry: DomRefCell<NavigationApiEntry>,
+    /// <https://html.spec.whatwg.org/multipage/#she-navigation-api-state>, once this
+    /// document has set it or asked the constellation for it. The inner `Option` is the
+    /// serialization of `undefined` when it is `None`.
+    state: DomRefCell<Option<Option<Vec<u8>>>>,
     /// The index of this object in the entry list of its `Navigation`, if it is in it.
     index: Cell<Option<usize>>,
 }
@@ -48,6 +58,7 @@ impl NavigationHistoryEntry {
             Box::new(NavigationHistoryEntry {
                 eventtarget: EventTarget::new_inherited(),
                 session_history_entry: DomRefCell::new(session_history_entry),
+                state: DomRefCell::new(None),
                 index: Cell::new(None),
             }),
             window,
@@ -65,12 +76,38 @@ impl NavigationHistoryEntry {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#she-navigation-api-state>
+    ///
+    /// The constellation is asked for the state the first time that it is wanted.
     pub(crate) fn session_history_entry_state(&self) -> Option<Vec<u8>> {
-        self.session_history_entry.borrow().state.clone()
+        if let Some(state) = self.state.borrow().as_ref() {
+            return state.clone();
+        }
+        let state = self.fetch_session_history_entry_state();
+        *self.state.borrow_mut() = Some(state.clone());
+        state
+    }
+
+    fn fetch_session_history_entry_state(&self) -> Option<Vec<u8>> {
+        let global = self.global();
+        let (sender, receiver) = generic_channel::channel(global.time_profiler_chan().clone())?;
+        global
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::GetNavigationApiEntryState(
+                self.session_history_entry_key(),
+                sender,
+            ))
+            .ok()?;
+        receiver.recv().ok()?
     }
 
     pub(crate) fn set_session_history_entry_state(&self, state: Option<Vec<u8>>) {
-        self.session_history_entry.borrow_mut().state = state;
+        *self.state.borrow_mut() = Some(state);
+    }
+
+    /// Another document may have changed the state of the session history entry while
+    /// the document of this object was not the active one.
+    pub(crate) fn forget_session_history_entry_state(&self) {
+        *self.state.borrow_mut() = None;
     }
 
     /// Record what the constellation knows about the session history entry of this object.
@@ -115,9 +152,15 @@ pub(crate) fn serialize_navigation_api_state(
         return Ok(None);
     }
     let data = structuredclone::write(cx, value, None)?;
-    postcard::to_allocvec(&data)
-        .map(Some)
-        .map_err(|_| Error::DataClone(Some("Navigation API state cannot be stored".into())))
+    let serialized = postcard::to_allocvec(&data)
+        .map_err(|_| Error::DataClone(Some("Navigation API state cannot be stored".into())))?;
+    // The session history does not keep a state of any size.
+    if serialized.len() > MAX_NAVIGATION_API_STATE_SIZE {
+        return Err(Error::DataClone(Some(
+            "Navigation API state is too large".into(),
+        )));
+    }
+    Ok(Some(serialized))
 }
 
 impl NavigationHistoryEntryMethods<crate::DomTypeHolder> for NavigationHistoryEntry {
@@ -127,13 +170,16 @@ impl NavigationHistoryEntryMethods<crate::DomTypeHolder> for NavigationHistoryEn
         if !self.document_is_fully_active() {
             return Some(USVString(String::new()));
         }
-        // FIXME: Step 4. Return null if she's document does not equal document, and she's
-        // document state's request referrer policy is "no-referrer" or "origin". The
-        // referrer policy of the other documents of the session history is not known here.
+        let session_history_entry = self.session_history_entry.borrow();
+        // Step 4. If she's document does not equal document, and she's document state's
+        // request referrer policy is "no-referrer" or "origin", then return null.
+        if session_history_entry.pipeline_id != self.global().pipeline_id() &&
+            session_history_entry.url_hidden_from_other_documents
+        {
+            return None;
+        }
         // Step 5. Return she's URL, serialized.
-        Some(USVString(
-            self.session_history_entry.borrow().url.as_str().to_owned(),
-        ))
+        Some(USVString(session_history_entry.url.as_str().to_owned()))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigationhistoryentry-key>

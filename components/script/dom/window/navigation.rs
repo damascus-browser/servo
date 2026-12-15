@@ -10,6 +10,7 @@
 //! time its document navigates or is told that the entries changed.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
@@ -224,20 +225,22 @@ impl Navigation {
         };
         self.entries_initialized.set(true);
 
-        let mut old_entries: Vec<DomRoot<NavigationHistoryEntry>> = self
+        let old_entries: Vec<DomRoot<NavigationHistoryEntry>> = self
             .entry_list
             .borrow()
             .iter()
             .map(|entry| entry.as_rooted())
             .collect();
+        let mut old_entry_indices: HashMap<String, usize> = old_entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.session_history_entry_id(), index))
+            .collect();
         let mut new_entries = Vec::with_capacity(session_history.entries.len());
         for (index, session_history_entry) in session_history.entries.into_iter().enumerate() {
-            let entry = match old_entries
-                .iter()
-                .position(|entry| entry.session_history_entry_id() == session_history_entry.id)
-            {
-                Some(position) => {
-                    let entry = old_entries.remove(position);
+            let entry = match old_entry_indices.remove(&session_history_entry.id) {
+                Some(old_index) => {
+                    let entry = old_entries[old_index].clone();
                     entry.update_session_history_entry(session_history_entry);
                     entry
                 },
@@ -246,7 +249,17 @@ impl Navigation {
             entry.set_index(Some(index));
             new_entries.push(entry);
         }
-        for disposed_entry in &old_entries {
+        // The entries that are left, in the order of the old list.
+        let mut disposed_entries: Vec<(usize, DomRoot<NavigationHistoryEntry>)> = old_entry_indices
+            .into_values()
+            .map(|old_index| (old_index, old_entries[old_index].clone()))
+            .collect();
+        disposed_entries.sort_by_key(|&(old_index, _)| old_index);
+        let disposed_entries: Vec<DomRoot<NavigationHistoryEntry>> = disposed_entries
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect();
+        for disposed_entry in &disposed_entries {
             disposed_entry.set_index(None);
         }
         *self.entry_list.borrow_mut() = new_entries
@@ -255,7 +268,7 @@ impl Navigation {
             .collect();
         self.current_entry_index
             .set(Some(session_history.current_index));
-        old_entries
+        disposed_entries
     }
 
     fn ensure_entries_initialized(&self, cx: &mut JSContext) {
@@ -268,6 +281,11 @@ impl Navigation {
     pub(crate) fn update_entries_for_reactivation(&self, cx: &mut JSContext) {
         // Steps 1-7.
         let disposed_entries = self.update_entry_list(cx);
+        // Other documents were active in the meantime, and may have changed the state of
+        // the entries.
+        for entry in self.entry_list.borrow().iter() {
+            entry.forget_session_history_entry_state();
+        }
         self.queue_dispose_events(disposed_entries);
     }
 
