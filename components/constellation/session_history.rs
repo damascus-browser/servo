@@ -410,14 +410,18 @@ impl JointSessionHistory {
         new_pipeline_id: PipelineId,
     ) {
         let new_reloader = NeedsToReload::No(new_pipeline_id);
-        let dead_reloader_for = |url: &ServoUrl| match dead_reloader {
-            NeedsToReload::Yes(pipeline_id, load_data) => {
-                let mut load_data = load_data.clone();
-                load_data.url = url.clone();
-                NeedsToReload::Yes(*pipeline_id, load_data)
-            },
-            NeedsToReload::No(pipeline_id) => NeedsToReload::No(*pipeline_id),
-        };
+        // The old document is loaded again at the URL of the entry that is traversed to,
+        // and with the classic history API state of that entry.
+        let dead_reloader_for =
+            |url: &ServoUrl, history_state_id: Option<HistoryStateId>| match dead_reloader {
+                NeedsToReload::Yes(pipeline_id, load_data) => {
+                    let mut load_data = load_data.clone();
+                    load_data.url = url.clone();
+                    load_data.history_state_id = history_state_id;
+                    NeedsToReload::Yes(*pipeline_id, load_data)
+                },
+                NeedsToReload::No(pipeline_id) => NeedsToReload::No(*pipeline_id),
+            };
 
         // The diff that leads to the current entry from the past. The most recent past diff
         // is at the back of `past`.
@@ -439,6 +443,7 @@ impl JointSessionHistory {
                 SessionHistoryDiff::Pipeline {
                     pipeline_reloader,
                     old_url,
+                    old_history_state_id,
                     old_entry,
                     new_entry,
                     ..
@@ -446,6 +451,7 @@ impl JointSessionHistory {
                 SessionHistoryDiff::Hash {
                     pipeline_reloader,
                     old_url,
+                    old_history_state_id,
                     old_entry,
                     new_entry,
                     ..
@@ -453,7 +459,7 @@ impl JointSessionHistory {
                     if *pipeline_reloader == *old_reloader {
                         *diff = SessionHistoryDiff::BrowsingContext {
                             browsing_context_id,
-                            old_reloader: dead_reloader_for(old_url),
+                            old_reloader: dead_reloader_for(old_url, *old_history_state_id),
                             new_reloader: new_reloader.clone(),
                             old_entry: *old_entry,
                             new_entry: *new_entry,
@@ -483,13 +489,7 @@ impl JointSessionHistory {
                 SessionHistoryDiff::Pipeline {
                     pipeline_reloader,
                     new_url,
-                    old_entry,
-                    new_entry,
-                    ..
-                } |
-                SessionHistoryDiff::Hash {
-                    pipeline_reloader,
-                    new_url,
+                    new_history_state_id,
                     old_entry,
                     new_entry,
                     ..
@@ -498,7 +498,25 @@ impl JointSessionHistory {
                         *diff = SessionHistoryDiff::BrowsingContext {
                             browsing_context_id,
                             old_reloader: new_reloader.clone(),
-                            new_reloader: dead_reloader_for(new_url),
+                            new_reloader: dead_reloader_for(new_url, Some(*new_history_state_id)),
+                            old_entry: *old_entry,
+                            new_entry: *new_entry,
+                        };
+                    }
+                },
+                SessionHistoryDiff::Hash {
+                    pipeline_reloader,
+                    new_url,
+                    old_entry,
+                    new_entry,
+                    ..
+                } => {
+                    if *pipeline_reloader == *old_reloader {
+                        // The entry of a fragment navigation has no history state.
+                        *diff = SessionHistoryDiff::BrowsingContext {
+                            browsing_context_id,
+                            old_reloader: new_reloader.clone(),
+                            new_reloader: dead_reloader_for(new_url, None),
                             old_entry: *old_entry,
                             new_entry: *new_entry,
                         };

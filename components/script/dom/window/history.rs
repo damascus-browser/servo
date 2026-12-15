@@ -92,35 +92,12 @@ impl History {
         Ok(())
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#history-traversal>
-    /// Steps 5-16
-    pub(crate) fn activate_state(
-        &self,
-        cx: &mut JSContext,
-        state_id: Option<HistoryStateId>,
-        url: ServoUrl,
-    ) {
-        // Steps 5
-        let document = self.window.Document();
-        let old_url = document.url();
-        // The session history entries of a document only have URLs that the document could
-        // have given itself. Anything else is the entry of another document, and this one
-        // must not take its URL for its own.
-        if !Self::can_have_url_rewritten(&old_url, &url) {
-            return warn!("Not traversing to the session history entry of another document");
-        }
-        document.set_url(url.clone());
-
-        // Step 6
-        let hash_changed = old_url.fragment() != url.fragment();
-
-        // Step 8
-        if let Some(fragment) = url.fragment() {
-            document.scroll_to_the_fragment(cx, fragment);
-        }
-
-        // Step 11
-        let state_changed = state_id != self.state_id.get();
+    /// <https://html.spec.whatwg.org/multipage/#restore-the-history-object-state>
+    ///
+    /// Give the document the classic history API state of its session history entry,
+    /// without firing any event: this is also what happens to a document that was loaded
+    /// again because its entry was traversed to.
+    pub(crate) fn restore_state(&self, cx: &mut JSContext, state_id: Option<HistoryStateId>) {
         self.state_id.set(state_id);
         let serialized_data = match state_id {
             Some(state_id) => {
@@ -159,6 +136,38 @@ impl History {
                 self.state.set(NullValue());
             },
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#history-traversal>
+    /// Steps 5-16
+    pub(crate) fn activate_state(
+        &self,
+        cx: &mut JSContext,
+        state_id: Option<HistoryStateId>,
+        url: ServoUrl,
+    ) {
+        // Steps 5
+        let document = self.window.Document();
+        let old_url = document.url();
+        // The session history entries of a document only have URLs that the document could
+        // have given itself. Anything else is the entry of another document, and this one
+        // must not take its URL for its own.
+        if !Self::can_have_url_rewritten(&old_url, &url) {
+            return warn!("Not traversing to the session history entry of another document");
+        }
+        document.set_url(url.clone());
+
+        // Step 6
+        let hash_changed = old_url.fragment() != url.fragment();
+
+        // Step 8
+        if let Some(fragment) = url.fragment() {
+            document.scroll_to_the_fragment(cx, fragment);
+        }
+
+        // Step 11
+        let state_changed = state_id != self.state_id.get();
+        self.restore_state(cx, state_id);
 
         // <https://html.spec.whatwg.org/multipage/#update-document-for-history-step-application>
         // Step 6.4.1. Update the navigation API entries for a same-document navigation

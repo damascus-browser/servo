@@ -3973,6 +3973,12 @@ impl ScriptThread {
             );
         }
 
+        // A document that is loaded again because its session history entry was traversed
+        // to gets the classic history API state of that entry, before any script runs.
+        if let Some(history_state_id) = incomplete.load_data.history_state_id {
+            window.History(cx).restore_state(cx, Some(history_state_id));
+        }
+
         if !incomplete.load_data.is_initial_about_blank {
             if is_html_document == IsHTMLDocument::NonHTMLDocument {
                 ServoParser::parse_xml_document(

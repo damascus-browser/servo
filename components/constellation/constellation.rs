@@ -5001,7 +5001,10 @@ where
         let mut browsing_context_changes = FxHashMap::<BrowsingContextId, NeedsToReload>::default();
         let mut pipeline_changes =
             FxHashMap::<PipelineId, (Option<HistoryStateId>, ServoUrl)>::default();
-        let mut url_to_load = FxHashMap::<PipelineId, ServoUrl>::default();
+        // The URL and the classic history API state of the session history entries whose
+        // document has to be loaded again.
+        let mut url_to_load =
+            FxHashMap::<PipelineId, (ServoUrl, Option<HistoryStateId>)>::default();
         let mut navigation_entry_changes = Vec::new();
         let webview_id = traversal_request.webview_id;
 
@@ -5081,7 +5084,10 @@ where
                                     );
                                 },
                                 NeedsToReload::Yes(pipeline_id, ..) => {
-                                    url_to_load.insert(pipeline_id, new_url.clone());
+                                    url_to_load.insert(
+                                        pipeline_id,
+                                        (new_url.clone(), Some(new_history_state_id)),
+                                    );
                                 },
                             },
                             SessionHistoryDiff::Hash {
@@ -5095,7 +5101,7 @@ where
                                     pipeline_changes.insert(pipeline_id, (None, new_url.clone()));
                                 },
                                 NeedsToReload::Yes(pipeline_id, ..) => {
-                                    url_to_load.insert(pipeline_id, new_url.clone());
+                                    url_to_load.insert(pipeline_id, (new_url.clone(), None));
                                 },
                             },
                         }
@@ -5139,7 +5145,10 @@ where
                                     );
                                 },
                                 NeedsToReload::Yes(pipeline_id, ..) => {
-                                    url_to_load.insert(pipeline_id, old_url.clone());
+                                    url_to_load.insert(
+                                        pipeline_id,
+                                        (old_url.clone(), old_history_state_id),
+                                    );
                                 },
                             },
                             SessionHistoryDiff::Hash {
@@ -5157,7 +5166,10 @@ where
                                     );
                                 },
                                 NeedsToReload::Yes(pipeline_id, ..) => {
-                                    url_to_load.insert(pipeline_id, old_url.clone());
+                                    url_to_load.insert(
+                                        pipeline_id,
+                                        (old_url.clone(), old_history_state_id),
+                                    );
                                 },
                             },
                         }
@@ -5179,9 +5191,10 @@ where
             .drain()
             .filter_map(|(browsing_context_id, mut pipeline_reloader)| {
                 if let NeedsToReload::Yes(pipeline_id, ref mut load_data) = pipeline_reloader &&
-                    let Some(url) = url_to_load.get(&pipeline_id)
+                    let Some((url, history_state_id)) = url_to_load.get(&pipeline_id)
                 {
                     load_data.url = url.clone();
+                    load_data.history_state_id = *history_state_id;
                 }
                 self.activate_history_entry_in_browsing_context(
                     browsing_context_id,
@@ -5375,6 +5388,11 @@ where
                     TargetSnapshotParams::default(),
                     None,
                 );
+                // The document is given the classic history API state of its entry:
+                // <https://html.spec.whatwg.org/multipage/#restore-the-history-object-state>
+                if let Some(pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
+                    pipeline.history_state_id = load_data.history_state_id;
+                }
 
                 let webview = self
                     .webviews
@@ -6795,6 +6813,7 @@ where
                                     let mut load_data = pipeline.load_data.clone();
                                     load_data.url = pipeline.url.clone();
                                     load_data.navigation_api_state = None;
+                                    load_data.history_state_id = None;
                                     NeedsToReload::Yes(*replaced_pipeline_id, load_data)
                                 }),
                         };
@@ -7368,6 +7387,7 @@ where
         self.pipelines.get(&pipeline_id).map(|pipeline| {
             let mut load_data = pipeline.load_data.clone();
             load_data.url = pipeline.url.clone();
+            load_data.history_state_id = pipeline.history_state_id;
             load_data
         })
     }

@@ -159,6 +159,12 @@ pub struct LoadData {
     ///
     /// [navigation API state]: https://html.spec.whatwg.org/multipage/#she-navigation-api-state
     pub navigation_api_state: Option<Option<Vec<u8>>>,
+    /// The classic history API state of the session history entry that this load restores,
+    /// when a traversal has to load the document of that entry again. Only the
+    /// constellation sets it.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#restore-the-history-object-state>
+    pub history_state_id: Option<HistoryStateId>,
     /// The result of evaluating a javascript scheme url.
     pub js_eval_result: Option<String>,
     /// The referrer.
@@ -221,6 +227,7 @@ impl LoadData {
             reload_navigation: false,
             history_navigation: false,
             navigation_api_state: None,
+            history_state_id: None,
             js_eval_result: None,
             referrer,
             referrer_policy,
