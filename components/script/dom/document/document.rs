@@ -5728,6 +5728,16 @@ impl Document {
             .send_pending_events(self.window(), cx);
     }
 
+    /// Sets the current time of the timeline of this document to now, for animations that
+    /// are about to start outside of a rendering update. They would otherwise start at the
+    /// time of the last rendering update.
+    pub(crate) fn update_animation_timeline_outside_of_a_rendering_update(&self) {
+        // Only update the time if it isn't being managed by a test.
+        if !self.layout_animations_test_enabled {
+            self.timeline.update(self.window());
+        }
+    }
+
     pub(crate) fn set_has_pending_animated_image_update(&self) {
         self.has_pending_animated_image_update.set(true);
     }

@@ -890,6 +890,13 @@ impl ViewTransition {
         self.phase.set(Phase::Animating);
         self.state().watching_rendering_updates.set(true);
 
+        // This is not part of a rendering update, but follows the frame which first made the
+        // images of the new state: the time of the document timeline is the time of the
+        // last rendering update, which the animations of the pseudo-elements would start
+        // at, and so end that much too early.
+        self.document
+            .update_animation_timeline_outside_of_a_rendering_update();
+
         // The animations of the pseudo-elements only exist once their styles are computed,
         // and a transition without animations is finished. Compute them now, so that they
         // are there for the first transition frame.
