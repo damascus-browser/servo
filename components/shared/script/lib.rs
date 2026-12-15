@@ -270,6 +270,10 @@ pub enum ScriptThreadMessage {
     /// document navigating, for example because another navigable discarded the forward
     /// entries.
     NavigationApiEntriesChanged(PipelineId),
+    /// The given number of session history entries of the browsing context of this
+    /// pipeline lost their navigation API state, to the limit on how much of it a
+    /// browsing context keeps.
+    NavigationApiStateDropped(PipelineId, usize),
     /// Focus a `Document` as part of the focusing steps which focuses all parent `Document`s of a
     /// newly focused `<iframe>`. Note that this is not used for the `Document` and `Element` that
     /// is gaining focus as that is handled locally in the originating `ScriptThread`.

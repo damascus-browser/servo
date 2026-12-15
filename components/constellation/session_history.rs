@@ -12,7 +12,7 @@ use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId};
 use servo_constellation_traits::{
     LoadData, MAX_NAVIGATION_API_STATE_SIZE, NavigationApiEntries, NavigationApiEntry,
 };
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::browsingcontext::NewBrowsingContextInfo;
 
@@ -200,17 +200,27 @@ impl JointSessionHistory {
         Some((entries, current_index))
     }
 
-    /// The session history entries of the given browsing context that are exposed to its
-    /// active document: those contiguous with the current entry and of its origin, and no
-    /// more than [`MAX_NAVIGATION_API_ENTRIES`] of them.
+    /// The session history entries of the given browsing context that are exposed to a
+    /// document of the given origin whose entry is the current one: those contiguous with
+    /// the current entry and of that origin, and no more than
+    /// [`MAX_NAVIGATION_API_ENTRIES`] of them. Nothing is exposed if the current entry
+    /// does not have that origin.
+    ///
+    /// The origin is that of the document that asks, as the constellation recorded it, and
+    /// not that of the current entry: what a document sees never depends on which entry
+    /// happens to be the current one.
     ///
     /// <https://html.spec.whatwg.org/multipage/#getting-session-history-entries-for-the-navigation-api>
     pub fn navigation_api_entries(
         &self,
         browsing_context_id: BrowsingContextId,
+        origin: &ImmutableOrigin,
     ) -> Option<(Vec<ReachableNavigationEntry<'_>>, usize)> {
         let current_handle = self.current_navigation_entry_handle(browsing_context_id)?;
         let current = self.navigation_entries.get(&current_handle)?;
+        if current.origin != *origin {
+            return None;
+        }
         // Walk away from the current entry on both sides, for as long as the entries have
         // its origin. Origins are the only thing compared here: that two entries have, or
         // had, the same pipeline says nothing about who may see them.
@@ -221,7 +231,7 @@ impl JointSessionHistory {
                 let Some(entry) = self.navigation_entries.get(&handle) else {
                     break;
                 };
-                if entry.origin != current.origin {
+                if entry.origin != *origin {
                     break;
                 }
                 entries.push(ReachableNavigationEntry {
@@ -280,8 +290,9 @@ impl JointSessionHistory {
     pub fn navigation_api_entries_for_script(
         &self,
         browsing_context_id: BrowsingContextId,
+        origin: &ImmutableOrigin,
     ) -> Option<NavigationApiEntries> {
-        let (entries, current_index) = self.navigation_api_entries(browsing_context_id)?;
+        let (entries, current_index) = self.navigation_api_entries(browsing_context_id, origin)?;
         Some(NavigationApiEntries {
             entries: entries
                 .into_iter()
@@ -292,26 +303,29 @@ impl JointSessionHistory {
     }
 
     /// Set the navigation API state of the current session history entry of the given
-    /// browsing context. A state that is too large is not kept.
+    /// browsing context. A state that is too large is not kept. Returns how many entries
+    /// lost their state to make room, as [`Self::limit_navigation_api_state`] does.
     pub fn set_current_navigation_api_state(
         &mut self,
         browsing_context_id: BrowsingContextId,
         state: Option<Vec<u8>>,
-    ) {
+    ) -> usize {
         let Some(entry) = self.current_navigation_entry_mut(browsing_context_id) else {
-            return;
+            return 0;
         };
         entry.state = state.filter(|state| state.len() <= MAX_NAVIGATION_API_STATE_SIZE);
-        self.limit_navigation_api_state(browsing_context_id);
+        self.limit_navigation_api_state(browsing_context_id)
     }
 
     /// Keep the navigation API state of the session history entries of the given browsing
     /// context within [`MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT`], by dropping
-    /// the state of the entries that are farthest from the current one.
-    pub fn limit_navigation_api_state(&mut self, browsing_context_id: BrowsingContextId) {
+    /// the state of the entries that are farthest from the current one. Returns how many
+    /// entries lost their state: `getState()` of those returns `undefined` from now on, in
+    /// every document that has not read the state yet.
+    pub fn limit_navigation_api_state(&mut self, browsing_context_id: BrowsingContextId) -> usize {
         let Some((entries, _)) = self.navigation_entries_of_browsing_context(browsing_context_id)
         else {
-            return;
+            return 0;
         };
         let mut with_state: Vec<(NavigationEntryHandle, usize, usize)> = entries
             .iter()
@@ -322,10 +336,11 @@ impl JointSessionHistory {
             .collect();
         let mut total: usize = with_state.iter().map(|&(_, _, size)| size).sum();
         if total <= MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT {
-            return;
+            return 0;
         }
         // Nearest first, so that the farthest are popped first.
         with_state.sort_by_key(|&(_, distance, _)| distance);
+        let mut dropped = 0;
         while total > MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT {
             let Some((handle, _, size)) = with_state.pop() else {
                 break;
@@ -334,7 +349,9 @@ impl JointSessionHistory {
                 entry.state = None;
             }
             total -= size;
+            dropped += 1;
         }
+        dropped
     }
 
     pub fn history_length(&self) -> usize {

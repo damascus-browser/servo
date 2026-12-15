@@ -90,6 +90,7 @@ impl MixedMessage {
                 },
                 ScriptThreadMessage::NavigationApiTraversalRejected(id, ..) => Some(*id),
                 ScriptThreadMessage::NavigationApiEntriesChanged(id) => Some(*id),
+                ScriptThreadMessage::NavigationApiStateDropped(id, ..) => Some(*id),
 
                 ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),
                 ScriptThreadMessage::UnfocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),

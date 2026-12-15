@@ -134,6 +134,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::{LivePromiseReferences, Trusted};
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::console::Console;
 use crate::dom::csp::{CspReporting, GlobalCspReporting, Violation};
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReactionStack,
@@ -1898,6 +1899,20 @@ impl ScriptThread {
                     .and_then(|window| window.navigation_if_created())
                 {
                     navigation.handle_traversal_rejected(cx, &key);
+                }
+            },
+            ScriptThreadMessage::NavigationApiStateDropped(pipeline_id, dropped) => {
+                if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
+                    Console::internal_warn(
+                        cx,
+                        window.upcast::<GlobalScope>(),
+                        format!(
+                            "The navigation API state of {dropped} session history entries \
+                             was dropped: together, the states of the entries of a frame \
+                             cannot take more than 32 MiB. getState() returns undefined for \
+                             those entries."
+                        ),
+                    );
                 }
             },
             ScriptThreadMessage::NavigationApiEntriesChanged(pipeline_id) => {

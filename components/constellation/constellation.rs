@@ -4874,6 +4874,9 @@ where
         new_url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
     ) {
+        if !self.accepts_same_document_history_change(pipeline_id) {
+            return;
+        }
         let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
             return warn!("{}: Navigated to fragment after closure", pipeline_id);
         };
@@ -4935,7 +4938,8 @@ where
                 };
 
                 let discarded = !session_history.push_diff(diff).is_empty();
-                session_history.limit_navigation_api_state(browsing_context_id);
+                let dropped = session_history.limit_navigation_api_state(browsing_context_id);
+                self.warn_about_dropped_navigation_api_state(pipeline_id, dropped);
                 self.notify_history_changed(webview_id);
                 if discarded {
                     self.notify_navigation_api_entries_changed(webview_id, Some(pipeline_id));
@@ -5496,20 +5500,13 @@ where
         webview_id: WebViewId,
         target: &NavigationApiTraversalTarget,
     ) -> Option<TraversalDirection> {
-        let browsing_context_id = self.pipelines.get(&target.pipeline_id)?.browsing_context_id;
-        if self
-            .browsing_contexts
-            .get(&browsing_context_id)?
-            .pipeline_id !=
-            target.pipeline_id
-        {
-            return None;
-        }
+        let (browsing_context_id, origin) =
+            self.session_history_entry_owner(webview_id, target.pipeline_id)?;
         let (entries, _) = self
             .webviews
             .get(&webview_id)?
             .session_history
-            .navigation_api_entries(browsing_context_id)?;
+            .navigation_api_entries(browsing_context_id, &origin)?;
         let joint_delta = entries
             .iter()
             .find(|reachable| reachable.entry.key == target.key)?
@@ -5588,12 +5585,13 @@ where
             }
             // A document is not told about a traversal to an entry of another origin: the
             // URL and the state of that entry are none of its business. This holds for
-            // every traversal, whatever the diffs say about the documents involved.
-            let current_origin = session_history
-                .current_navigation_entry_handle(browsing_context_id)
-                .and_then(|current| session_history.navigation_entry(current))
-                .map(|current| &current.origin);
-            if current_origin != Some(&destination.origin) {
+            // every traversal, whatever the diffs say about the documents involved. Nor is
+            // a document told anything while the current entry is not its own.
+            let Some((_, origin)) = self.session_history_entry_owner(webview_id, pipeline.id)
+            else {
+                continue;
+            };
+            if origin != destination.origin {
                 continue;
             }
 
@@ -5714,10 +5712,41 @@ where
         webview_id: WebViewId,
         pipeline_id: PipelineId,
     ) -> Option<NavigationApiEntries> {
-        let pipeline = self.pipelines.get_mut(&pipeline_id)?;
-        pipeline.uses_navigation_api = true;
+        self.pipelines.get_mut(&pipeline_id)?.uses_navigation_api = true;
+        let (browsing_context_id, origin) =
+            self.session_history_entry_owner(webview_id, pipeline_id)?;
+        let pipeline = self.pipelines.get(&pipeline_id)?;
+        let session_history = &mut self.webviews.get_mut(&webview_id)?.session_history;
+        session_history.ensure_current_navigation_entry(browsing_context_id, || {
+            pipeline.new_navigation_api_entry()
+        });
+        session_history.navigation_api_entries_for_script(browsing_context_id, &origin)
+    }
+
+    /// The browsing context of the given pipeline and the origin of its document, if the
+    /// session history has anything to show to that document or to take from it: the
+    /// document is the active one of its browsing context, and the current session history
+    /// entry of the browsing context is its own.
+    ///
+    /// The second condition does not follow from the first. A traversal makes its
+    /// destination the current entry at once, but when the document of that entry has to
+    /// be loaded again, the old document stays the active one until the new one is ready.
+    /// All that time the current entry belongs to another document, maybe of another
+    /// origin, and the old document must neither see it nor change it.
+    ///
+    /// Everything that the navigation API tells a document goes through here, and is then
+    /// limited to the entries of the origin returned here, which is the origin that the
+    /// constellation recorded for the document that asks.
+    fn session_history_entry_owner(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+    ) -> Option<(BrowsingContextId, ImmutableOrigin)> {
+        let pipeline = self.pipelines.get(&pipeline_id)?;
+        if pipeline.webview_id != webview_id {
+            return None;
+        }
         let browsing_context_id = pipeline.browsing_context_id;
-        // A document that is not the active one of its browsing context has no entries.
         if self
             .browsing_contexts
             .get(&browsing_context_id)?
@@ -5726,11 +5755,52 @@ where
         {
             return None;
         }
-        let session_history = &mut self.webviews.get_mut(&webview_id)?.session_history;
-        session_history.ensure_current_navigation_entry(browsing_context_id, || {
-            pipeline.new_navigation_api_entry()
-        });
-        session_history.navigation_api_entries_for_script(browsing_context_id)
+        // A browsing context whose current entry has not been made yet gets one for its
+        // active document when it is needed.
+        let session_history = &self.webviews.get(&webview_id)?.session_history;
+        if let Some(current) = session_history.current_navigation_entry_handle(browsing_context_id) &&
+            session_history.navigation_entry(current)?.pipeline_id != pipeline_id
+        {
+            return None;
+        }
+        Some((browsing_context_id, pipeline.navigation_api_origin()))
+    }
+
+    /// Whether a same-document change of the session history that the document of the
+    /// given pipeline reports is to be recorded. See [`Self::session_history_entry_owner`]:
+    /// a document that is on its way out, while the document of the current entry loads,
+    /// would otherwise change an entry that is not its own.
+    fn accepts_same_document_history_change(&self, pipeline_id: PipelineId) -> bool {
+        let Some(webview_id) = self
+            .pipelines
+            .get(&pipeline_id)
+            .map(|pipeline| pipeline.webview_id)
+        else {
+            return false;
+        };
+        let accepted = self
+            .session_history_entry_owner(webview_id, pipeline_id)
+            .is_some();
+        if !accepted {
+            warn!(
+                "{pipeline_id}: Ignoring a session history change of a document whose entry \
+                 is not the current one"
+            );
+        }
+        accepted
+    }
+
+    /// Tell a document that session history entries lost their navigation API state to
+    /// the limit on how much of it a browsing context keeps.
+    fn warn_about_dropped_navigation_api_state(&mut self, pipeline_id: PipelineId, dropped: usize) {
+        if dropped == 0 {
+            return;
+        }
+        self.send_message_to_pipeline(
+            pipeline_id,
+            ScriptThreadMessage::NavigationApiStateDropped(pipeline_id, dropped),
+            "Navigation API state dropped after closure",
+        );
     }
 
     /// The navigation API state of the session history entry with the given key, if the
@@ -5741,20 +5811,13 @@ where
         pipeline_id: PipelineId,
         key: &str,
     ) -> Option<Vec<u8>> {
-        let browsing_context_id = self.pipelines.get(&pipeline_id)?.browsing_context_id;
-        if self
-            .browsing_contexts
-            .get(&browsing_context_id)?
-            .pipeline_id !=
-            pipeline_id
-        {
-            return None;
-        }
+        let (browsing_context_id, origin) =
+            self.session_history_entry_owner(webview_id, pipeline_id)?;
         let (entries, _) = self
             .webviews
             .get(&webview_id)?
             .session_history
-            .navigation_api_entries(browsing_context_id)?;
+            .navigation_api_entries(browsing_context_id, &origin)?;
         entries
             .iter()
             .find(|reachable| reachable.entry.key == key)?
@@ -5770,30 +5833,18 @@ where
         pipeline_id: PipelineId,
         state: Option<Vec<u8>>,
     ) {
-        let Some(browsing_context_id) = self
-            .pipelines
-            .get(&pipeline_id)
-            .map(|pipeline| pipeline.browsing_context_id)
+        let Some((browsing_context_id, _)) =
+            self.session_history_entry_owner(webview_id, pipeline_id)
         else {
             return;
         };
-        if self
-            .browsing_contexts
-            .get(&browsing_context_id)
-            .is_none_or(|browsing_context| browsing_context.pipeline_id != pipeline_id)
-        {
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
             return;
-        }
-        if let Some(webview) = self.webviews.get_mut(&webview_id) &&
-            webview
-                .session_history
-                .current_navigation_entry_mut(browsing_context_id)
-                .is_some_and(|entry| entry.pipeline_id == pipeline_id)
-        {
-            webview
-                .session_history
-                .set_current_navigation_api_state(browsing_context_id, state);
-        }
+        };
+        let dropped = webview
+            .session_history
+            .set_current_navigation_api_state(browsing_context_id, state);
+        self.warn_about_dropped_navigation_api_state(pipeline_id, dropped);
     }
 
     /// Script reports the origin of the document of a pipeline, before the document is
@@ -5804,15 +5855,66 @@ where
         pipeline_id: PipelineId,
         origin: ImmutableOrigin,
     ) {
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return;
+        };
+        // The origin is only reported once, when the document is made.
+        if pipeline.document_origin.is_some() {
+            return warn!("{pipeline_id}: Ignoring a second origin for the same document");
+        }
+        // What the constellation can check of the origin that a script thread claims for
+        // its document:
+        //
+        // - An opaque origin is always accepted. It only matches entries that were made
+        //   with that same opaque origin.
+        // - The document of a URL that has a tuple origin has that origin, or is sandboxed
+        //   into an opaque one.
+        // - The document of a URL without an origin of its own (`about:blank`,
+        //   `about:srcdoc`, the result of a `javascript:` URL) inherits the origin of the
+        //   document that made it: its creator, its container, or its opener. A `data:`
+        //   URL never yields a tuple origin.
+        //
+        // What is still taken on trust is the URL of the pipeline: script reports the
+        // final URL of a load after redirects (`SetFinalUrl`), because it is script that
+        // fetches the document, and the constellation does not see the response. A
+        // compromised script thread can therefore report a final URL of another origin and
+        // then claim that origin. It gains the URLs and the navigation API state of the
+        // entries of that origin that are contiguous with its own entry in its own
+        // browsing context, and nothing else. Closing this needs the navigation fetch, or
+        // its final URL, to reach the constellation from the network side.
+        let url_origin = pipeline.url.origin();
+        if origin.is_tuple() {
+            let acceptable = if url_origin.is_tuple() {
+                url_origin == origin
+            } else if pipeline.url.scheme() == "data" {
+                false
+            } else {
+                let parent_pipeline_id = self
+                    .browsing_contexts
+                    .get(&pipeline.browsing_context_id)
+                    .and_then(|browsing_context| browsing_context.parent_pipeline_id);
+                let opener_pipeline_id = pipeline
+                    .opener
+                    .and_then(|opener| self.browsing_contexts.get(&opener))
+                    .map(|opener| opener.pipeline_id);
+                [
+                    pipeline.load_data.creator_pipeline_id,
+                    parent_pipeline_id,
+                    opener_pipeline_id,
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|&creator| creator != pipeline_id)
+                .filter_map(|creator| self.pipelines.get(&creator))
+                .any(|creator| creator.navigation_api_origin() == origin)
+            };
+            if !acceptable {
+                return warn!("{pipeline_id}: Ignoring an origin that its document cannot have");
+            }
+        }
         let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
             return;
         };
-        // The document of a URL that has an origin of its own has that origin, unless it
-        // is sandboxed into an opaque one.
-        let url_origin = pipeline.url.origin();
-        if url_origin.is_tuple() && origin.is_tuple() && url_origin != origin {
-            return warn!("{pipeline_id}: Ignoring an origin that its URL cannot have");
-        }
         pipeline.document_origin = Some(origin.clone());
 
         // The session history entry of a document that became the current one before
@@ -5880,6 +5982,9 @@ where
         history_state_id: HistoryStateId,
         url: ServoUrl,
     ) {
+        if !self.accepts_same_document_history_change(pipeline_id) {
+            return;
+        }
         let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
             return warn!(
                 "{}: Push history state {} for closed pipeline",
@@ -5940,6 +6045,9 @@ where
         history_state_id: HistoryStateId,
         url: ServoUrl,
     ) {
+        if !self.accepts_same_document_history_change(pipeline_id) {
+            return;
+        }
         let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
             return warn!(
                 "{}: Replace history state {} for closed pipeline",
@@ -6560,6 +6668,7 @@ where
         };
 
         let mut discarded_forward_entries = false;
+        let mut dropped_navigation_api_state = 0;
         match old_pipeline_id {
             None => {
                 let Some(new_context_info) = change.new_browsing_context_info else {
@@ -6687,7 +6796,8 @@ where
                             entry.state = navigation_api_state;
                         }
                     }
-                    session_history.limit_navigation_api_state(change.browsing_context_id);
+                    dropped_navigation_api_state =
+                        session_history.limit_navigation_api_state(change.browsing_context_id);
 
                     match replace_reloader {
                         NeedsToReload::No(pipeline_id) => (Some(vec![pipeline_id]), None),
@@ -6717,7 +6827,8 @@ where
                     let mut states_to_close = FxHashMap::default();
 
                     let diffs_to_close = session_history.push_diff(diff);
-                    session_history.limit_navigation_api_state(change.browsing_context_id);
+                    dropped_navigation_api_state =
+                        session_history.limit_navigation_api_state(change.browsing_context_id);
                     discarded_forward_entries = !diffs_to_close.is_empty();
                     for diff in diffs_to_close {
                         match diff {
@@ -6775,6 +6886,10 @@ where
         self.notify_focus_state(change.new_pipeline_id);
 
         self.notify_history_changed(change.webview_id);
+        self.warn_about_dropped_navigation_api_state(
+            change.new_pipeline_id,
+            dropped_navigation_api_state,
+        );
         if discarded_forward_entries {
             self.notify_navigation_api_entries_changed(
                 change.webview_id,
