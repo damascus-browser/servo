@@ -66,8 +66,29 @@ pub const MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT: usize = 32 * 1024 
 
 /// The most bytes of navigation API state that are kept for all session history entries of a
 /// joint session history: those of every origin, in a top-level browsing context and all of
-/// its descendants. Past that, the origin that has the most of it loses some.
+/// its descendants. Past that, the origin that has the most of it loses some. What an origin
+/// has is counted as [`counted_navigation_api_state_size`] does.
 pub const MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY: usize = 64 * 1024 * 1024;
+
+/// The bytes of navigation API state of an origin that are not counted towards
+/// [`MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY`].
+const UNCOUNTED_NAVIGATION_API_STATE_SIZE: usize = 64 * 1024;
+
+/// The steps in which the rest of the navigation API state of an origin is counted.
+const NAVIGATION_API_STATE_SIZE_STEP: usize = 1024 * 1024;
+
+/// The most origins that keep navigation API state in a joint session history: those with the
+/// most recent entries. This bounds what [`UNCOUNTED_NAVIGATION_API_STATE_SIZE`] adds up to.
+const MAX_ORIGINS_WITH_NAVIGATION_API_STATE: usize = 256;
+
+/// What an origin with `size` bytes of navigation API state is taken to have when the state
+/// of all origins is limited. A document can find out when the limit is reached, by looking
+/// at which of its own entries still have state. This is coarse so that it does not tell how
+/// much state other origins have: most have none or little, which is the same here.
+fn counted_navigation_api_state_size(size: usize) -> usize {
+    size.saturating_sub(UNCOUNTED_NAVIGATION_API_STATE_SIZE)
+        .next_multiple_of(NAVIGATION_API_STATE_SIZE_STEP)
+}
 
 /// A session history entry of a browsing context as seen by the navigation API, together
 /// with how far the joint session history has to be traversed to reach it.
@@ -358,9 +379,9 @@ impl JointSessionHistory {
     /// Keep the navigation API state of the session history entries of the given browsing
     /// context within [`MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT`] for every
     /// origin that has entries there, by dropping the state of the entries of that origin
-    /// that are farthest from the current one. The budget is per origin, so that a document
-    /// can neither push out the state of another origin, nor learn from the fate of its own
-    /// state how much the others keep.
+    /// that are farthest from the current one. This budget is per origin, so that a document
+    /// can neither push out the state of another origin with it, nor learn from the fate of
+    /// its own state how much the others keep.
     ///
     /// After that, the same is done for the whole joint session history, within
     /// [`MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY`], as described at
@@ -427,54 +448,106 @@ impl JointSessionHistory {
     }
 
     /// Keep the navigation API state of all session history entries together within
-    /// [`MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY`]. As long as there is too
-    /// much, the origin that has the most loses the state of its oldest entry, so that an
-    /// origin never loses state to one that has more. Entries that are current ones are the
-    /// last of their origin to lose theirs. Returns the entries that lost their state.
+    /// [`MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY`], and returns the entries
+    /// that lost their state.
+    ///
+    /// Only the [`MAX_ORIGINS_WITH_NAVIGATION_API_STATE`] origins with the most recent entries
+    /// keep state, where those of current entries go first. Whether the entries have state
+    /// does not matter for that, so that it cannot be learned from it.
+    ///
+    /// Then, as long as there is too much, the origin that has the most loses the state of its
+    /// oldest entry, where current entries are the last to lose theirs. What an origin has is
+    /// only looked at as [`counted_navigation_api_state_size`] has it. So an origin does not
+    /// lose state to one that has more by a whole step, and other origins only learn of its
+    /// state if it has more than the uncounted part, and then only the number of steps.
     fn limit_total_navigation_api_state(&mut self) -> Vec<NavigationEntryHandle> {
+        struct OriginState {
+            /// Whether the origin has a current entry, and its most recent entry.
+            rank: (bool, NavigationEntryHandle),
+            size: usize,
+            /// The entries with state, with whether they are current ones and their size.
+            entries: Vec<(bool, NavigationEntryHandle, usize)>,
+        }
+
         let state_size =
             |entry: &NavigationApiEntry| entry.state.as_ref().map_or(0, |state| state.len());
-        let mut total: usize = self.navigation_entries.values().map(state_size).sum();
-        if total <= MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY {
+        // The usual case. None of the steps below would do anything.
+        if self.navigation_entries.len() <= MAX_ORIGINS_WITH_NAVIGATION_API_STATE &&
+            self.navigation_entries
+                .values()
+                .map(state_size)
+                .sum::<usize>() <=
+                UNCOUNTED_NAVIGATION_API_STATE_SIZE
+        {
             return Vec::new();
         }
 
-        // The size of the state of each origin, and its entries with state.
-        let mut by_origin: FxHashMap<
-            ImmutableOrigin,
-            (usize, Vec<(NavigationEntryHandle, usize)>),
-        > = FxHashMap::default();
-        for (handle, entry) in &self.navigation_entries {
-            let size = state_size(entry);
-            if size != 0 {
-                let (origin_total, entries) = by_origin.entry(entry.origin.clone()).or_default();
-                *origin_total += size;
-                entries.push((*handle, size));
-            }
-        }
         let current: FxHashSet<NavigationEntryHandle> =
             self.current_navigation_entries.values().copied().collect();
-        for (_, entries) in by_origin.values_mut() {
-            // The entry to take the state of next is the last one.
-            entries.sort_by_key(|(handle, _)| Reverse((current.contains(handle), *handle)));
+        let mut dropped = Vec::new();
+        let mut by_origin: FxHashMap<&ImmutableOrigin, OriginState> = FxHashMap::default();
+        for (&handle, entry) in &self.navigation_entries {
+            let size = state_size(entry);
+            // The navigation API is disabled for documents with an opaque origin. There can
+            // be any number of those origins, so they do not take the place of others.
+            if !entry.origin.is_tuple() {
+                if size != 0 {
+                    dropped.push(handle);
+                }
+                continue;
+            }
+            let is_current = current.contains(&handle);
+            let origin = by_origin.entry(&entry.origin).or_insert(OriginState {
+                rank: (is_current, handle),
+                size: 0,
+                entries: Vec::new(),
+            });
+            origin.rank = (origin.rank.0 || is_current, origin.rank.1.max(handle));
+            if size != 0 {
+                origin.size += size;
+                origin.entries.push((is_current, handle, size));
+            }
         }
 
-        let mut dropped = Vec::new();
+        let mut origins: Vec<OriginState> = by_origin.into_values().collect();
+        origins.sort_unstable_by_key(|origin| Reverse(origin.rank));
+        let excess = origins.split_off(origins.len().min(MAX_ORIGINS_WITH_NAVIGATION_API_STATE));
+        dropped.extend(
+            excess
+                .iter()
+                .flat_map(|origin| origin.entries.iter().map(|&(_, handle, _)| handle)),
+        );
+
+        for origin in &mut origins {
+            // The entry to take the state of next is the last one.
+            origin.entries.sort_unstable_by_key(|&entry| Reverse(entry));
+        }
+        let mut total: usize = origins
+            .iter()
+            .map(|origin| counted_navigation_api_state_size(origin.size))
+            .sum();
         while total > MAX_NAVIGATION_API_STATE_SIZE_PER_JOINT_SESSION_HISTORY {
-            let Some((origin_total, entries)) =
-                by_origin.values_mut().max_by_key(|(size, _)| *size)
+            // Of origins that count the same, the last one is taken: that with the oldest
+            // entries. The actual sizes must not decide.
+            let Some(origin) = origins
+                .iter_mut()
+                .max_by_key(|origin| counted_navigation_api_state_size(origin.size))
             else {
                 break;
             };
-            let Some((handle, size)) = entries.pop() else {
+            let Some((_, handle, size)) = origin.entries.pop() else {
                 break;
             };
-            *origin_total -= size;
-            total -= size;
-            if let Some(entry) = self.navigation_entries.get_mut(&handle) {
+            total -= counted_navigation_api_state_size(origin.size);
+            origin.size -= size;
+            total += counted_navigation_api_state_size(origin.size);
+            dropped.push(handle);
+        }
+
+        for handle in &dropped {
+            if let Some(entry) = self.navigation_entries.get_mut(handle) {
                 entry.state = None;
             }
-            dropped.push(handle);
         }
         dropped
     }
