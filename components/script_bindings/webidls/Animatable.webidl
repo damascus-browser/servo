@@ -5,8 +5,12 @@
 // https://drafts.csswg.org/web-animations-1/#the-animatable-interface-mixin
 
 interface mixin Animatable {
-    [Pref="dom_web_animations_enabled"]
-    Animation           animate(object? keyframes ,
+    // `keyframes` is `object?` in the specification. It is declared as `any` so that it
+    // reaches the implementation as a handle to the rooted argument slot instead of as a
+    // raw pointer that converting `options`, which can run script, would leave dangling.
+    // The implementation rejects values that are not an object, null or undefined.
+    [Pref="dom_web_animations_enabled", Throws]
+    Animation           animate(any keyframes,
                                 optional (unrestricted double or KeyframeAnimationOptions) options = {});
     // sequence<Animation> getAnimations(optional GetAnimationsOptions options = {});
 };

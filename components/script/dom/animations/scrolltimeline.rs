@@ -14,7 +14,8 @@ use style::values::specified::animation::ScrollAxis as StyleScrollAxis;
 use time::Duration;
 
 use crate::dom::animations::progresstimeline::{
-    ProgressTimeline, ProgressTimelineMeasurement, ProgressTimelineSource,
+    ProgressTimeline, ProgressTimelineGeometryCache, ProgressTimelineMeasurement,
+    ProgressTimelineSource,
 };
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ScrollTimelineBinding::{
@@ -81,6 +82,16 @@ impl ScrollTimeline {
     /// Returns `None` if the timeline is inactive.
     pub(crate) fn measure(&self) -> Option<ProgressTimelineMeasurement> {
         self.progress_timeline()?.measure(self.global().as_window())
+    }
+
+    /// Like [`Self::measure`], sharing layout queries with the other timelines that are
+    /// measured with `cache`.
+    pub(crate) fn measure_with_cache(
+        &self,
+        cache: &mut ProgressTimelineGeometryCache,
+    ) -> Option<ProgressTimelineMeasurement> {
+        self.progress_timeline()?
+            .measure_with_cache(self.global().as_window(), cache)
     }
 }
 

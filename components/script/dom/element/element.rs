@@ -25,10 +25,10 @@ use html5ever::serialize::TraversalScope;
 use html5ever::serialize::TraversalScope::{ChildrenOnly, IncludeNode};
 use html5ever::{LocalName, Namespace, Prefix, QualName, local_name, namespace_prefix, ns};
 use js::context::{JSContext, NoGC};
-use js::jsapi::{Heap, JSObject};
+use js::jsapi::Heap;
 use js::jsval::JSVal;
 use js::realm::CurrentRealm;
-use js::rust::HandleObject;
+use js::rust::{HandleObject, HandleValue};
 use layout_api::{
     ACCESSKIT_ROLE_TO_ARIA_ROLE, AccessibilityDamage, LayoutDamage, QueryMsg,
     ScrollContainerQueryFlags, StyleData, with_layout_state,
@@ -39,7 +39,6 @@ use rustc_hash::FxBuildHasher;
 use script_bindings::callback::RootedCallback;
 use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::codegen::GenericBindings::AnimationBinding::AnimationMethods;
-use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::KeyframeEffectMethods;
 use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::DomObject;
@@ -400,6 +399,39 @@ impl Element {
             *rare_data = Some(Default::default());
         }
         RefMut::map(rare_data, |rare_data| rare_data.as_mut().unwrap())
+    }
+
+    /// Take ownership of an animation on a scroll or view progress timeline that targets
+    /// this element.
+    pub(crate) fn add_progress_timeline_animation(&self, no_gc: &NoGC, animation: &Animation) {
+        self.ensure_rare_data(no_gc)
+            .progress_timeline_animations
+            .push(Dom::from_ref(animation));
+    }
+
+    /// Give up the ownership taken by [`Self::add_progress_timeline_animation`].
+    pub(crate) fn remove_progress_timeline_animation(&self, no_gc: &NoGC, animation: &Animation) {
+        if let Some(rare_data) = self.rare_data.safe_borrow_mut(no_gc).as_mut() {
+            rare_data
+                .progress_timeline_animations
+                .retain(|owned| &**owned != animation);
+        }
+    }
+
+    /// Tell the animations on progress timelines that this element owns that it entered
+    /// or left a document, which is when they start or stop applying their effect.
+    fn sync_progress_timeline_animations(&self, no_gc: &NoGC, is_connected: bool) {
+        let animations: Vec<DomRoot<Animation>> = match self.rare_data.borrow().as_ref() {
+            Some(rare_data) if !rare_data.progress_timeline_animations.is_empty() => rare_data
+                .progress_timeline_animations
+                .iter()
+                .map(|animation| animation.as_rooted())
+                .collect(),
+            _ => return,
+        };
+        for animation in animations {
+            animation.sync_progress_timeline_registration(no_gc, false, Some(is_connected));
+        }
     }
 
     pub(crate) fn clean_up_style_data(&self) {
@@ -5231,11 +5263,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn Animate(
         &self,
         cx: &mut JSContext,
-        keyframes: *mut JSObject,
+        keyframes: HandleValue,
         options: UnrestrictedDoubleOrKeyframeAnimationOptions,
-    ) -> DomRoot<Animation> {
-        // Root the keyframes object before anything that can trigger a GC, which can move it.
-        rooted!(&in(cx) let keyframes = keyframes);
+    ) -> Fallible<DomRoot<Animation>> {
         let window = self.owner_window();
 
         // Step 1. Let target be the object on which this method was called.
@@ -5279,14 +5309,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 )
             },
         };
-        let effect = KeyframeEffect::Constructor(
-            cx,
-            &window,
-            None,
-            Some(target),
-            keyframes.get(),
-            parent_options,
-        );
+        let effect =
+            KeyframeEffect::construct(cx, &window, Some(target), keyframes, parent_options)?;
 
         // Step 4. Construct a new Animation object, animation, in the relevant Realm of target by using
         // the same procedure as the Animation() constructor, passing effect and timeline as arguments of
@@ -5309,7 +5333,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         animation.play_auto_rewind(cx);
 
         // Step 7. Return animation.
-        animation
+        Ok(animation)
     }
 }
 
@@ -5555,6 +5579,8 @@ impl VirtualMethods for Element {
             shadow_root.bind_to_tree(cx, context);
         }
 
+        self.sync_progress_timeline_animations(cx.no_gc(), self.is_connected());
+
         if !context.is_in_tree() {
             return;
         }
@@ -5564,6 +5590,8 @@ impl VirtualMethods for Element {
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
+
+        self.sync_progress_timeline_animations(cx.no_gc(), false);
 
         // These are the node removal steps from:
         // <https://html.spec.whatwg.org/multipage/#dom-trees:concept-node-remove-ext>.

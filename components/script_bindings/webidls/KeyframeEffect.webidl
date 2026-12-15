@@ -5,15 +5,16 @@
 // https://drafts.csswg.org/web-animations-1/#keyframeeffect
 [Exposed=Window, Pref="dom_web_animations_enabled"]
 interface KeyframeEffect : AnimationEffect {
-  constructor(Element?       target,
-              object?        keyframes,
+  // `keyframes` is `object?` in the specification, see the note in Animatable.webidl.
+  [Throws] constructor(Element?       target,
+              any            keyframes,
               optional (unrestricted double or KeyframeEffectOptions) options = {});
 //   constructor(KeyframeEffect source);
 //   attribute Element?           target;
 //   attribute CSSOMString?       pseudoElement;
 //   attribute CompositeOperation composite;
    [Throws] sequence<object> getKeyframes();
-   undefined        setKeyframes(object? keyframes);
+   [Throws] undefined setKeyframes(any keyframes);
 };
 
 // https://drafts.csswg.org/web-animations-1/#dictdef-keyframeeffectoptions

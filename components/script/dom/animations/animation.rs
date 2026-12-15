@@ -3,28 +3,26 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
-use std::rc::Rc;
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
-use script_bindings::codegen::GenericBindings::AnimationBinding::{
-    AnimationPlayState, AnimationReplaceState,
-};
+use script_bindings::codegen::GenericBindings::AnimationBinding::AnimationPlayState;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::codegen::GenericUnionTypes::DoubleOrCSSNumericValue;
 use script_bindings::error::ErrorResult;
 use script_bindings::inheritance::Castable;
 use script_bindings::num::Finite;
-use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
+use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use style::animation::{PendingScriptAnimation, ProgressTimelineSample};
 use style::values::computed::{AnimationRangeEnd, AnimationRangeStart};
 
 use crate::dom::animationeffect::AnimationEffect;
+use crate::dom::animations::progresstimeline::ProgressTimelineMeasurement;
 use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -34,7 +32,7 @@ use crate::dom::element::Element;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::keyframeeffect::KeyframeEffect;
-use crate::dom::node::NodeTraits;
+use crate::dom::node::{Node, NodeDamage, NodeTraits};
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::scrolltimeline::ScrollTimeline;
 use crate::dom::types::AnimationTimeline;
@@ -86,8 +84,9 @@ pub(crate) struct Animation {
     #[ignore_malloc_size_of = "Defined in Stylo"]
     held_progress_sample: Cell<Option<ProgressTimelineSample>>,
 
-    /// <https://drafts.csswg.org/web-animations-1/#animation-replace-state>
-    replace_state: Cell<AnimationReplaceState>,
+    /// The element that owns this animation while it is on a progress timeline, see
+    /// [`Self::sync_progress_timeline_registration`].
+    progress_timeline_owner: MutNullableDom<Element>,
 }
 
 impl Animation {
@@ -106,7 +105,7 @@ impl Animation {
             finished_promise: DomRefCell::new(None),
             progress_animation_id: Cell::new(None),
             held_progress_sample: Cell::new(None),
-            replace_state: Cell::new(AnimationReplaceState::Active),
+            progress_timeline_owner: Default::default(),
         }
     }
 
@@ -115,12 +114,7 @@ impl Animation {
         global: &GlobalScope,
         proto: Option<HandleObject>,
     ) -> DomRoot<Self> {
-        reflect_weak_referenceable_dom_object_with_proto(
-            cx,
-            Rc::new(Self::new_inherited()),
-            global,
-            proto,
-        )
+        reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited()), global, proto)
     }
 
     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
@@ -146,36 +140,35 @@ impl Animation {
         self.timeline.get().and_then(DomRoot::downcast)
     }
 
-    /// The effect of this animation and its target, if the effect is one that the style
-    /// system can apply: a keyframe effect with a target in the document of this animation.
-    fn keyframe_effect_and_target(&self) -> Option<(DomRoot<KeyframeEffect>, DomRoot<Element>)> {
+    /// The description of the effect of this animation for the style system, used when it
+    /// is driven by a progress timeline.
+    pub(crate) fn pending_script_animation(&self, id: u64) -> Option<PendingScriptAnimation> {
         let effect = self
             .associated_effect
             .get()
             .and_then(DomRoot::downcast::<KeyframeEffect>)?;
-        let target = effect.target()?;
-        if target.owner_document() != self.global().as_window().Document() {
-            return None;
-        }
-        Some((effect, target))
-    }
-
-    /// The description of the effect of this animation for the style system, used when it
-    /// is driven by a progress timeline.
-    pub(crate) fn pending_script_animation(&self, id: u64) -> Option<PendingScriptAnimation> {
-        let (effect, _) = self.keyframe_effect_and_target()?;
         Some(effect.pending_script_animation(id))
     }
 
     /// Sample the progress timeline of this animation against the most recent layout.
     /// The attachment range of an animation created by script is the whole timeline.
     pub(crate) fn sample_progress_timeline(&self) -> ProgressTimelineSample {
+        self.sample_progress_timeline_using(&mut |timeline| timeline.measure())
+    }
+
+    /// Like [`Self::sample_progress_timeline`], with the measurement of the timeline
+    /// supplied by the caller, which can share one measurement between all of the
+    /// animations on a timeline.
+    pub(crate) fn sample_progress_timeline_using(
+        &self,
+        measure: &mut dyn FnMut(&ScrollTimeline) -> Option<ProgressTimelineMeasurement>,
+    ) -> ProgressTimelineSample {
         if let Some(held_sample) = self.held_progress_sample.get() {
             return held_sample;
         }
         let sample = self
             .progress_timeline()
-            .and_then(|timeline| timeline.measure())
+            .and_then(|timeline| measure(&timeline))
             .map_or(ProgressTimelineSample::Inactive, |measurement| {
                 measurement.sample(&AnimationRangeStart::normal(), &AnimationRangeEnd::normal())
             });
@@ -204,37 +197,16 @@ impl Animation {
         }
     }
 
-    /// The element that this animation applies its effect to through the animations of
-    /// its document: its target, if it is not idle, has not been replaced, and is on a
-    /// scroll or view progress timeline.
-    pub(crate) fn progress_timeline_target(&self) -> Option<DomRoot<Element>> {
-        if self.play_state.get() == AnimationPlayState::Idle ||
-            self.replace_state.get() == AnimationReplaceState::Removed ||
-            self.progress_timeline().is_none()
-        {
+    /// The element that owns this animation: the target of its effect, while it is not
+    /// idle and is on a scroll or view progress timeline.
+    fn progress_timeline_owner_element(&self) -> Option<DomRoot<Element>> {
+        if self.play_state.get() == AnimationPlayState::Idle || self.progress_timeline().is_none() {
             return None;
         }
-        self.keyframe_effect_and_target().map(|(_, target)| target)
-    }
-
-    /// Whether this animation can be removed when a later animation overrides it.
-    pub(crate) fn can_be_replaced(&self) -> bool {
-        self.replace_state.get() == AnimationReplaceState::Active
-    }
-
-    /// <https://drafts.csswg.org/web-animations-1/#removing-replaced-animations>
-    ///
-    /// Called by the animations of the document when they stop applying the effect of
-    /// this animation because a later animation overrides all of it.
-    pub(crate) fn mark_as_replaced(&self) {
-        self.replace_state.set(AnimationReplaceState::Removed);
-        self.progress_animation_id.set(None);
-    }
-
-    /// Called by the animations of the document when they start applying the effect of
-    /// this animation.
-    pub(crate) fn set_progress_animation_id(&self, id: u64) {
-        self.progress_animation_id.set(Some(id));
+        self.associated_effect
+            .get()
+            .and_then(DomRoot::downcast::<KeyframeEffect>)?
+            .target()
     }
 
     /// If this animation is playing on a scroll or view progress timeline, hand its effect
@@ -245,31 +217,75 @@ impl Animation {
     /// An animation that is already registered stays as it is unless `effect_changed` is
     /// set, which is for changes that need its keyframes to be computed again.
     fn update_progress_timeline_registration(&self, cx: &mut JSContext, effect_changed: bool) {
-        let target = self.progress_timeline_target();
+        self.sync_progress_timeline_registration(cx.no_gc(), effect_changed, None);
+    }
+
+    /// See [`Self::update_progress_timeline_registration`]. This maintains two things:
+    ///
+    /// - The target owns the animation for as long as the animation is not idle and is on
+    ///   a progress timeline, whether or not the target is in a document. That keeps an
+    ///   animation that script holds no reference to alive exactly as long as its target.
+    /// - The animations of the document apply the effect only while the target is
+    ///   connected, and in the document of this animation. There is at most one
+    ///   registration, identified by `progress_animation_id`.
+    ///
+    /// `target_is_connected` is supplied by the target while it is being inserted or
+    /// removed, when its own flags are not settled.
+    pub(crate) fn sync_progress_timeline_registration(
+        &self,
+        no_gc: &NoGC,
+        effect_changed: bool,
+        target_is_connected: Option<bool>,
+    ) {
+        let owner = self.progress_timeline_owner_element();
+        let previous_owner = self.progress_timeline_owner.get();
+        if owner != previous_owner {
+            if let Some(previous_owner) = previous_owner {
+                previous_owner.remove_progress_timeline_animation(no_gc, self);
+            }
+            if let Some(owner) = &owner {
+                owner.add_progress_timeline_animation(no_gc, self);
+            }
+            self.progress_timeline_owner.set(owner.as_deref());
+        }
+
+        let document = self.global().as_window().Document();
+        let target = owner.filter(|target| {
+            target_is_connected.unwrap_or_else(|| target.is_connected()) &&
+                target.owner_document() == document
+        });
         if target.is_some() && self.progress_animation_id.get().is_some() && !effect_changed {
             return;
         }
 
-        let document = self.global().as_window().Document();
         if let Some(id) = self.progress_animation_id.take() {
             document
                 .animation_manager()
-                .unregister_script_progress_animation(cx.no_gc(), id);
+                .unregister_script_progress_animation(no_gc, id);
         }
         let Some(target) = target else {
             return;
         };
         let id = document
             .animation_manager()
-            .register_script_progress_animation(cx.no_gc(), self, &target);
+            .register_script_progress_animation(no_gc, self, &target);
         self.progress_animation_id.set(Some(id));
     }
 
     /// Called when the animations of the document stop applying the effect of this
-    /// animation, either because its target left the document or because the document
-    /// stopped animating.
+    /// animation by themselves, because the document stopped animating.
     pub(crate) fn clear_progress_timeline_registration(&self) {
         self.progress_animation_id.set(None);
+    }
+
+    /// Mark the target of this animation as needing a restyle, which also requests the
+    /// rendering update in which the timeline of this animation is sampled again.
+    fn request_progress_timeline_sample(&self, no_gc: &NoGC) {
+        if self.progress_animation_id.get().is_some() &&
+            let Some(target) = self.progress_timeline_owner.get()
+        {
+            target.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+        }
     }
 }
 
@@ -419,6 +435,19 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
                 },
             };
             let Some(progress) = progress else {
+                // <https://drafts.csswg.org/web-animations-1/#setting-the-current-time-of-an-animation>
+                // > If seek time is an unresolved time value, then: if the current time
+                // > is resolved, then throw a TypeError.
+                if self.play_state.get() != AnimationPlayState::Idle &&
+                    matches!(
+                        self.sample_progress_timeline(),
+                        ProgressTimelineSample::Active { .. }
+                    )
+                {
+                    return Err(Error::Type(
+                        c"The current time of an animation cannot be made unresolved".to_owned(),
+                    ));
+                }
                 return Ok(());
             };
             // A paused or finished animation holds the new time. Seeking an animation
@@ -467,8 +496,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-playbackrate>
-    fn SetPlaybackRate(&self, value: Finite<f64>) {
+    fn SetPlaybackRate(&self, cx: &mut JSContext, value: Finite<f64>) {
         self.playback_rate.set(*value);
+        self.request_progress_timeline_sample(cx.no_gc());
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-playstate>
@@ -484,19 +514,6 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             return AnimationPlayState::Finished;
         }
         self.play_state.get()
-    }
-
-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-replacestate>
-    fn ReplaceState(&self) -> AnimationReplaceState {
-        self.replace_state.get()
-    }
-
-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-persist>
-    fn Persist(&self, cx: &mut JSContext) {
-        // > Sets this animation's replace state to persisted.
-        self.replace_state.set(AnimationReplaceState::Persisted);
-        // The effect of an animation that had been removed applies again.
-        self.update_progress_timeline_registration(cx, false);
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-pending>
@@ -599,8 +616,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-updateplaybackrate>
-    fn UpdatePlaybackRate(&self, playback_rate: Finite<f64>) {
+    fn UpdatePlaybackRate(&self, cx: &mut JSContext, playback_rate: Finite<f64>) {
         self.playback_rate.set(*playback_rate);
+        self.request_progress_timeline_sample(cx.no_gc());
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-reverse>
@@ -608,6 +626,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         let rate = self.playback_rate.get();
         self.playback_rate.set(-rate);
         self.Play(cx);
+        self.request_progress_timeline_sample(cx.no_gc());
     }
 }
 

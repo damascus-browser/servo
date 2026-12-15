@@ -3575,6 +3575,10 @@ impl Document {
         // Documents without animations on such timelines skip all of this.
         let has_progress_timeline_animations =
             self.animation_manager.has_progress_timeline_animations();
+        // A restyle can change what a timeline is looked up from (the name, the axis or
+        // the inset of a timeline on an ancestor) without any damage to the layout.
+        let restyle_is_pending = has_progress_timeline_animations &&
+            !self.restyle_reason(cx.no_gc()).is_empty();
         if has_progress_timeline_animations {
             self.animation_manager
                 .sample_progress_timelines(cx.no_gc(), &self.window);
@@ -3593,10 +3597,11 @@ impl Document {
         // time if anything changed. This is only done once, so that an animation which
         // changes the layout it depends on cannot cause a loop.
         //
-        // A reflow that did nothing and that neither created nor updated such an
-        // animation cannot have changed any of that, so the timelines are not sampled
-        // again after it.
+        // A reflow that had nothing to restyle, that did nothing, and that neither
+        // created nor updated such an animation cannot have changed any of that, so the
+        // timelines are not sampled again after it.
         let reflow_may_have_changed_timelines = !has_progress_timeline_animations ||
+            restyle_is_pending ||
             !reflow_phases.is_empty() ||
             self.animation_manager.progress_timeline_animations_changed();
         if reflow_may_have_changed_timelines &&

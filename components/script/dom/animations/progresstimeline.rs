@@ -14,10 +14,12 @@
 
 use js::context::NoGC;
 use layout_api::{ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry};
+use rustc_hash::FxHashMap;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 use style::animation::ProgressTimelineSample;
 use style::context::QuirksMode;
+use style::dom::OpaqueNode;
 use style::values::computed::{
     AnimationRangeEnd, AnimationRangeStart, AnimationTimeline, Length, LengthPercentage,
     ViewTimelineInset,
@@ -73,6 +75,17 @@ pub(crate) struct ViewTimelineSubject {
     /// The adjustment of the view progress visibility range.
     pub(crate) inset: ViewTimelineInset,
 }
+
+/// The geometry that layout reported for the sources and subjects of the timelines that
+/// were measured so far in one sampling pass, in which neither the layout nor the scroll
+/// offsets change. Many animations on the same scroller then cost one layout query.
+#[derive(Default)]
+pub(crate) struct ProgressTimelineGeometryCache {
+    geometries: FxHashMap<ProgressTimelineGeometryKey, Option<ScrollTimelineGeometry>>,
+}
+
+/// The source, which is `None` for the viewport, and the subject of a timeline.
+type ProgressTimelineGeometryKey = (Option<OpaqueNode>, Option<OpaqueNode>);
 
 /// A scroll or view progress timeline with its source and subject resolved to nodes.
 #[derive(Clone)]
@@ -216,6 +229,16 @@ impl ProgressTimeline {
     /// Measure this timeline against the most recent layout. Returns `None` if the
     /// timeline is inactive.
     pub(crate) fn measure(&self, window: &Window) -> Option<ProgressTimelineMeasurement> {
+        self.measure_with_cache(window, &mut ProgressTimelineGeometryCache::default())
+    }
+
+    /// Like [`Self::measure`], sharing the geometry that layout reports with the other
+    /// timelines of the same source and subject that are measured with `cache`.
+    pub(crate) fn measure_with_cache(
+        &self,
+        window: &Window,
+        cache: &mut ProgressTimelineGeometryCache,
+    ) -> Option<ProgressTimelineMeasurement> {
         let source = self.source_node(window)?;
         if source.as_ref().is_some_and(|source| !source.is_connected()) {
             return None;
@@ -228,14 +251,19 @@ impl ProgressTimeline {
             return None;
         }
 
-        let geometry = window.layout().query_scroll_timeline_geometry(
-            source
-                .as_ref()
-                .map(|source| source.to_trusted_node_address()),
-            self.view
-                .as_ref()
-                .map(|view| view.subject.to_trusted_node_address()),
-        )?;
+        let subject = self.view.as_ref().map(|view| &view.subject);
+        let cache_key = (
+            source.as_ref().map(|source| source.to_opaque()),
+            subject.map(|subject| subject.to_opaque()),
+        );
+        let geometry = (*cache.geometries.entry(cache_key).or_insert_with(|| {
+            window.layout().query_scroll_timeline_geometry(
+                source
+                    .as_ref()
+                    .map(|source| source.to_trusted_node_address()),
+                subject.map(|subject| subject.to_trusted_node_address()),
+            )
+        }))?;
         ProgressTimelineMeasurement::new(
             &geometry,
             self.axis,

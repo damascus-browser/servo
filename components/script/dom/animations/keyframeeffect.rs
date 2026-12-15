@@ -30,7 +30,7 @@ use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::codegen::GenericUnionTypes::UnrestrictedDoubleOrKeyframeEffectOptions;
 use script_bindings::conversions::StringificationBehavior;
-use script_bindings::error::{Error, Fallible};
+use script_bindings::error::{Error, ErrorResult, Fallible};
 use script_bindings::inheritance::Castable;
 use script_bindings::js::{
     GetPropertyKeys, JS_DefineProperty, JS_GetProperty, JS_IdToValue, JS_NewObject, PropertyFlags,
@@ -211,84 +211,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         window: &Window,
         _: Option<HandleObject>,
         target: Option<&Element>,
-        keyframes: *mut JSObject,
+        keyframes: HandleValue,
         options: UnrestrictedDoubleOrKeyframeEffectOptions,
-    ) -> DomRoot<KeyframeEffect> {
-        // The keyframes object has to be rooted before anything that can trigger a GC, such
-        // as creating the effect, because a GC can move it.
-        rooted!(&in(cx) let keyframes = keyframes);
-
-        // Step 1. Create a new KeyframeEffect object, effect.
-        let effect = KeyframeEffect::new(cx, window);
-
-        // Step 2. Set the target element of effect to target.
-        effect.target_element.set(target);
-
-        // TODO: Step 3. Set the target pseudo-selector to the result corresponding to
-        // the first matching condition below:
-
-        // Step 4. Let timing input be the result corresponding to the first matching
-        // condition below:
-        // > If options is a KeyframeEffectOptions object, let timing input be options.
-        // > Otherwise (if options is a double), let timing input be a new EffectTiming
-        // > object with all members set to their default values and duration set to options.
-        let timing_input = match &options {
-            UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(duration) => {
-                OptionalEffectTiming {
-                    delay: Some(Finite::wrap(0.)),
-                    direction: Some(PlaybackDirection::Normal),
-                    duration: Some(UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)),
-                    easing: None,
-                    endDelay: Some(Finite::wrap(0.)),
-                    fill: Some(FillMode::Auto),
-                    iterationStart: Some(Finite::wrap(0.)),
-                    iterations: Some(1.),
-                }
-            },
-            UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
-                let timing = &options.parent;
-                OptionalEffectTiming {
-                    delay: Some(timing.delay),
-                    direction: Some(timing.direction),
-                    duration: Some(match &timing.duration {
-                        UnrestrictedDoubleOrString::UnrestrictedDouble(duration) => {
-                            UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)
-                        },
-                        UnrestrictedDoubleOrString::String(string) => {
-                            UnrestrictedDoubleOrString::String(string.clone())
-                        },
-                    }),
-                    easing: Some(timing.easing.clone()),
-                    endDelay: Some(timing.endDelay),
-                    fill: Some(timing.fill),
-                    iterationStart: Some(timing.iterationStart),
-                    iterations: Some(timing.iterations),
-                }
-            },
-        };
-
-        // Step 5. Call the procedure to update the timing properties of an animation effect of
-        // effect from timing input.
-        // If that procedure causes an exception to be thrown, propagate the exception and abort this procedure.
-        //
-        // TODO: The exception is not propagated yet, which leaves the timing of the effect
-        // at its default values when the input is invalid.
-        let _ = effect
-            .upcast::<AnimationEffect>()
-            .update_the_timing_properties(&timing_input);
-
-        // TODO: Step 6. If options is a KeyframeEffectOptions object, assign the composite property of effect
-        // to the corresponding value from options.
-        //
-        // When assigning this property, the error-handling defined for the corresponding setter on the
-        //  KeyframeEffect interface is applied. If the setter requires an exception to be thrown for the value
-        //  specified by options, this procedure must throw the same exception and abort all further steps.
-
-        // Step 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes()
-        // passing keyframes as the input.
-        effect.set_keyframes(cx, keyframes.handle());
-
-        effect
+    ) -> Fallible<DomRoot<KeyframeEffect>> {
+        KeyframeEffect::construct(cx, window, target, keyframes, options)
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-getkeyframes>
@@ -394,23 +320,117 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-setkeyframes>
-    fn SetKeyframes(&self, cx: &mut JSContext, keyframes: *mut JSObject) {
-        rooted!(&in(cx) let keyframes = keyframes);
-        self.set_keyframes(cx, keyframes.handle());
+    fn SetKeyframes(&self, cx: &mut JSContext, keyframes: HandleValue) -> ErrorResult {
+        self.set_keyframes(cx, keyframes)
     }
 }
 
 impl KeyframeEffect {
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-keyframeeffect>
+    ///
+    /// `keyframes` is a handle to a rooted value, never a copy of the object pointer: the
+    /// steps before the keyframes are processed can trigger a GC, which can move the object.
+    pub(crate) fn construct(
+        cx: &mut JSContext,
+        window: &Window,
+        target: Option<&Element>,
+        keyframes: HandleValue,
+        options: UnrestrictedDoubleOrKeyframeEffectOptions,
+    ) -> Fallible<DomRoot<KeyframeEffect>> {
+        // Step 1. Create a new KeyframeEffect object, effect.
+        let effect = KeyframeEffect::new(cx, window);
+
+        // Step 2. Set the target element of effect to target.
+        effect.target_element.set(target);
+
+        // TODO: Step 3. Set the target pseudo-selector to the result corresponding to
+        // the first matching condition below:
+
+        // Step 4. Let timing input be the result corresponding to the first matching
+        // condition below:
+        // > If options is a KeyframeEffectOptions object, let timing input be options.
+        // > Otherwise (if options is a double), let timing input be a new EffectTiming
+        // > object with all members set to their default values and duration set to options.
+        let timing_input = match &options {
+            UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(duration) => {
+                OptionalEffectTiming {
+                    delay: Some(Finite::wrap(0.)),
+                    direction: Some(PlaybackDirection::Normal),
+                    duration: Some(UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)),
+                    easing: None,
+                    endDelay: Some(Finite::wrap(0.)),
+                    fill: Some(FillMode::Auto),
+                    iterationStart: Some(Finite::wrap(0.)),
+                    iterations: Some(1.),
+                }
+            },
+            UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
+                let timing = &options.parent;
+                OptionalEffectTiming {
+                    delay: Some(timing.delay),
+                    direction: Some(timing.direction),
+                    duration: Some(match &timing.duration {
+                        UnrestrictedDoubleOrString::UnrestrictedDouble(duration) => {
+                            UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)
+                        },
+                        UnrestrictedDoubleOrString::String(string) => {
+                            UnrestrictedDoubleOrString::String(string.clone())
+                        },
+                    }),
+                    easing: Some(timing.easing.clone()),
+                    endDelay: Some(timing.endDelay),
+                    fill: Some(timing.fill),
+                    iterationStart: Some(timing.iterationStart),
+                    iterations: Some(timing.iterations),
+                }
+            },
+        };
+
+        // Step 5. Call the procedure to update the timing properties of an animation effect of
+        // effect from timing input.
+        // If that procedure causes an exception to be thrown, propagate the exception and abort this procedure.
+        //
+        // TODO: The exception is not propagated yet, which leaves the timing of the effect
+        // at its default values when the input is invalid.
+        let _ = effect
+            .upcast::<AnimationEffect>()
+            .update_the_timing_properties(&timing_input);
+
+        // TODO: Step 6. If options is a KeyframeEffectOptions object, assign the composite property of effect
+        // to the corresponding value from options.
+        //
+        // When assigning this property, the error-handling defined for the corresponding setter on the
+        //  KeyframeEffect interface is applied. If the setter requires an exception to be thrown for the value
+        //  specified by options, this procedure must throw the same exception and abort all further steps.
+
+        // Step 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes()
+        // passing keyframes as the input.
+        effect.set_keyframes(cx, keyframes)?;
+
+        Ok(effect)
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-setkeyframes>
-    fn set_keyframes(&self, cx: &mut JSContext, keyframes: HandleObject) {
+    fn set_keyframes(&self, cx: &mut JSContext, keyframes: HandleValue) -> ErrorResult {
+        // The argument is an `object?`: anything else is not a set of keyframes.
+        if !keyframes.is_null_or_undefined() && !keyframes.is_object() {
+            return Err(Error::Type(
+                c"Keyframes must be an object or null".to_owned(),
+            ));
+        }
+        rooted!(&in(cx) let keyframes_object = if keyframes.is_object() {
+            keyframes.to_object()
+        } else {
+            std::ptr::null_mut()
+        });
+
         // > This effect’s set of keyframes is replaced with the result of performing the procedure to
         // > process a keyframes argument. If that procedure throws an exception, this effect’s
         // > keyframes are not modified.
         let document = self.upcast::<AnimationEffect>().window().Document();
-        let Ok(keyframes) = process_a_keyframes_argument(cx, &document, keyframes) else {
-            return;
-        };
+        let keyframes = process_a_keyframes_argument(cx, &document, keyframes_object.handle())?;
         *self.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes;
+        Ok(())
     }
 }
 

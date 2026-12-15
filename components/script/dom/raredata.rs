@@ -13,6 +13,7 @@ use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use uuid::Uuid;
 
+use crate::dom::animation::Animation;
 use crate::dom::bindings::root::{Dom, MutNullableDom};
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::bindings::weakref::WeakRef;
@@ -109,6 +110,11 @@ pub(crate) struct ElementRareData {
 
     /// <https://html.spec.whatwg.org/multipage/#previously-focused-element>
     pub(crate) previously_focused_element: MutNullableDom<Element>,
+
+    /// The animations on scroll or view progress timelines that target this element and
+    /// that are not idle. The element owns them, so that they live as long as it does
+    /// even when script holds no reference to them and the element is not in a document.
+    pub(crate) progress_timeline_animations: Vec<Dom<Animation>>,
 
     /// <https://dom.spec.whatwg.org/#concept-element-is-value>
     ///
