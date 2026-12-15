@@ -218,7 +218,6 @@ pub enum ScriptThreadMessage {
         BrowsingContextId,
         LoadData,
         NavigationHistoryBehavior,
-        TargetSnapshotParams,
     ),
     /// Post a message to a given window.
     PostMessage {

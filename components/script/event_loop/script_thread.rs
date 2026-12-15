@@ -143,7 +143,9 @@ use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::html::htmliframeelement::{HTMLIFrameElement, IframeContext, ProcessingMode};
+use crate::dom::html::htmliframeelement::{
+    HTMLIFrameElement, IframeContext, ProcessingMode, snapshot_self,
+};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::servoparser::{ParserContext, ServoParser};
@@ -1816,14 +1818,12 @@ impl ScriptThread {
                 browsing_context_id,
                 load_data,
                 history_handling,
-                target_snapshot_params,
             ) => self.handle_navigate_iframe(
                 cx,
                 parent_pipeline_id,
                 browsing_context_id,
                 load_data,
                 history_handling,
-                target_snapshot_params,
             ),
             ScriptThreadMessage::UnloadDocument(pipeline_id) => {
                 self.handle_unload_document(cx, pipeline_id)
@@ -4141,21 +4141,24 @@ impl ScriptThread {
         cx: &mut JSContext,
         parent_pipeline_id: PipelineId,
         browsing_context_id: BrowsingContextId,
-        load_data: LoadData,
+        mut load_data: LoadData,
         history_handling: NavigationHistoryBehavior,
-        target_snapshot_params: TargetSnapshotParams,
     ) {
         let iframe = self
             .documents
             .borrow()
             .find_iframe(parent_pipeline_id, browsing_context_id);
         if let Some(iframe) = iframe {
+            // The navigation was started in another document, which may not have access to
+            // this iframe: that is the case for a sandboxed document that navigates or
+            // reloads itself. What the iframe says about the navigation is known here.
+            load_data.creation_sandboxing_flag_set = iframe.sandboxing_flag_set();
             iframe.navigate_or_reload_child_browsing_context(
                 cx,
                 load_data,
                 history_handling,
                 ProcessingMode::NotFirstTime,
-                target_snapshot_params,
+                snapshot_self(&iframe),
             );
         }
     }

@@ -8,6 +8,7 @@ use log::warn;
 use net_traits::request::UpgradeInsecureNavigations;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+use servo_constellation_traits::TargetSnapshotParams;
 
 use crate::pipeline::Pipeline;
 
@@ -58,6 +59,15 @@ pub struct BrowsingContext {
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
     pub upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
 
+    /// What [snapshotting target snapshot params] results in for this browsing context at
+    /// this time, for the loads that the constellation starts by itself. For a nested
+    /// browsing context this follows the iframe that it is in. For a top-level one the
+    /// sandboxing flags are its [popup sandboxing flag set], which does not change.
+    ///
+    /// [snapshotting target snapshot params]: https://html.spec.whatwg.org/multipage/#snapshotting-target-snapshot-params
+    /// [popup sandboxing flag set]: https://html.spec.whatwg.org/multipage/#popup-sandboxing-flag-set
+    pub target_snapshot_params: TargetSnapshotParams,
+
     /// The pipeline for the current session history entry.
     pub pipeline_id: PipelineId,
 
@@ -83,6 +93,7 @@ impl BrowsingContext {
         is_private: bool,
         inherited_secure_context: Option<bool>,
         inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
+        target_snapshot_params: TargetSnapshotParams,
     ) -> BrowsingContext {
         let mut pipelines = FxHashSet::default();
         pipelines.insert(pipeline_id);
@@ -93,6 +104,7 @@ impl BrowsingContext {
             is_private,
             inherited_secure_context,
             upgrade_insecure_navigations_set: inherited_upgrade_insecure_navigations_set,
+            target_snapshot_params,
             pipeline_id,
             parent_pipeline_id,
             pipelines,

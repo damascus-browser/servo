@@ -895,6 +895,21 @@ impl HTMLIFrameElement {
         self.sandboxing_flag_set.set(sandbox_value);
     }
 
+    /// Tell the constellation what navigations of the content navigable are given by this
+    /// iframe from now on. The constellation loads the documents of session history entries
+    /// again when they are traversed to, and has to apply the current attributes then.
+    fn target_snapshot_params_changed(&self) {
+        let Some(browsing_context_id) = self.browsing_context_id() else {
+            return;
+        };
+        self.owner_window().send_to_constellation(
+            ScriptToConstellationMessage::IFrameTargetSnapshotParamsChanged(
+                browsing_context_id,
+                snapshot_self(self),
+            ),
+        );
+    }
+
     /// Step 4.2. of <https://html.spec.whatwg.org/multipage/#destroy-a-document-and-its-descendants>
     pub(crate) fn destroy_document_and_its_descendants(&self, cx: &mut JSContext) {
         let Some(pipeline_id) = self.pipeline_id.get() else {
@@ -1173,7 +1188,9 @@ impl VirtualMethods for HTMLIFrameElement {
             // > element's iframe sandboxing flag set.
             local_name!("sandbox") if self.browsing_context_id.get().is_some() => {
                 self.parse_sandbox_attribute();
+                self.target_snapshot_params_changed();
             },
+            local_name!("referrerpolicy") => self.target_snapshot_params_changed(),
             local_name!("srcdoc") => {
                 // https://html.spec.whatwg.org/multipage/#the-iframe-element:the-iframe-element-9
                 // "Whenever an iframe element with a non-null nested browsing context has its
@@ -1324,7 +1341,8 @@ impl ResourceTimingListener for IframeContext {
     }
 }
 
-fn snapshot_self(iframe: &HTMLIFrameElement) -> TargetSnapshotParams {
+/// <https://html.spec.whatwg.org/multipage/#snapshotting-target-snapshot-params>
+pub(crate) fn snapshot_self(iframe: &HTMLIFrameElement) -> TargetSnapshotParams {
     let child_navigable = iframe.GetContentWindow();
     TargetSnapshotParams {
         sandboxing_flags: determine_creation_sandboxing_flags(

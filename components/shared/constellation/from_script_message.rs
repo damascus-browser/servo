@@ -866,6 +866,10 @@ pub enum ScriptToConstellationMessage {
     ScriptLoadedURLInIFrame(IFrameLoadInfoWithData),
     /// A load of the initial `about:blank` has been completed in an IFrame.
     ScriptNewIFrame(IFrameLoadInfoWithData),
+    /// The [`TargetSnapshotParams`] that an iframe gives to navigations of its content
+    /// navigable have changed, because an attribute of the iframe did. Sent by the document
+    /// that the iframe is in.
+    IFrameTargetSnapshotParamsChanged(BrowsingContextId, TargetSnapshotParams),
     /// Script has opened a new auxiliary browsing context.
     CreateAuxiliaryWebView(AuxiliaryWebViewCreationRequest),
     /// Mark a new document as active
