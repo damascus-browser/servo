@@ -5494,6 +5494,11 @@ where
             if !pipeline.uses_navigation_api {
                 continue;
             }
+            // A document is not told about a traversal to a document of another origin:
+            // the URL and the state of that entry are none of its business.
+            if changes_document && destination.url.origin() != pipeline.url.origin() {
+                continue;
+            }
 
             // Only a same-document traversal of the top-level traversable can be canceled.
             // One that the user asked for through the browser's interface could be canceled
