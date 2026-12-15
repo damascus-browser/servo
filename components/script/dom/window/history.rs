@@ -103,6 +103,12 @@ impl History {
         // Steps 5
         let document = self.window.Document();
         let old_url = document.url();
+        // The session history entries of a document only have URLs that the document could
+        // have given itself. Anything else is the entry of another document, and this one
+        // must not take its URL for its own.
+        if !Self::can_have_url_rewritten(&old_url, &url) {
+            return warn!("Not traversing to the session history entry of another document");
+        }
         document.set_url(url.clone());
 
         // Step 6

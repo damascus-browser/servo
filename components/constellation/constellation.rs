@@ -5387,6 +5387,23 @@ where
         url: ServoUrl,
     ) {
         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+            // A same-document traversal only ever gives a document a URL that it could
+            // have given itself: one of its origin, or its own with another fragment.
+            let same_origin =
+                pipeline.url.origin().is_tuple() && pipeline.url.origin() == url.origin();
+            let without_fragment = |url: &ServoUrl| {
+                let url = url.as_str();
+                url.split_once('#')
+                    .map_or(url, |(before, _)| before)
+                    .to_owned()
+            };
+            let same_resource = without_fragment(&pipeline.url) == without_fragment(&url);
+            if !same_origin && !same_resource {
+                return warn!(
+                    "{pipeline_id}: Not traversing to the session history entry of another \
+                     document"
+                );
+            }
             pipeline.history_state_id = history_state_id;
             pipeline.url = url.clone();
         }
