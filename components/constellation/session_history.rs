@@ -34,6 +34,14 @@ pub struct JointSessionHistory {
     /// refer to them.
     navigation_entries: FxHashMap<NavigationEntryHandle, NavigationApiEntry>,
 
+    /// The [classic history API state] of the session history entries that have one. It
+    /// was set by a document of the origin that the entry has in `navigation_entries`,
+    /// and is only ever given to a document of that origin. This is kept apart from
+    /// [`NavigationApiEntry`], which script gets to see.
+    ///
+    /// [classic history API state]: https://html.spec.whatwg.org/multipage/#she-classic-history-api-state
+    history_states: FxHashMap<NavigationEntryHandle, HistoryStateId>,
+
     /// The current session history entry of each browsing context.
     current_navigation_entries: FxHashMap<BrowsingContextId, NavigationEntryHandle>,
 
@@ -73,6 +81,7 @@ impl JointSessionHistory {
             past: Vec::new(),
             future: Vec::new(),
             navigation_entries: FxHashMap::default(),
+            history_states: FxHashMap::default(),
             current_navigation_entries: FxHashMap::default(),
             next_navigation_entry_handle: 0,
         }
@@ -97,19 +106,39 @@ impl JointSessionHistory {
     }
 
     /// The current session history entry of the given browsing context. The given one is
-    /// recorded if the browsing context does not have one yet.
+    /// recorded if the browsing context does not have one yet, with the given classic
+    /// history API state: that of its document at that point.
     pub fn ensure_current_navigation_entry(
         &mut self,
         browsing_context_id: BrowsingContextId,
+        history_state_id: Option<HistoryStateId>,
         new_entry: impl FnOnce() -> NavigationApiEntry,
     ) -> NavigationEntryHandle {
         if let Some(handle) = self.current_navigation_entry_handle(browsing_context_id) {
             return handle;
         }
         let handle = self.add_navigation_entry(new_entry());
+        self.set_history_state(handle, history_state_id);
         self.current_navigation_entries
             .insert(browsing_context_id, handle);
         handle
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#she-classic-history-api-state>
+    pub fn history_state(&self, handle: NavigationEntryHandle) -> Option<HistoryStateId> {
+        self.history_states.get(&handle).copied()
+    }
+
+    /// Record the classic history API state of a session history entry, or that it has none.
+    pub fn set_history_state(
+        &mut self,
+        handle: NavigationEntryHandle,
+        history_state_id: Option<HistoryStateId>,
+    ) {
+        match history_state_id {
+            Some(history_state_id) => self.history_states.insert(handle, history_state_id),
+            None => self.history_states.remove(&handle),
+        };
     }
 
     /// Make the given entry the current one of the given browsing context.
@@ -152,6 +181,8 @@ impl JointSessionHistory {
             reachable.insert(diff.new_entry());
         }
         self.navigation_entries
+            .retain(|handle, _| reachable.contains(handle));
+        self.history_states
             .retain(|handle, _| reachable.contains(handle));
     }
 
@@ -428,18 +459,14 @@ impl JointSessionHistory {
         new_pipeline_id: PipelineId,
     ) {
         let new_reloader = NeedsToReload::No(new_pipeline_id);
-        // The old document is loaded again at the URL of the entry that is traversed to,
-        // and with the classic history API state of that entry.
-        let dead_reloader_for =
-            |url: &ServoUrl, history_state_id: Option<HistoryStateId>| match dead_reloader {
-                NeedsToReload::Yes(pipeline_id, load_data) => {
-                    let mut load_data = load_data.clone();
-                    load_data.url = url.clone();
-                    load_data.history_state_id = history_state_id;
-                    NeedsToReload::Yes(*pipeline_id, load_data)
-                },
-                NeedsToReload::No(pipeline_id) => NeedsToReload::No(*pipeline_id),
-            };
+        let dead_reloader_for = |url: &ServoUrl| match dead_reloader {
+            NeedsToReload::Yes(pipeline_id, load_data) => {
+                let mut load_data = load_data.clone();
+                load_data.url = url.clone();
+                NeedsToReload::Yes(*pipeline_id, load_data)
+            },
+            NeedsToReload::No(pipeline_id) => NeedsToReload::No(*pipeline_id),
+        };
 
         // The diff that leads to the current entry from the past. The most recent past diff
         // is at the back of `past`.
@@ -461,7 +488,6 @@ impl JointSessionHistory {
                 SessionHistoryDiff::Pipeline {
                     pipeline_reloader,
                     old_url,
-                    old_history_state_id,
                     old_entry,
                     new_entry,
                     ..
@@ -469,7 +495,6 @@ impl JointSessionHistory {
                 SessionHistoryDiff::Hash {
                     pipeline_reloader,
                     old_url,
-                    old_history_state_id,
                     old_entry,
                     new_entry,
                     ..
@@ -477,7 +502,7 @@ impl JointSessionHistory {
                     if *pipeline_reloader == *old_reloader {
                         *diff = SessionHistoryDiff::BrowsingContext {
                             browsing_context_id,
-                            old_reloader: dead_reloader_for(old_url, *old_history_state_id),
+                            old_reloader: dead_reloader_for(old_url),
                             new_reloader: new_reloader.clone(),
                             old_entry: *old_entry,
                             new_entry: *new_entry,
@@ -507,21 +532,10 @@ impl JointSessionHistory {
                 SessionHistoryDiff::Pipeline {
                     pipeline_reloader,
                     new_url,
-                    new_history_state_id,
                     old_entry,
                     new_entry,
                     ..
-                } => {
-                    if *pipeline_reloader == *old_reloader {
-                        *diff = SessionHistoryDiff::BrowsingContext {
-                            browsing_context_id,
-                            old_reloader: new_reloader.clone(),
-                            new_reloader: dead_reloader_for(new_url, Some(*new_history_state_id)),
-                            old_entry: *old_entry,
-                            new_entry: *new_entry,
-                        };
-                    }
-                },
+                } |
                 SessionHistoryDiff::Hash {
                     pipeline_reloader,
                     new_url,
@@ -530,11 +544,10 @@ impl JointSessionHistory {
                     ..
                 } => {
                     if *pipeline_reloader == *old_reloader {
-                        // The entry of a fragment navigation has no history state.
                         *diff = SessionHistoryDiff::BrowsingContext {
                             browsing_context_id,
                             old_reloader: new_reloader.clone(),
-                            new_reloader: dead_reloader_for(new_url, None),
+                            new_reloader: dead_reloader_for(new_url),
                             old_entry: *old_entry,
                             new_entry: *new_entry,
                         };
@@ -812,6 +825,22 @@ impl SessionHistoryDiff {
     }
 
     /// Whether traversing this diff changes the document of the browsing context.
+    /// The pipeline whose document this diff takes from one of its session history entries
+    /// to another, if that document is alive.
+    pub fn same_document_pipeline_id(&self) -> Option<PipelineId> {
+        match self {
+            SessionHistoryDiff::Pipeline {
+                pipeline_reloader: NeedsToReload::No(pipeline_id),
+                ..
+            } |
+            SessionHistoryDiff::Hash {
+                pipeline_reloader: NeedsToReload::No(pipeline_id),
+                ..
+            } => Some(*pipeline_id),
+            _ => None,
+        }
+    }
+
     pub fn changes_document(&self) -> bool {
         matches!(self, SessionHistoryDiff::BrowsingContext { .. })
     }

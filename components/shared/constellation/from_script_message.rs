@@ -159,12 +159,6 @@ pub struct LoadData {
     ///
     /// [navigation API state]: https://html.spec.whatwg.org/multipage/#she-navigation-api-state
     pub navigation_api_state: Option<Option<Vec<u8>>>,
-    /// The classic history API state of the session history entry that this load restores,
-    /// when a traversal has to load the document of that entry again. Only the
-    /// constellation sets it.
-    ///
-    /// <https://html.spec.whatwg.org/multipage/#restore-the-history-object-state>
-    pub history_state_id: Option<HistoryStateId>,
     /// The result of evaluating a javascript scheme url.
     pub js_eval_result: Option<String>,
     /// The referrer.
@@ -227,7 +221,6 @@ impl LoadData {
             reload_navigation: false,
             history_navigation: false,
             navigation_api_state: None,
-            history_state_id: None,
             js_eval_result: None,
             referrer,
             referrer_policy,
@@ -855,6 +848,13 @@ pub enum ScriptToConstellationMessage {
     /// announced with `ScriptThreadMessage::FireTraverseNavigateEvent`: whether the
     /// traversal may proceed.
     TraverseNavigateEventResult(TraversalId, bool),
+    /// A document that was made for a session history entry that already existed, because
+    /// the entry was traversed to or reloaded, asks for the classic history API state of
+    /// that entry. It is sent after `SetDocumentOrigin`, and the reply is `None` unless the
+    /// document has the origin that the entry had when the state was set.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#restore-the-history-object-state>
+    RestoreHistoryState(GenericSender<Option<HistoryStateId>>),
     /// The cancelable `navigate` event of a traversal was canceled. The reply is whether
     /// the traversal still waited for the event, and is canceled: it is not if it waited
     /// too long and was applied, or is about to be.

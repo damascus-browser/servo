@@ -3944,14 +3944,35 @@ impl ScriptThread {
             );
         }
 
-        // The constellation has to know the origin of the document by the time that the
-        // document becomes the active one: the origin decides what the navigation API shows
-        // of the session history.
+        // The constellation has to know the origin of the document before it is asked
+        // anything for the document, and by the time that the document becomes the active
+        // one: the origin decides what the document is shown of the session history.
         let _ = self.senders.pipeline_to_constellation_sender.send((
             webview_id,
             incomplete.pipeline_id,
             ScriptToConstellationMessage::SetDocumentOrigin(document.origin().immutable().clone()),
         ));
+
+        // A document that is loaded again for a session history entry that already existed,
+        // because the entry was traversed to or reloaded, gets the classic history API
+        // state of that entry back before any script runs. The constellation only hands it
+        // to a document of the origin that the entry had: where this load ended up, after
+        // redirects, was not known when it was started.
+        if incomplete.load_data.history_navigation || incomplete.load_data.reload_navigation {
+            let global = window.as_global_scope();
+            if let Some((sender, receiver)) =
+                profile_traits::generic_channel::channel(global.time_profiler_chan().clone())
+            {
+                let _ = self.senders.pipeline_to_constellation_sender.send((
+                    webview_id,
+                    incomplete.pipeline_id,
+                    ScriptToConstellationMessage::RestoreHistoryState(sender),
+                ));
+                if let Ok(Some(history_state_id)) = receiver.recv() {
+                    window.History(cx).restore_state(cx, Some(history_state_id));
+                }
+            }
+        }
 
         self.senders
             .pipeline_to_constellation_sender
@@ -3979,12 +4000,6 @@ impl ScriptThread {
                     webview_id,
                 ),
             );
-        }
-
-        // A document that is loaded again because its session history entry was traversed
-        // to gets the classic history API state of that entry, before any script runs.
-        if let Some(history_state_id) = incomplete.load_data.history_state_id {
-            window.History(cx).restore_state(cx, Some(history_state_id));
         }
 
         if !incomplete.load_data.is_initial_about_blank {
