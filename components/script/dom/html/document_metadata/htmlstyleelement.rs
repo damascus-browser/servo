@@ -432,6 +432,7 @@ impl VirtualMethods for HTMLStyleElement {
                 AttributeMutation::Removed => *media = StyleMediaList::empty(),
             };
             self.owner_document().invalidate_stylesheets(cx.no_gc());
+            self.invalidate_stylesheets_of_shadow_root(cx.no_gc());
         }
     }
 }
