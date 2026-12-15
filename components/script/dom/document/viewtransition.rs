@@ -508,7 +508,7 @@ impl ViewTransition {
         // rendered them. They are in `Self::old_state_was_captured`.
         let transition = Trusted::new(self);
         self.global().run_steps_after_a_timeout(
-            DOMString::from("view-transition-capture"),
+            DOMString::from_static("view-transition-capture"),
             CAPTURE_TIMEOUT_MS,
             move |cx, _| {
                 let transition = transition.root();
@@ -579,14 +579,18 @@ impl ViewTransition {
         };
         let image_cache = window.image_cache();
         let mut image_keys = Vec::new();
-        let mut named_elements = Vec::new();
+        let mut named_elements = self.named_elements.borrow_mut();
+        named_elements.clear();
         for element in capture_elements {
             // Step 8.2. Set capture’s old image to the result of capturing the image of
             // element.
             //
             // Nothing was asked of the renderer for the keys so far, so there is nothing to
             // undo if there is no key for this one.
-            let image_key = image_cache.get_image_key().ok_or(())?;
+            let Some(image_key) = image_cache.get_image_key() else {
+                named_elements.clear();
+                return Err(());
+            };
             image_keys.push(image_key);
             if element.layout.is_root {
                 captures.root = Some(image_key);
@@ -616,8 +620,8 @@ impl ViewTransition {
             });
         }
 
+        drop(named_elements);
         self.add_snapshot_images(image_keys.into_iter());
-        *self.named_elements.borrow_mut() = named_elements;
         window.layout().set_view_transition_captures(Some(captures));
         self.capture_state.set(CaptureState::WaitingForDisplayList);
         Ok(())
@@ -729,7 +733,7 @@ impl ViewTransition {
         if self.phase.get() == Phase::UpdateCallbackCalled {
             let transition = Trusted::new(self);
             global.run_steps_after_a_timeout(
-                DOMString::from("view-transition-update-callback"),
+                DOMString::from_static("view-transition-update-callback"),
                 UPDATE_CALLBACK_TIMEOUT_MS,
                 move |cx, _| {
                     let transition = transition.root();
@@ -832,7 +836,7 @@ impl ViewTransition {
         // instance. The transition goes on without that frame then.
         let transition = Trusted::new(self);
         self.global().run_steps_after_a_timeout(
-            DOMString::from("view-transition-new-capture"),
+            DOMString::from_static("view-transition-new-capture"),
             CAPTURE_TIMEOUT_MS,
             move |cx, _| transition.root().finish_activating(cx),
         );
@@ -1460,14 +1464,19 @@ impl ViewTransition {
 
         // The images are no longer needed, once the renderer has a display list without
         // them.
-        let named_elements = std::mem::take(&mut *self.named_elements.borrow_mut());
-        state.delete_images(named_elements.iter().flat_map(|captured_element| {
-            captured_element
-                .old_image
+        state.delete_images(
+            self.named_elements
+                .borrow()
                 .iter()
-                .map(|image| &image.image_key)
-                .chain(captured_element.new_image_key.iter())
-        }));
+                .flat_map(|captured_element| {
+                    captured_element
+                        .old_image
+                        .iter()
+                        .map(|image| &image.image_key)
+                        .chain(captured_element.new_image_key.iter())
+                }),
+        );
+        self.named_elements.borrow_mut().clear();
         self.capture_state.set(CaptureState::Captured);
         self.new_capture_state.set(CaptureState::Captured);
 
