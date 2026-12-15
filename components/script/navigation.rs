@@ -310,6 +310,8 @@ pub(crate) fn determine_the_origin(
         return MutableOrigin::new(ImmutableOrigin::new_opaque());
     };
 
+    // Note: `load_data_for_navigation` must pass on the policy container for the URLs that steps 3
+    // and 4 accept. Change both together.
     // Step 3. If url is about:srcdoc, then:
     if url.as_str() == "about:srcdoc" {
         // Step 3.1 Assert: sourceOrigin is non-null.
@@ -520,6 +522,8 @@ pub(crate) fn load_data_for_navigation(
     let about_base_url = (url.matches_about_blank() || url.matches_about_srcdoc())
         .then(|| source_document.base_url());
 
+    // This must match the same URLs as `determine_the_origin`. A document that gets the origin of
+    // the initiator without its policy container is free of its Content Security Policy.
     let inherits_policy_container = matches!(url.as_str(), "about:blank" | "about:srcdoc");
 
     let inherited_secure_context = if !target.is_top_level() {
