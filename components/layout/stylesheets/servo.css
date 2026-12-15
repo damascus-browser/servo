@@ -579,11 +579,15 @@ slot {
 /*
  * The specification has `position: absolute` here, with the snapshot containing block as
  * the containing block. This box is laid out in the document, where the viewport is what
- * `position: fixed` is relative to.
+ * `position: fixed` is relative to, as long as no ancestor is a containing block for fixed
+ * positioned boxes. The document element is one when it has a transform, for example, so
+ * this box is laid out like one of the top layer: as if it were a sibling of the document
+ * element. It is not painted with the top layer, but in a layer of its own above it.
  */
 :root::view-transition {
   position: fixed;
   inset: 0;
+  -servo-top-layer: auto !important;
 }
 
 :root::view-transition-group(*) {

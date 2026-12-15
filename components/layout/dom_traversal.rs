@@ -72,6 +72,11 @@ impl<'dom> NodeAndStyleInfo<'dom> {
         if !self.style.in_top_layer() {
             return None;
         }
+        // The root of a view transition's pseudo-element tree is laid out like the top layer
+        // is, without being an element of it.
+        if self.style.pseudo() == Some(PseudoElement::ViewTransition) {
+            return None;
+        }
         let backdrop_info = self.with_pseudo_element(context, PseudoElement::Backdrop)?;
         if matches!(backdrop_info.style.get_counters().content, Content::None) {
             return None;
