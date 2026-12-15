@@ -34,6 +34,7 @@ use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::error::{Error, ErrorResult, create_dom_exception};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::weakref::{WeakRef, WeakReferenceable};
 use crate::dom::domexception::DOMException;
 use crate::dom::eventtarget::EventTarget;
@@ -137,6 +138,12 @@ const MAX_LIVE_CODECS_OF_THREAD: usize = 4 * MAX_LIVE_CODECS;
 /// <https://w3c.github.io/webcodecs/#inactive-codec>
 const INACTIVE_AFTER: Duration = Duration::from_secs(10);
 
+/// How long a codec without unfinished work stays alive after the last event of its
+/// implementation. The implementation reports an input as processed when it has taken it,
+/// and reports the outputs for it afterwards, from its pipeline. It can not tell when it has
+/// reported all of them: codecs hold frames back, and some inputs have no output.
+const OUTPUT_GRACE_PERIOD: Duration = Duration::from_secs(1);
+
 /// How long a collection that did not make room for a codec is not repeated for.
 const FUTILE_COLLECTION_PAUSE: Duration = Duration::from_secs(2);
 
@@ -189,6 +196,12 @@ trait LiveHost {
     /// Makes the codec stop its work and let go of its interface, when its global goes
     /// away.
     fn abandon(&self);
+
+    /// Runs [`OUTPUT_GRACE_PERIOD`] after the codec was left without unfinished work.
+    fn output_grace_period_over(&self);
+
+    /// Makes a codec without unfinished work let go of its interface now.
+    fn end_output_grace_period(&self);
 }
 
 impl<T: CodecHost + WeakReferenceable + 'static> LiveHost for WeakRef<T> {
@@ -232,6 +245,33 @@ impl<T: CodecHost + WeakReferenceable + 'static> LiveHost for WeakRef<T> {
         core.in_flight.borrow_mut().clear();
         core.control_messages.borrow_mut().clear();
         core.keep_alive.borrow_mut().take();
+    }
+
+    fn output_grace_period_over(&self) {
+        let Some(host) = self.root() else {
+            return;
+        };
+        let core = host.core();
+        core.grace_period_scheduled.set(false);
+        if core.has_unfinished_work() || core.keep_alive.borrow().is_none() {
+            return;
+        }
+        let quiet_for = Instant::now().saturating_duration_since(core.last_progress.get());
+        if core.codec.borrow().is_none() || quiet_for >= OUTPUT_GRACE_PERIOD {
+            core.keep_alive.borrow_mut().take();
+        } else {
+            // There were events in the meantime, such as outputs.
+            update_keep_alive(&*host);
+        }
+    }
+
+    fn end_output_grace_period(&self) {
+        if let Some(host) = self.root() {
+            let core = host.core();
+            if !core.has_unfinished_work() {
+                core.keep_alive.borrow_mut().take();
+            }
+        }
     }
 }
 
@@ -409,11 +449,14 @@ pub(crate) struct CodecCore {
     #[ignore_malloc_size_of = "owned by the media backend"]
     codec: Rc<CodecSlot>,
     /// Keeps the interface alive while it has unfinished work: control messages to run,
-    /// inputs that the implementation has not processed, or flushes to complete. A codec
-    /// without such work that the page can not reach any more is collected, which releases
-    /// its implementation.
+    /// inputs that the implementation has not processed, or flushes to complete, and for
+    /// [`OUTPUT_GRACE_PERIOD`] after the last event of its implementation. After that, a
+    /// codec that the page can not reach any more is collected, which releases its
+    /// implementation.
     #[ignore_malloc_size_of = "a reference to this object"]
     keep_alive: DomRefCell<Option<Trusted<EventTarget>>>,
+    /// Whether [`LiveHost::output_grace_period_over`] is going to run.
+    grace_period_scheduled: Cell<bool>,
     /// Identifies the interface among the codecs of the thread.
     id: u64,
     /// When the interface last got an implementation, or an event of it.
@@ -442,6 +485,7 @@ impl CodecCore {
             in_flight: DomRefCell::new(VecDeque::new()),
             codec: Rc::new(RefCell::new(None)),
             keep_alive: DomRefCell::new(None),
+            grace_period_scheduled: Cell::new(false),
             id: LIVE_CODECS.with_borrow_mut(|live| {
                 live.next_host += 1;
                 live.next_host
@@ -492,15 +536,39 @@ impl Drop for CodecCore {
     }
 }
 
-/// Makes `host` stay alive for exactly as long as it has unfinished work.
+/// Makes `host` stay alive for as long as it has unfinished work, and while outputs of work
+/// that its implementation took can still be on their way: see [`OUTPUT_GRACE_PERIOD`].
 fn update_keep_alive<T: CodecHost + 'static>(host: &T) {
     let core = host.core();
-    let mut keep_alive = core.keep_alive.borrow_mut();
-    if !core.has_unfinished_work() {
-        keep_alive.take();
-    } else if keep_alive.is_none() {
-        *keep_alive = Some(Trusted::new(host.upcast::<EventTarget>()));
+    if core.has_unfinished_work() {
+        let mut keep_alive = core.keep_alive.borrow_mut();
+        if keep_alive.is_none() {
+            *keep_alive = Some(Trusted::new(host.upcast::<EventTarget>()));
+        }
+        return;
     }
+    if core.keep_alive.borrow().is_none() {
+        return;
+    }
+    // Without an implementation there are no outputs to come.
+    if core.codec.borrow().is_none() {
+        core.keep_alive.borrow_mut().take();
+        return;
+    }
+    if core.grace_period_scheduled.replace(true) {
+        return;
+    }
+    let id = core.id;
+    host.global().run_steps_after_a_timeout(
+        DOMString::from_static("webcodecs-output-grace-period"),
+        OUTPUT_GRACE_PERIOD.as_millis() as i64,
+        move |_, _| {
+            let host = LIVE_CODECS.with_borrow(|live| live.hosts.get(&id).cloned());
+            if let Some(host) = host {
+                host.output_grace_period_over();
+            }
+        },
+    );
 }
 
 /// Implemented by the four codec interfaces.
@@ -578,6 +646,13 @@ fn ensure_codec<T: CodecHost + 'static>(cx: &mut JSContext, host: &T) -> Result<
         });
         if !collected && !futile {
             collected = true;
+            // Short of codecs, the ones without unfinished work are not kept for outputs
+            // that may still come.
+            let hosts: Vec<Rc<dyn LiveHost>> =
+                LIVE_CODECS.with_borrow(|live| live.hosts.values().cloned().collect());
+            for host in hosts {
+                host.end_output_grace_period();
+            }
             collect_garbage(cx);
             continue;
         }
