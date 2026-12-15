@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::ops::ControlFlow;
 use std::{ffi, ptr, slice};
 
 use js::context::JSContext;
@@ -19,8 +20,8 @@ use js::rust::wrappers2::{
     JS_NewStringCopyN, UnwrapObjectDynamic,
 };
 use js::rust::{
-    HandleId, HandleObject, HandleValue, MutableHandleValue, ToString, get_object_class,
-    is_dom_class, is_dom_object, maybe_wrap_value,
+    ForOfIterationFailure, HandleId, HandleObject, HandleValue, MutableHandleValue, ToString,
+    for_of, get_object_class, is_dom_class, is_dom_object, maybe_wrap_value,
 };
 use keyboard_types::Modifiers;
 use num_traits::Float;
@@ -524,6 +525,50 @@ where
             },
             ConversionResult::Failure(msg) => ConversionResult::Failure(msg),
         })
+    }
+}
+
+/// Convert a JS value to a `sequence<object>` argument.
+///
+/// This is what `Vec::<*mut JSObject>::from_jsval` does, except that the objects that were
+/// already read stay rooted while the rest of the sequence is iterated. Iterating runs the
+/// iterator and the getters of the page, which can make the collector move or free an
+/// object that is only referred to by a plain vector of pointers.
+///
+/// Nothing can trigger a collection between this function returning and the caller rooting
+/// the result, which the generated bindings do in the next statement.
+pub fn object_sequence_from_jsval(
+    cx: &mut JSContext,
+    value: HandleValue,
+) -> Result<ConversionResult<Vec<*mut JSObject>>, ()> {
+    if !value.is_object() {
+        return Ok(ConversionResult::Failure(c"Value is not an object".into()));
+    }
+
+    let mut objects: RootedTraceableBox<Vec<Box<Heap<*mut JSObject>>>> =
+        RootedTraceableBox::new(Vec::new());
+    let result = for_of(cx, value, |cx, element| {
+        let conversion_result = <*mut JSObject>::from_jsval(cx, element, ())
+            .map_err(|_| ForOfIterationFailure::JSFailed)?;
+        match conversion_result {
+            ConversionResult::Success(object) => objects.push(Heap::boxed(object)),
+            ConversionResult::Failure(error) => return Err(ForOfIterationFailure::Other(error)),
+        }
+        Ok(ControlFlow::Continue(()))
+    });
+
+    match result {
+        Ok(_) => Ok(ConversionResult::Success(
+            objects.iter().map(|object| object.get()).collect(),
+        )),
+        Err(ForOfIterationFailure::ValueIsNotIterable) => {
+            Ok(ConversionResult::Failure(c"Value is not iterable".into()))
+        },
+        Err(ForOfIterationFailure::JSFailed) => Err(()),
+        Err(ForOfIterationFailure::Other(error)) => {
+            throw_type_error(cx, error.as_ref());
+            Err(())
+        },
     }
 }
 

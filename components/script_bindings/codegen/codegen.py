@@ -944,6 +944,16 @@ def getJSToNativeConversionInfo(
             declType = CGWrapper(declType, pre="Option<", post=" >")
 
         templateBody = fromJSValTemplate(config, failOrPropagate, exceptionCode)
+        if type.isSequence() and not type.nullable() and innerInfo.declType.define() == "*mut JSObject":
+            # The generic conversion collects the objects into a plain vector while it
+            # iterates the sequence, which runs script. This one keeps them rooted until
+            # the whole sequence has been read.
+            assert config == "()"
+            templateBody = templateBody.replace(
+                "FromJSValConvertible::from_jsval(cx, ${val}, ())",
+                "crate::conversions::object_sequence_from_jsval(cx, ${val})",
+            )
+            assert "object_sequence_from_jsval" in templateBody
 
         return handleOptional(templateBody, declType, handleDefault("None"))
 
