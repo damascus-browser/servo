@@ -840,10 +840,15 @@ impl Element {
 
         // Step 7. If element’s custom element state is "precustomized" or "custom",
         // then set shadow’s available to element internals to true.
-        if matches!(
-            self.get_custom_element_state(),
-            CustomElementState::Precustomized | CustomElementState::Custom
-        ) {
+        //
+        // The shadow tree of a user agent widget is not the element's own, and nothing of
+        // it is for the page to see, including when the widget is on a custom element.
+        if !shadow_root.is_user_agent_widget() &&
+            matches!(
+                self.get_custom_element_state(),
+                CustomElementState::Precustomized | CustomElementState::Custom
+            )
+        {
             shadow_root.set_available_to_element_internals(true);
         }
 

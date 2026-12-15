@@ -747,8 +747,9 @@ pub enum ImageUpdate {
     UpdateImageForAnimation(ImageKey, ImageDescriptor),
     /// Register an image that the renderer fills in itself, with the contents of a
     /// stacking context of a display list. This is used for the captured images of
-    /// view transitions.
-    AddSnapshotImage(ImageKey),
+    /// view transitions, and the image belongs to the given pipeline: it is deleted when the
+    /// pipeline goes away, if not before.
+    AddSnapshotImage(ImageKey, PipelineId),
     /// Delete an image registered with [`ImageUpdate::AddSnapshotImage`].
     DeleteSnapshotImage(ImageKey),
 }
@@ -774,7 +775,7 @@ impl Debug for ImageUpdate {
                 .field(image_key)
                 .field(image_desc)
                 .finish(),
-            Self::AddSnapshotImage(image_key) => {
+            Self::AddSnapshotImage(image_key, _) => {
                 f.debug_tuple("AddSnapshotImage").field(image_key).finish()
             },
             Self::DeleteSnapshotImage(image_key) => f

@@ -57,6 +57,10 @@ pub(crate) struct HTMLStyleElement {
     any_failed_load: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#dom-style-blocking>
     blocking: MutNullableDom<DOMTokenList>,
+    /// Whether the engine made this element for a style sheet of its own, in the shadow tree
+    /// of a user agent widget, rather than the page or its parser. The Content Security
+    /// Policy of the page does not apply to such a style sheet.
+    is_user_agent_style: Cell<bool>,
 }
 
 impl HTMLStyleElement {
@@ -76,7 +80,15 @@ impl HTMLStyleElement {
             pending_loads: Cell::new(0),
             any_failed_load: Cell::new(false),
             blocking: Default::default(),
+            is_user_agent_style: Cell::new(false),
         }
+    }
+
+    /// Mark this element as one that the engine made for a style sheet of its own. See
+    /// [`Self::is_user_agent_style`]. This is for an element that the page cannot reach, and
+    /// before the element has any content.
+    pub(crate) fn set_is_user_agent_style(&self) {
+        self.is_user_agent_style.set(true);
     }
 
     pub(crate) fn new(
@@ -135,9 +147,9 @@ impl HTMLStyleElement {
         let doc = self.owner_document();
         let global = &self.owner_global();
         //
-        // The style elements of user agent widgets are not the page's, so its policy does
-        // not apply to them.
-        if !node.is_in_ua_widget() &&
+        // A style element that the engine made for itself is not the page's, so its policy
+        // does not apply to it. That is only so while it is where the engine put it.
+        if !(self.is_user_agent_style.get() && node.is_in_ua_widget()) &&
             global.call_on_csp_list(|csp_list| {
             csp_list.should_elements_inline_type_behavior_be_blocked(
                 cx,

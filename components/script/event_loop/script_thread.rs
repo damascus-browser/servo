@@ -3426,6 +3426,7 @@ impl ScriptThread {
             }
 
             document.event_handler().clear_custom_cursors();
+            document.abandon_view_transitions(cx);
             let window = document.window();
 
             if !document.window_detached() {

@@ -374,6 +374,10 @@ impl<'dom> LayoutDom<'dom, Node> {
 
     #[expect(unsafe_code)]
     pub(crate) fn implemented_pseudo_element(&self) -> Option<PseudoElement> {
+        // An element is only a pseudo-element where the engine put it.
+        if !self.is_in_ua_widget() {
+            return None;
+        }
         unsafe {
             self.unsafe_get()
                 .get_rare_data()
@@ -385,6 +389,9 @@ impl<'dom> LayoutDom<'dom, Node> {
 
     #[expect(unsafe_code)]
     pub(crate) fn view_transition_image(&self) -> Option<ViewTransitionImage> {
+        if !self.is_in_ua_widget() {
+            return None;
+        }
         unsafe {
             self.unsafe_get()
                 .get_rare_data()

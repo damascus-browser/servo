@@ -898,6 +898,9 @@ impl Document {
         // > "Whenever the unloading document cleanup steps run with a document, fully exit fullscreen document."
         self.overlay_handler().fully_exit_fullscreen(cx);
 
+        // Nothing renders this document from here on.
+        self.abandon_view_transitions(cx);
+
         // Step 1. Let window be document's relevant global object.
         // Step 2. For each WebSocket object webSocket whose relevant global object is window, make disappear webSocket.
         if self.close_outstanding_websockets() {
@@ -1222,6 +1225,11 @@ impl Document {
         assert!(self.has_browsing_context);
         if activity == self.activity.get() {
             return;
+        }
+
+        // This is while the document can still be rendered.
+        if activity != DocumentActivity::FullyActive {
+            self.abandon_view_transitions(cx);
         }
 
         // Set the document's activity level, reflow if necessary, and suspend or resume timers.

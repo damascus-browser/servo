@@ -2284,6 +2284,10 @@ impl Node {
     }
 
     pub(crate) fn implemented_pseudo_element(&self) -> Option<PseudoElement> {
+        // An element is only a pseudo-element where the engine put it.
+        if !self.is_in_ua_widget() {
+            return None;
+        }
         self.rare_data
             .borrow()
             .as_ref()

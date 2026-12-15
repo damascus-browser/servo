@@ -97,6 +97,11 @@ pub(crate) struct Painter {
     /// given epoch has been rendered. See `PaintMessage::NotifyWhenEpochIsRendered`.
     pending_rendered_epoch_notifications: Vec<(PipelineId, WebRenderEpoch)>,
 
+    /// The snapshot images that each pipeline has, see [`ImageUpdate::AddSnapshotImage`].
+    /// What is left of them when a pipeline goes away is deleted then, as these images are
+    /// textures that nothing else would ever free.
+    snapshot_images: FxHashMap<PipelineId, Vec<ImageKey>>,
+
     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
     refresh_driver: Rc<BaseRefreshDriver>,
 
@@ -289,6 +294,7 @@ impl Painter {
             needs_repaint: Cell::default(),
             pending_frames: Default::default(),
             pending_rendered_epoch_notifications: Default::default(),
+            snapshot_images: Default::default(),
             screenshot_taker: Default::default(),
             refresh_driver,
             animation_refresh_driver_observer,
@@ -465,6 +471,25 @@ impl Painter {
         self.pending_rendered_epoch_notifications
             .push((pipeline_id, WebRenderEpoch(epoch.0)));
         self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
+    }
+
+    /// Let go of what is kept for a pipeline whose display list the given transaction
+    /// removes from the scene: its snapshot images, which only that display list could
+    /// refer to, and what it waited to be told.
+    fn forget_pipeline_in_transaction(
+        &mut self,
+        pipeline_id: PipelineId,
+        transaction: &mut Transaction,
+    ) {
+        for image_key in self
+            .snapshot_images
+            .remove(&pipeline_id)
+            .unwrap_or_default()
+        {
+            transaction.delete_snapshot_image(SnapshotImageKey(image_key));
+        }
+        self.pending_rendered_epoch_notifications
+            .retain(|(other_pipeline_id, _)| *other_pipeline_id != pipeline_id);
     }
 
     /// Tell the constellation about the pipelines that were waiting for one of their
@@ -985,6 +1010,7 @@ impl Painter {
         if fully_exited {
             let mut transaction = Transaction::new();
             transaction.remove_pipeline(pipeline_id.into());
+            self.forget_pipeline_in_transaction(pipeline_id, &mut transaction);
             self.send_transaction(transaction);
         }
     }
@@ -1245,11 +1271,27 @@ impl Painter {
                     }
                     txn.update_image(key, desc, data.into(), &DirtyRect::All)
                 },
-                ImageUpdate::AddSnapshotImage(key) => {
+                ImageUpdate::AddSnapshotImage(key, pipeline_id) => {
+                    self.snapshot_images
+                        .entry(pipeline_id)
+                        .or_default()
+                        .push(key);
                     txn.add_snapshot_image(SnapshotImageKey(key));
                 },
                 ImageUpdate::DeleteSnapshotImage(key) => {
-                    txn.delete_snapshot_image(SnapshotImageKey(key));
+                    // Only what is still there is deleted: the images of a pipeline that
+                    // went away are gone already.
+                    let mut found = false;
+                    self.snapshot_images.retain(|_, keys| {
+                        if let Some(index) = keys.iter().position(|other| *other == key) {
+                            keys.swap_remove(index);
+                            found = true;
+                        }
+                        !keys.is_empty()
+                    });
+                    if found {
+                        txn.delete_snapshot_image(SnapshotImageKey(key));
+                    }
                 },
                 ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
                     let Some(image) = self.animation_image_cache.get(&image_key) else {
@@ -1404,6 +1446,7 @@ impl Painter {
         let mut transaction = Transaction::new();
         for pipeline_id in webview_renderer.pipelines.keys() {
             transaction.remove_pipeline(pipeline_id.into());
+            self.forget_pipeline_in_transaction(*pipeline_id, &mut transaction);
         }
         self.send_transaction(transaction);
 

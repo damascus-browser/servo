@@ -23,8 +23,8 @@ use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::HandleValue;
 use layout_api::{
-    QueryMsg, ReflowPhasesRun, ViewTransitionCaptures, ViewTransitionElement,
-    ViewTransitionElements, ViewTransitionImage,
+    QueryMsg, ReflowPhasesRun, ViewTransitionCaptures, ViewTransitionCoverImage,
+    ViewTransitionElement, ViewTransitionImage,
 };
 use paint_api::ImageUpdate;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -58,6 +58,7 @@ use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::document::{Document, RenderingUpdateReason};
 use crate::dom::element::element::Element;
 use crate::dom::element::{CustomElementCreationMode, ElementCreator};
+use crate::dom::html::document_metadata::htmlstyleelement::HTMLStyleElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeDamage, from_untrusted_node_address};
 use crate::dom::promise::Promise;
@@ -76,6 +77,17 @@ const CAPTURE_TIMEOUT_MS: i64 = 2000;
 /// <https://drafts.csswg.org/css-view-transitions-1/#skip-a-transition-after-a-timeout>.
 const UPDATE_CALLBACK_TIMEOUT_MS: i64 = 4000;
 
+/// The longest side of a captured image in device pixels, which is the largest surface that
+/// WebRender renders (its `MAX_SURFACE_SIZE`). It scales a larger element down to that.
+const MAX_IMAGE_SIDE: f32 = 4096.;
+
+/// How many times the area of the snapshot containing block the images of one state of a
+/// transition can cover together. The images are textures of four bytes for each device
+/// pixel that the renderer keeps for as long as the transition lasts, and a page decides how
+/// many elements it names and how large they are. The budget is never less than one image
+/// of [`MAX_IMAGE_SIDE`] squared, which is 64 MB.
+const IMAGE_AREA_BUDGET_IN_VIEWPORTS: f64 = 8.;
+
 /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-phase>
 #[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Ord, PartialEq, PartialOrd)]
 enum Phase {
@@ -85,10 +97,10 @@ enum Phase {
     Done,
 }
 
-/// Where a transition is in capturing the images of its old state.
+/// Where a transition is in capturing the images of one of its two states.
 #[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
 enum CaptureState {
-    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-the-old-state> has not run.
+    /// Nothing was done to capture the images.
     NotStarted,
     /// The elements to capture are known to layout, which captures them in the display list
     /// of the rendering update that is in progress.
@@ -96,7 +108,7 @@ enum CaptureState {
     /// Waiting for the renderer to render the display list of this epoch, which is when the
     /// images exist.
     WaitingForEpoch(Epoch),
-    /// The images of the old state exist.
+    /// The images exist, or are no longer waited for.
     Captured,
 }
 
@@ -175,11 +187,18 @@ impl CapturedGeometry {
     }
 }
 
-/// The node of an element that layout found. Layout only knows about nodes that are in the
-/// document, and nothing ran between then and now that could have removed them.
-#[expect(unsafe_code)]
-fn node_of(element: &ViewTransitionElement) -> DomRoot<Node> {
-    unsafe { from_untrusted_node_address(element.node) }
+/// A rendered element with a view transition name: what layout knows about it, and its node.
+struct NamedElement {
+    layout: ViewTransitionElement,
+    node: DomRoot<Node>,
+}
+
+/// The rendered elements of a document that have a view transition name, in the order that
+/// their `::view-transition-group()` pseudo-elements go in.
+struct NamedElements {
+    /// <https://drafts.csswg.org/css-view-transitions-1/#snapshot-containing-block>
+    snapshot_containing_block_size: (f32, f32),
+    elements: Vec<NamedElement>,
 }
 
 /// <https://drafts.csswg.org/css-view-transitions-1/#captured-element>
@@ -267,8 +286,14 @@ pub(crate) struct ViewTransition {
     /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-phase>
     #[no_trace]
     phase: Cell<Phase>,
+    /// Where this transition is in capturing the images of its old state.
     #[no_trace]
     capture_state: Cell<CaptureState>,
+    /// Where this transition is in capturing the images of its new state for the first
+    /// time, which starts when its update callback is done. The pseudo-element tree is
+    /// only shown once these images exist, see [`Self::activate`].
+    #[no_trace]
+    new_capture_state: Cell<CaptureState>,
     /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-initial-snapshot-containing-block-size>
     initial_snapshot_containing_block_size: Cell<(f32, f32)>,
     /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-named-elements>,
@@ -361,6 +386,7 @@ impl ViewTransition {
                 finished: finished.to_traced(),
                 phase: Cell::new(Phase::PendingCapture),
                 capture_state: Cell::new(CaptureState::NotStarted),
+                new_capture_state: Cell::new(CaptureState::NotStarted),
                 initial_snapshot_containing_block_size: Cell::new((0., 0.)),
                 named_elements: Default::default(),
                 transition_root: Default::default(),
@@ -379,16 +405,68 @@ impl ViewTransition {
     /// Bring style and layout up to date, and find the elements that have a view transition
     /// name, in the order that their `::view-transition-group()` pseudo-elements go in.
     ///
-    /// The elements of the pseudo-element tree itself never take part in a transition.
-    fn query_elements(&self, cx: &mut JSContext) -> ViewTransitionElements {
+    /// This is `None` for a document that is not fully active, which has no layout to bring
+    /// up to date. The elements of the pseudo-element tree itself never take part in a
+    /// transition.
+    #[expect(unsafe_code)]
+    fn query_elements(&self, cx: &mut JSContext) -> Option<NamedElements> {
+        // `Window::reflow` does nothing for a document that is not fully active, and layout
+        // would then answer from the fragment tree of an earlier reflow, whose nodes may be
+        // gone.
+        if !self.document.is_fully_active() {
+            return None;
+        }
         let window = self.document.window();
         window.layout_reflow(cx, QueryMsg::BoxArea);
-        let mut elements = window.layout().query_view_transition_elements();
-        elements.elements.retain(|element| {
-            let node = node_of(element);
-            !node.is_in_ua_widget()
-        });
-        elements
+        let queried = window.layout().query_view_transition_elements();
+        let elements = queried
+            .elements
+            .into_iter()
+            .filter_map(|layout| {
+                // SAFETY: The reflow right above ran, as the document is fully active, so
+                // the fragment tree that these addresses are from is the one of the DOM as
+                // it is now. Its nodes are all in the document, and nothing has run since
+                // that could have removed one of them. The nodes are rooted from here on.
+                let node = unsafe { from_untrusted_node_address(layout.node) };
+                (!node.is_in_ua_widget()).then_some(NamedElement { layout, node })
+            })
+            .collect();
+        Some(NamedElements {
+            snapshot_containing_block_size: queried.snapshot_containing_block_size,
+            elements,
+        })
+    }
+
+    /// Whether images of the given sizes in CSS pixels, for one state of this transition, are
+    /// more than a transition gets to keep in the renderer. See
+    /// [`IMAGE_AREA_BUDGET_IN_VIEWPORTS`].
+    fn exceeds_image_budget(
+        &self,
+        sizes: impl Iterator<Item = (f32, f32)>,
+        snapshot_containing_block_size: (f32, f32),
+    ) -> bool {
+        let scale = self.document.window().device_pixel_ratio().get();
+        let area = |(width, height): (f32, f32)| {
+            let side = |length: f32| f64::from((length * scale).clamp(0., MAX_IMAGE_SIDE));
+            side(width) * side(height)
+        };
+        let budget = (IMAGE_AREA_BUDGET_IN_VIEWPORTS * area(snapshot_containing_block_size))
+            .max(f64::from(MAX_IMAGE_SIDE * MAX_IMAGE_SIDE));
+        sizes.map(area).sum::<f64>() > budget
+    }
+
+    /// Ask the renderer for the images that the given keys are for.
+    fn add_snapshot_images(&self, image_keys: impl Iterator<Item = ImageKey>) {
+        let window = self.document.window();
+        let pipeline_id = window.pipeline_id();
+        let image_updates: Vec<_> = image_keys
+            .map(|image_key| ImageUpdate::AddSnapshotImage(image_key, pipeline_id))
+            .collect();
+        if !image_updates.is_empty() {
+            window
+                .paint_api()
+                .update_images(window.webview_id().into(), image_updates.into());
+        }
     }
 
     /// <https://drafts.csswg.org/css-view-transitions-1/#setup-view-transition>
@@ -452,7 +530,7 @@ impl ViewTransition {
     /// <https://drafts.csswg.org/css-view-transitions-1/#capture-the-old-state>
     fn capture_the_old_state(&self, cx: &mut JSContext) -> Result<(), ()> {
         let window = self.document.window();
-        let elements = self.query_elements(cx);
+        let elements = self.query_elements(cx).ok_or(())?;
 
         // Step 5. If the snapshot containing block size exceeds an implementation-defined
         // maximum, then return failure.
@@ -474,15 +552,24 @@ impl ViewTransition {
         let mut capture_elements = Vec::new();
         for element in elements.elements.iter() {
             // Step 7.2. If element has more than one box fragment, then continue.
-            if element.fragment_count > 1 {
+            if element.layout.fragment_count > 1 {
                 continue;
             }
             // Step 7.5. If usedTransitionNames contains transitionName, then: [..] return
             // failure.
-            if !used_transition_names.insert(element.name.clone()) {
+            if !used_transition_names.insert(element.layout.name.clone()) {
                 return Err(());
             }
             capture_elements.push(element);
+        }
+
+        // <https://drafts.csswg.org/css-view-transitions-1/#capture-the-image> may fail,
+        // > for example if it would require a significant amount of memory.
+        let sizes = capture_elements
+            .iter()
+            .map(|element| (element.layout.width, element.layout.height));
+        if self.exceeds_image_budget(sizes, elements.snapshot_containing_block_size) {
+            return Err(());
         }
 
         // Step 8. For each element in captureElements:
@@ -490,52 +577,46 @@ impl ViewTransition {
             paint_snapshots_in_place: true,
             ..Default::default()
         };
-        let mut image_updates = Vec::new();
+        let image_cache = window.image_cache();
+        let mut image_keys = Vec::new();
         let mut named_elements = Vec::new();
         for element in capture_elements {
             // Step 8.2. Set capture’s old image to the result of capturing the image of
             // element.
-            let Some(image_key) = window
-                .paint_api()
-                .generate_image_key_blocking(window.webview_id())
-            else {
-                self.state()
-                    .delete_images(captures.root.iter().chain(captures.elements.values()));
-                return Err(());
-            };
-            image_updates.push(ImageUpdate::AddSnapshotImage(image_key));
-            if element.is_root {
+            //
+            // Nothing was asked of the renderer for the keys so far, so there is nothing to
+            // undo if there is no key for this one.
+            let image_key = image_cache.get_image_key().ok_or(())?;
+            image_keys.push(image_key);
+            if element.layout.is_root {
                 captures.root = Some(image_key);
             } else {
-                let node = node_of(element);
-                captures.elements.insert(node.to_opaque(), image_key);
+                captures
+                    .elements
+                    .insert(element.node.to_opaque(), image_key);
             }
 
             named_elements.push(CapturedElement {
-                name: element.name.clone(),
+                name: element.layout.name.clone(),
                 // Step 8.4. Set capture’s old width to originalRect’s width.
                 // Step 8.5. Set capture’s old height to originalRect’s height.
                 old_image: Some(ViewTransitionImage {
                     image_key,
-                    width: element.width,
-                    height: element.height,
+                    width: element.layout.width,
+                    height: element.layout.height,
                 }),
                 // Step 8.6. Set capture’s old transform to a <transform-function> that
                 // would map element’s border box from the snapshot containing block origin
                 // to its current visual position.
                 // Steps 8.7 to 8.12. Set capture's old writing-mode [..]
-                old_geometry: Some(CapturedGeometry::new(element)),
+                old_geometry: Some(CapturedGeometry::new(&element.layout)),
                 new_element: None,
                 new_image_key: None,
                 new_pseudo_element: None,
             });
         }
 
-        if !image_updates.is_empty() {
-            window
-                .paint_api()
-                .update_images(window.webview_id().into(), image_updates.into());
-        }
+        self.add_snapshot_images(image_keys.into_iter());
         *self.named_elements.borrow_mut() = named_elements;
         window.layout().set_view_transition_captures(Some(captures));
         self.capture_state.set(CaptureState::WaitingForDisplayList);
@@ -655,7 +736,10 @@ impl ViewTransition {
                     // > 1. If transition’s phase is "done", then return.
                     //
                     // A transition that is animating is not waiting for its callback.
-                    if transition.phase.get() != Phase::UpdateCallbackCalled {
+                    // Neither is one whose callback is done, and which is about to animate.
+                    if transition.phase.get() != Phase::UpdateCallbackCalled
+                        || transition.new_capture_state.get() != CaptureState::NotStarted
+                    {
                         return;
                     }
                     // > 2. Skip transition with a "TimeoutError" DOMException.
@@ -670,36 +754,119 @@ impl ViewTransition {
         }
     }
 
+    /// Skip this transition because of what its document or its elements have become.
+    fn skip_with_invalid_state(&self, cx: &mut JSContext, message: &str) {
+        self.skip(
+            cx,
+            SkipReason::Error(Error::InvalidState(Some(message.into()))),
+        );
+    }
+
     /// <https://drafts.csswg.org/css-view-transitions-1/#activate-view-transition>
+    ///
+    /// This is in two parts, with one frame in between. The image of a new element is a
+    /// snapshot that the renderer makes of the element as part of a frame, and an image item
+    /// that shows it gets what the snapshot was one frame earlier (see
+    /// [`DocumentViewTransitions::live_images_epoch`]). A pseudo-element tree shown in the
+    /// same frame as the first snapshots would be one without new images: the old images
+    /// would fade out over nothing. So this part has the renderer make the new images in a
+    /// frame that looks like the old state, which is what is on screen: the old images are
+    /// painted over the document, where they were captured. The pseudo-element tree and its
+    /// animations start with the frame after that, in [`Self::finish_activating`].
     fn activate(&self, cx: &mut JSContext) {
         // Step 1. If transition’s phase is "done", then return.
         if self.phase.get() == Phase::Done {
             return;
         }
+        debug_assert_eq!(self.new_capture_state.get(), CaptureState::NotStarted);
 
-        // Step 2. Set transition’s relevant global object’s associated document’s rendering
-        // suppression for view transitions to false.
-        self.state().rendering_suppressed.set(false);
+        // A document that is no longer fully active is not rendered, and its transition
+        // should be gone already.
+        let Some(elements) = self.query_elements(cx) else {
+            return self.skip_with_invalid_state(cx, "The document is not fully active");
+        };
 
         // Step 3. If transition’s initial snapshot containing block size is not equal to
         // the snapshot containing block size, then skip transition with an
         // "InvalidStateError" DOMException in transition’s relevant Realm, and return.
-        let elements = self.query_elements(cx);
         if elements.snapshot_containing_block_size
             != self.initial_snapshot_containing_block_size.get()
         {
-            return self.skip(
+            return self.skip_with_invalid_state(
                 cx,
-                SkipReason::Error(Error::InvalidState(Some(
-                    "The viewport was resized during the view transition".into(),
-                ))),
+                "The viewport was resized during the view transition",
             );
         }
 
         // Step 4. Capture the new state for transition. If failure is returned, then skip
         // transition with an "InvalidStateError" DOMException in transition’s relevant
         // Realm, and return.
-        //
+        let Ok(captures) = self.capture_the_new_state(&elements) else {
+            return self.skip_with_invalid_state(
+                cx,
+                "Could not capture the new state of the view transition",
+            );
+        };
+
+        // The rendering of the document stays suppressed for this one frame, which is given
+        // to the renderer here.
+        let state = self.state();
+        let document = &*self.document;
+        document
+            .window()
+            .layout()
+            .set_view_transition_captures(Some(captures));
+        self.new_capture_state
+            .set(CaptureState::WaitingForDisplayList);
+        state.watching_rendering_updates.set(true);
+        document.update_the_rendering_outside_of_a_rendering_update(cx);
+        if self.phase.get() == Phase::Done {
+            return;
+        }
+        // Without a display list there is no frame to wait for.
+        if self.new_capture_state.get() == CaptureState::WaitingForDisplayList {
+            return self.finish_activating(cx);
+        }
+
+        // Nothing is rendered at all when the window of the document is occluded, for
+        // instance. The transition goes on without that frame then.
+        let transition = Trusted::new(self);
+        self.global().run_steps_after_a_timeout(
+            DOMString::from("view-transition-new-capture"),
+            CAPTURE_TIMEOUT_MS,
+            move |cx, _| transition.root().finish_activating(cx),
+        );
+    }
+
+    /// The rest of <https://drafts.csswg.org/css-view-transitions-1/#activate-view-transition>,
+    /// once the images of the new state exist. See [`Self::activate`].
+    fn finish_activating(&self, cx: &mut JSContext) {
+        if self.phase.get() != Phase::UpdateCallbackCalled
+            || matches!(
+                self.new_capture_state.get(),
+                CaptureState::NotStarted | CaptureState::Captured
+            )
+        {
+            return;
+        }
+        self.new_capture_state.set(CaptureState::Captured);
+
+        // Step 2. Set transition’s relevant global object’s associated document’s rendering
+        // suppression for view transitions to false.
+        self.state().rendering_suppressed.set(false);
+
+        let Some(elements) = self.query_elements(cx) else {
+            return self.skip_with_invalid_state(cx, "The document is not fully active");
+        };
+        if elements.snapshot_containing_block_size
+            != self.initial_snapshot_containing_block_size.get()
+        {
+            return self.skip_with_invalid_state(
+                cx,
+                "The viewport was resized during the view transition",
+            );
+        }
+
         // Step 5. For each capturedElement of transition’s named elements' values: If
         // capturedElement’s new element is not null, then set capturedElement’s new
         // element’s captured in a view transition to true.
@@ -710,15 +877,12 @@ impl ViewTransition {
         // skip the view transition for transition with an "InvalidStateError" DOMException
         // in transition’s relevant Realm, and return.
         let result = self
-            .capture_the_new_state(&elements)
-            .and_then(|_| self.setup_transition_pseudo_elements(cx))
+            .setup_transition_pseudo_elements(cx)
             .and_then(|_| self.update_pseudo_element_styles(cx, &elements));
         if result.is_err() {
-            return self.skip(
+            return self.skip_with_invalid_state(
                 cx,
-                SkipReason::Error(Error::InvalidState(Some(
-                    "Could not capture the new state of the view transition".into(),
-                ))),
+                "Could not capture the new state of the view transition",
             );
         }
 
@@ -738,19 +902,30 @@ impl ViewTransition {
     }
 
     /// <https://drafts.csswg.org/css-view-transitions-1/#capture-the-new-state>
-    fn capture_the_new_state(&self, elements: &ViewTransitionElements) -> Result<(), ()> {
+    ///
+    /// Returns what layout is to capture for the frame in which the renderer first makes the
+    /// images of the new elements: these elements, under the images of the old state. See
+    /// [`Self::activate`].
+    fn capture_the_new_state(
+        &self,
+        elements: &NamedElements,
+    ) -> Result<ViewTransitionCaptures, ()> {
         let mut named_elements = self.named_elements.borrow_mut();
         let mut used_transition_names = FxHashSet::default();
+        let mut captures = ViewTransitionCaptures::default();
+        let image_cache = self.document.window().image_cache();
+        let mut image_keys = Vec::new();
+        let mut sizes = Vec::new();
 
         // Step 4. For each element of every element that is connected, and has a node
         // document equal to document, in paint order:
         for element in elements.elements.iter() {
             // Step 4.4. If element has more than one box fragment, then continue.
-            if element.fragment_count > 1 {
+            if element.layout.fragment_count > 1 {
                 continue;
             }
             // Step 4.5. If usedTransitionNames contains transitionName, then return failure.
-            if !used_transition_names.insert(element.name.clone()) {
+            if !used_transition_names.insert(element.layout.name.clone()) {
                 return Err(());
             }
 
@@ -758,10 +933,10 @@ impl ViewTransition {
             // namedElements[transitionName] to a new captured element struct.
             let index = named_elements
                 .iter()
-                .position(|captured_element| captured_element.name == element.name)
+                .position(|captured_element| captured_element.name == element.layout.name)
                 .unwrap_or_else(|| {
                     named_elements.push(CapturedElement {
-                        name: element.name.clone(),
+                        name: element.layout.name.clone(),
                         old_image: None,
                         old_geometry: None,
                         new_element: None,
@@ -772,24 +947,57 @@ impl ViewTransition {
                 });
 
             // Step 4.8. Set namedElements[transitionName]'s new element to element.
-            let node = node_of(element);
-            let Some(new_element) = node.downcast::<Element>() else {
+            let Some(new_element) = element.node.downcast::<Element>() else {
                 return Err(());
             };
-            named_elements[index].new_element = Some(Dom::from_ref(new_element));
+            let captured_element = &mut named_elements[index];
+            captured_element.new_element = Some(Dom::from_ref(new_element));
+
+            // The image of the new element is one that the renderer makes again in each
+            // frame, see `Self::update_pseudo_element_styles`.
+            let image_key = image_cache.get_image_key().ok_or(())?;
+            captured_element.new_image_key = Some(image_key);
+            image_keys.push(image_key);
+            sizes.push((element.layout.width, element.layout.height));
+            if element.layout.is_root {
+                captures.root = Some(image_key);
+            } else {
+                captures
+                    .elements
+                    .insert(element.node.to_opaque(), image_key);
+            }
         }
-        Ok(())
+
+        // The keys that the renderer was not asked anything for are forgotten here: `clear`
+        // would have it delete images that it does not have otherwise, which does no harm.
+        if self.exceeds_image_budget(sizes.into_iter(), elements.snapshot_containing_block_size) {
+            return Err(());
+        }
+        self.add_snapshot_images(image_keys.into_iter());
+
+        captures.cover = named_elements
+            .iter()
+            .filter_map(|captured_element| {
+                Some(ViewTransitionCoverImage {
+                    image: captured_element.old_image?,
+                    transform: captured_element.old_geometry.as_ref()?.transform,
+                })
+            })
+            .collect();
+        Ok(captures)
     }
 
     /// <https://drafts.csswg.org/css-view-transitions-1/#setup-transition-pseudo-elements>
     fn setup_transition_pseudo_elements(&self, cx: &mut JSContext) -> Result<(), ()> {
         let document = &*self.document;
-        let window = document.window();
         let shadow_root = document.ensure_view_transition_shadow_root(cx).ok_or(())?;
         let shadow_root = shadow_root.upcast::<Node>();
-        let mut pseudo_element_nodes = FxHashSet::default();
+
+        // The tree is put together before it goes in the shadow tree, one group at a time:
+        // the work of an insertion grows with the size of the tree that it is in.
+        let mut pseudo_elements = Vec::new();
         let mut create = |cx: &mut JSContext,
-                          parent: &Node,
+                          parent: Option<&Node>,
                           local_name: LocalName,
                           id: Option<String>,
                           pseudo_element: Option<PseudoElement>|
@@ -806,44 +1014,50 @@ impl ViewTransition {
             if let Some(id) = id {
                 element.set_atomic_attribute(cx, &local_name!("id"), id.into());
             }
-            parent
-                .AppendChild(cx, element.upcast::<Node>())
-                .map_err(|_| ())?;
+            if let Some(parent) = parent {
+                parent
+                    .AppendChild(cx, element.upcast::<Node>())
+                    .map_err(|_| ())?;
+            }
             if let Some(pseudo_element) = pseudo_element {
-                element
-                    .upcast::<Node>()
-                    .set_implemented_pseudo_element(pseudo_element);
-                pseudo_element_nodes.insert(element.upcast::<Node>().to_opaque());
+                pseudo_elements.push((element.clone(), pseudo_element));
             }
             Ok(element)
         };
 
         // The rules of this transition in the dynamic view transition style sheet. They go
         // before the pseudo-element tree, so that it is never styled without them.
-        let style_element = create(cx, shadow_root, local_name!("style"), None, None)?;
+        //
+        // The page has no way to this element, and its policy for its own style elements
+        // does not apply to it. That has to be known before the element is in the tree.
+        let style_element = create(cx, None, local_name!("style"), None, None)?;
+        style_element
+            .downcast::<HTMLStyleElement>()
+            .ok_or(())?
+            .set_is_user_agent_style();
+        shadow_root
+            .AppendChild(cx, style_element.upcast::<Node>())
+            .map_err(|_| ())?;
         self.style_element.set(Some(&style_element));
 
         // Step 2. Set document’s show view transition tree to true.
         let transition_root = create(
             cx,
-            shadow_root,
+            None,
             local_name!("div"),
             None,
             Some(PseudoElement::ViewTransition),
         )?;
-        self.transition_root.set(Some(&transition_root));
 
         // Step 3. For each transitionName → capturedElement of transition’s named elements:
-        let mut image_updates = Vec::new();
         for (index, captured_element) in self.named_elements.borrow_mut().iter_mut().enumerate() {
             let name = PtName::from_atom(&captured_element.name);
 
             // Step 3.1. Let group be a new ::view-transition-group(), with its view
             // transition name set to transitionName.
-            // Step 3.2. Append group to transition’s transition root pseudo-element.
             let group = create(
                 cx,
-                transition_root.upcast(),
+                None,
                 local_name!("div"),
                 Some(format!("g{index}")),
                 Some(PseudoElement::ViewTransitionGroup(name)),
@@ -854,7 +1068,7 @@ impl ViewTransition {
             // Step 3.4. Append imagePair to group.
             let image_pair = create(
                 cx,
-                group.upcast(),
+                Some(group.upcast()),
                 local_name!("div"),
                 Some(format!("p{index}")),
                 Some(PseudoElement::ViewTransitionImagePair(name)),
@@ -868,7 +1082,7 @@ impl ViewTransition {
                 // Step 3.5.2. Append old to imagePair.
                 let old = create(
                     cx,
-                    image_pair.upcast(),
+                    Some(image_pair.upcast()),
                     local_name!("div"),
                     Some(format!("o{index}")),
                     Some(PseudoElement::ViewTransitionOld(name)),
@@ -884,29 +1098,34 @@ impl ViewTransition {
                 // Step 3.6.2. Append new to imagePair.
                 let new = create(
                     cx,
-                    image_pair.upcast(),
+                    Some(image_pair.upcast()),
                     local_name!("div"),
                     Some(format!("n{index}")),
                     Some(PseudoElement::ViewTransitionNew(name)),
                 )?;
                 captured_element.new_pseudo_element = Some(Dom::from_ref(&*new));
-
-                // The image of the new element is one that the renderer makes again in
-                // each frame, see `Self::update_pseudo_element_styles`.
-                let image_key = window
-                    .paint_api()
-                    .generate_image_key_blocking(window.webview_id())
-                    .ok_or(())?;
-                image_updates.push(ImageUpdate::AddSnapshotImage(image_key));
-                captured_element.new_image_key = Some(image_key);
             }
-        }
-        if !image_updates.is_empty() {
-            window
-                .paint_api()
-                .update_images(window.webview_id().into(), image_updates.into());
+
+            // Step 3.2. Append group to transition’s transition root pseudo-element.
+            transition_root
+                .upcast::<Node>()
+                .AppendChild(cx, group.upcast::<Node>())
+                .map_err(|_| ())?;
         }
 
+        shadow_root
+            .AppendChild(cx, transition_root.upcast::<Node>())
+            .map_err(|_| ())?;
+        self.transition_root.set(Some(&transition_root));
+
+        // An element is only a pseudo-element inside of the shadow tree of a user agent
+        // widget, which these elements are in now.
+        let mut pseudo_element_nodes = FxHashSet::default();
+        for (element, pseudo_element) in pseudo_elements {
+            let node = element.upcast::<Node>();
+            node.set_implemented_pseudo_element(pseudo_element);
+            pseudo_element_nodes.insert(node.to_opaque());
+        }
         *self.pseudo_element_nodes.borrow_mut() = pseudo_element_nodes;
         Ok(())
     }
@@ -920,15 +1139,12 @@ impl ViewTransition {
     fn update_pseudo_element_styles(
         &self,
         cx: &mut JSContext,
-        elements: &ViewTransitionElements,
+        elements: &NamedElements,
     ) -> Result<(), ()> {
         let elements_by_node: FxHashMap<OpaqueNode, &ViewTransitionElement> = elements
             .elements
             .iter()
-            .map(|element| {
-                let node = node_of(element);
-                (node.to_opaque(), element)
-            })
+            .map(|element| (element.node.to_opaque(), &element.layout))
             .collect();
 
         let mut captures = ViewTransitionCaptures::default();
@@ -1106,15 +1322,15 @@ impl ViewTransition {
         // the snapshot containing block size, then skip the view transition for transition
         // with an "InvalidStateError" DOMException in transition’s relevant Realm, and
         // return.
-        let elements = self.query_elements(cx);
+        let Some(elements) = self.query_elements(cx) else {
+            return self.skip_with_invalid_state(cx, "The document is not fully active");
+        };
         if elements.snapshot_containing_block_size
             != self.initial_snapshot_containing_block_size.get()
         {
-            return self.skip(
+            return self.skip_with_invalid_state(
                 cx,
-                SkipReason::Error(Error::InvalidState(Some(
-                    "The viewport was resized during the view transition".into(),
-                ))),
+                "The viewport was resized during the view transition",
             );
         }
 
@@ -1227,6 +1443,7 @@ impl ViewTransition {
                 .chain(captured_element.new_image_key.iter())
         }));
         self.capture_state.set(CaptureState::Captured);
+        self.new_capture_state.set(CaptureState::Captured);
 
         // Step 5. Set document’s active view transition to null.
         state.active.set(None);
@@ -1421,6 +1638,18 @@ impl Document {
             }
         }
 
+        // The same goes for the display list that first captures the new state.
+        if let Some(transition) = state.active.get() {
+            if built_display_list
+                && transition.new_capture_state.get() == CaptureState::WaitingForDisplayList
+            {
+                transition
+                    .new_capture_state
+                    .set(CaptureState::WaitingForEpoch(epoch));
+                ask_for_epoch = true;
+            }
+        }
+
         let animating = state
             .active
             .get()
@@ -1449,10 +1678,14 @@ impl Document {
         }
 
         let waiting_for_capture = state.active.get().is_some_and(|transition| {
-            matches!(
-                transition.capture_state.get(),
-                CaptureState::WaitingForDisplayList | CaptureState::WaitingForEpoch(_)
-            )
+            let is_waiting = |capture_state| {
+                matches!(
+                    capture_state,
+                    CaptureState::WaitingForDisplayList | CaptureState::WaitingForEpoch(_)
+                )
+            };
+            is_waiting(transition.capture_state.get())
+                || is_waiting(transition.new_capture_state.get())
         });
         state
             .watching_rendering_updates
@@ -1526,6 +1759,32 @@ impl Document {
             if capture_epoch <= epoch {
                 transition.old_state_was_captured(cx);
             }
+        }
+        // The frame which first makes the images of its new state was rendered.
+        if let CaptureState::WaitingForEpoch(capture_epoch) = transition.new_capture_state.get() {
+            if capture_epoch <= epoch {
+                transition.finish_activating(cx);
+            }
+        }
+    }
+
+    /// This document is about to no longer be fully active, or to go away. It is not
+    /// rendered from then on, so its active view transition has nothing to animate and
+    /// nothing would end it. See
+    /// <https://drafts.csswg.org/css-view-transitions-1/#view-transition-page-visibility-change-steps>
+    /// for the like of this.
+    ///
+    /// While this document can still give the renderer a display list, one without the
+    /// images of the transition is what lets them be deleted, as for any other transition.
+    /// The renderer deletes whatever images are left when the pipeline of this document
+    /// goes away.
+    pub(crate) fn abandon_view_transitions(&self, cx: &mut JSContext) {
+        let state = self.view_transitions();
+        if let Some(transition) = state.active.get() {
+            transition.skip_with_invalid_state(cx, "The document is no longer fully active");
+        }
+        if !state.images_to_delete.borrow().is_empty() {
+            self.update_the_rendering_outside_of_a_rendering_update(cx);
         }
     }
 

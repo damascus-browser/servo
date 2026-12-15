@@ -767,7 +767,13 @@ impl Layout for LayoutThread {
         })
     }
 
-    fn exit_now(&mut self) {}
+    fn exit_now(&mut self) {
+        // Nothing lays this document out again, and the nodes that these trees refer to
+        // are about to go away. Whatever still asks about them gets no answer, rather than
+        // the addresses of nodes that are gone.
+        self.fragment_tree.borrow_mut().take();
+        self.stacking_context_tree.borrow_mut().take();
+    }
 
     fn collect_reports(&self, reports: &mut Vec<Report>, ops: &mut MallocSizeOfOps) {
         // TODO: Measure more than just display list, stylist, and font context.

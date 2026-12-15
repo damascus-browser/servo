@@ -278,6 +278,20 @@ pub struct ViewTransitionCaptures {
     /// captures the old state looks the same as one without captures. When this is false the
     /// snapshots are only visible through the view transition pseudo-elements.
     pub paint_snapshots_in_place: bool,
+    /// Images to paint over the document, under the view transition pseudo-elements, bottom
+    /// of the paint stack first. With the images of the old state of a transition, a frame
+    /// looks like that old state while the renderer captures the new one from it.
+    pub cover: Vec<ViewTransitionCoverImage>,
+}
+
+/// An image in [`ViewTransitionCaptures::cover`].
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub struct ViewTransitionCoverImage {
+    /// The image, which is painted at its natural size.
+    pub image: ViewTransitionImage,
+    /// The transform that maps the image from the origin of the snapshot containing block to
+    /// where it is painted, as in [`ViewTransitionElement::transform`].
+    pub transform: [f32; 16],
 }
 
 /// A rendered element with a `view-transition-name`, as found by

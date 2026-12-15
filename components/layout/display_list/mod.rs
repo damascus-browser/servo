@@ -14,7 +14,7 @@ pub(crate) use clip::ClipId;
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::{FontMetrics, ShapedTextSlice, TypographicMode};
 use gradient::WebRenderGradient;
-use layout_api::{ReflowStatistics, ViewTransitionCaptures};
+use layout_api::{ReflowStatistics, ViewTransitionCaptures, ViewTransitionCoverImage};
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -45,14 +45,15 @@ use style::values::generics::rect::Rect as StyleRect;
 use style::values::specified::text::TextDecorationLine;
 use style_traits::{CSSPixel as StyloCSSPixel, DevicePixel as StyloDevicePixel};
 use webrender_api::units::{
-    DeviceIntSize, DevicePixel, LayoutPixel, LayoutRect, LayoutSideOffsets, LayoutSize,
+    DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint, LayoutRect, LayoutSideOffsets,
+    LayoutSize, LayoutTransform,
 };
 use webrender_api::{
     self as wr, BorderDetails, BorderRadius, BorderSide, BoxShadowClipMode, BuiltDisplayList,
     ClipChainId, ClipMode, ColorF, CommonItemProperties, ComplexClipRegion, ExternalScrollId,
     GlyphInstance, MixBlendMode, NinePatchBorder, NinePatchBorderSource, NormalBorder,
-    ImageKey, PrimitiveFlags, PropertyBinding, PropertyBindingKey, RasterSpace, SpatialId,
-    StackingContextFlags, TransformStyle, units,
+    ImageKey, PrimitiveFlags, PropertyBinding, PropertyBindingKey, RasterSpace,
+    ReferenceFrameKind, SpatialId, StackingContextFlags, TransformStyle, units,
 };
 use wr::LineOrientation;
 use wr::units::LayoutVector2D;
@@ -385,6 +386,12 @@ impl DisplayListBuilder<'_> {
             builder.paint_view_transition_snapshot(&snapshot);
         }
 
+        if let Some(captures) = view_transition_captures {
+            for cover_image in captures.cover.iter() {
+                builder.paint_view_transition_cover_image(cover_image);
+            }
+        }
+
         // The view transition layer paints after, and so above, everything else.
         if let Some(view_transition_layer) = &stacking_context_tree.view_transition_layer {
             PaintTraversal::traverse(view_transition_layer, &mut builder);
@@ -630,6 +637,43 @@ impl DisplayListBuilder<'_> {
             wr::ImageRendering::Auto,
             wr::AlphaType::PremultipliedAlpha,
             snapshot.image_key,
+            wr::ColorF::WHITE,
+        );
+    }
+
+    /// Paint an image of [`ViewTransitionCaptures::cover`], which is placed relative to the
+    /// snapshot containing block: it does not move with the scroll offset of the viewport.
+    fn paint_view_transition_cover_image(&mut self, cover_image: &ViewTransitionCoverImage) {
+        let pipeline_id = self.pipeline_id();
+        let spatial_id = self.wr().push_reference_frame(
+            LayoutPoint::zero(),
+            SpatialId::root_reference_frame(pipeline_id),
+            TransformStyle::Flat,
+            PropertyBinding::Value(LayoutTransform::from_array(cover_image.transform)),
+            ReferenceFrameKind::Transform {
+                is_2d_scale_translation: false,
+                should_snap: false,
+                paired_with_perspective: false,
+            },
+        );
+        self.wr().pop_reference_frame();
+
+        let rect = LayoutRect::from_size(LayoutSize::new(
+            cover_image.image.width,
+            cover_image.image.height,
+        ));
+        let common = wr::CommonItemProperties {
+            clip_rect: rect,
+            spatial_id,
+            clip_chain_id: ClipChainId::INVALID,
+            flags: PrimitiveFlags::default(),
+        };
+        self.wr().push_image(
+            &common,
+            rect,
+            wr::ImageRendering::Auto,
+            wr::AlphaType::PremultipliedAlpha,
+            cover_image.image.image_key,
             wr::ColorF::WHITE,
         );
     }
