@@ -474,7 +474,9 @@ pub(crate) fn follow_hyperlink(
         //          subject.
         let referrer_policy = hyperlink_referrer_policy(subject, relations);
         let mut load_data = load_data_for_navigation(&document, target_window, url);
-        load_data.referrer_policy = referrer_policy;
+        if referrer_policy != ReferrerPolicy::EmptyString {
+            load_data.referrer_policy = referrer_policy;
+        }
         if referrer_policy == ReferrerPolicy::NoReferrer {
             load_data.referrer = Referrer::NoReferrer;
         }

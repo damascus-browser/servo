@@ -520,6 +520,8 @@ pub(crate) fn load_data_for_navigation(
     let about_base_url = (url.matches_about_blank() || url.matches_about_srcdoc())
         .then(|| source_document.base_url());
 
+    let inherits_policy_container = matches!(url.as_str(), "about:blank" | "about:srcdoc");
+
     let inherited_secure_context = if !target.is_top_level() {
         // Whether the container of the target is in a secure context.
         target_global.inherited_secure_context()
@@ -527,6 +529,9 @@ pub(crate) fn load_data_for_navigation(
         // The URL says nothing about this, and the new document can have the origin of the
         // source.
         Some(source_global.is_secure_context())
+    } else if url.scheme() == "javascript" {
+        // The new document has the URL and the origin of the one that it replaces.
+        Some(target_global.is_secure_context())
     } else {
         // Any other top-level document does not inherit this.
         None
@@ -555,7 +560,14 @@ pub(crate) fn load_data_for_navigation(
         // This is filled in when the navigation starts.
         SandboxingFlagSet::empty(),
     );
-    load_data.policy_container = Some(source_global.policy_container());
+    // Only the documents that the script thread makes by itself for these URLs get their policy
+    // container from the initiator, and none of them is fetched. Other loads must not have it:
+    // the network layer would apply the fetch directives of its Content Security Policy, such
+    // as `connect-src`, which are not about navigations. A `javascript:` URL gets the policy
+    // container of the document that it runs in when it is evaluated.
+    if inherits_policy_container {
+        load_data.policy_container = Some(source_global.policy_container());
+    }
     load_data
 }
 
@@ -862,8 +874,19 @@ pub(crate) fn navigate_with_details(
         // cspNavigationType, initialInsertion, and navigationId.
 
         let Some(initiator_pipeline_id) = load_data.creator_pipeline_id else {
-            unreachable!("javascript: URL navigations must have a creator pipeline");
+            warn!("Ignoring a javascript: URL that no document asked for");
+            return Ok(());
         };
+        // The initial document of a popup without an opener should have an opaque origin, and
+        // then this URL would not run in it. It has the origin of the document that opened the
+        // popup here, so this is checked separately.
+        if document.is_initial_about_blank() &&
+            window_proxy.is_created_without_opener() &&
+            source_document.window().window_proxy().browsing_context_id() !=
+                window_proxy.browsing_context_id()
+        {
+            return Ok(());
+        }
         let Some(initiator_window) = ScriptThread::find_window(initiator_pipeline_id) else {
             warn!("Can't find global for navigation initiator");
             return Ok(());

@@ -486,6 +486,11 @@ impl WindowProxy {
         self.one_permitted_sandboxed_navigator.get()
     }
 
+    /// Whether this is known to be a popup that was made without an opener.
+    pub(crate) fn is_created_without_opener(&self) -> bool {
+        self.created_without_opener.get()
+    }
+
     /// Called when this browsing context is navigated. The permission to navigate a popup
     /// that has no opener is only there for the navigation that the popup is made for.
     pub(crate) fn note_navigation_by_document(&self) {
