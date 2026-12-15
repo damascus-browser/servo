@@ -2167,9 +2167,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                                 .parse_entirely(|input| {
                                     parser.parse_functional_pseudo_element(name, input)
                                 })
-                                .ok();
+                                .ok()
+                                .map(|pseudo| *pseudo);
                         }
-                        parser.parse_pseudo_element(pseudo_name).ok()
+                        parser
+                            .parse_pseudo_element(pseudo_name)
+                            .ok()
+                            .map(|pseudo| *pseudo)
                     });
                 // Step 3.2: If type is failure, or is a ::slotted() or ::part()
                 // pseudo-element, let obj be null.

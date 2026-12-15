@@ -914,7 +914,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
 
     fn match_pseudo_element(
         &self,
-        pseudo: &PseudoElement,
+        pseudo: &<Self::Impl as selectors::SelectorImpl>::PseudoElement,
         _context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
         self.implemented_pseudo_element()
