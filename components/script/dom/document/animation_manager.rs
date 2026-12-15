@@ -27,11 +27,15 @@ use servo_base::id::PipelineId;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use style::animation::{
     Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
-    KeyframesIterationState, ProgressTimelinePhase, ProgressTimelineSample, Transition,
+    KeyframesIterationState, PendingScriptAnimation, ProgressTimelinePhase, ProgressTimelineSample,
+    Transition,
 };
 use style::dom::OpaqueNode;
+use style::properties::PropertyDeclarationIdSet;
 use style::selector_parser::PseudoElement;
-use style::values::computed::{AnimationRangeEnd, AnimationRangeStart, AnimationTimeline};
+use style::values::computed::{
+    AnimationFillMode, AnimationRangeEnd, AnimationRangeStart, AnimationTimeline,
+};
 use stylo_atoms::Atom;
 use timers::TimerId;
 
@@ -39,6 +43,7 @@ use crate::dom::NodeFlags;
 use crate::dom::animation::Animation as DomAnimation;
 use crate::dom::animationevent::AnimationEvent;
 use crate::dom::animations::progresstimeline::ProgressTimeline;
+use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
 use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::TransitionEventInit;
@@ -47,6 +52,7 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::bindings::weakref::WeakRef;
 use crate::dom::element::Element;
 use crate::dom::event::Event;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
@@ -101,6 +107,15 @@ pub(crate) struct AnimationManager {
 
     /// The identifier for the next entry of [`Self::script_progress_animations`].
     next_script_progress_animation_id: Cell<u64>,
+
+    /// Animations that left [`Self::script_progress_animations`] because their target
+    /// left the document, and that go back there when the target returns. They are held
+    /// weakly, so that they do not keep themselves or their target alive.
+    dormant_script_progress_animations: DomRefCell<Vec<WeakRef<DomAnimation>>>,
+
+    /// Whether the last reflow created or updated an animation that is driven by a
+    /// scroll or view progress timeline and that has not been sampled since.
+    progress_timeline_animations_changed: Cell<bool>,
 }
 
 /// An [`Animation`] created by script that is playing on a scroll or view progress
@@ -112,6 +127,10 @@ struct ScriptProgressAnimation {
     id: u64,
     animation: Dom<DomAnimation>,
     target: Dom<Node>,
+    /// The properties that the keyframes of the animation declare.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Defined in Stylo"]
+    properties: PropertyDeclarationIdSet,
 }
 
 impl AnimationManager {
@@ -128,6 +147,8 @@ impl AnimationManager {
             has_progress_timeline_animations: Cell::new(false),
             script_progress_animations: Default::default(),
             next_script_progress_animation_id: Cell::new(0),
+            dormant_script_progress_animations: Default::default(),
+            progress_timeline_animations_changed: Cell::new(false),
         }
     }
 
@@ -151,6 +172,8 @@ impl AnimationManager {
                 .animation
                 .clear_progress_timeline_registration();
         }
+        self.dormant_script_progress_animations.borrow_mut().clear();
+        self.progress_timeline_animations_changed.set(false);
     }
 
     /// Start applying the effect of an animation that script created on a scroll or view
@@ -164,15 +187,59 @@ impl AnimationManager {
         let id = self.next_script_progress_animation_id.get();
         self.next_script_progress_animation_id.set(id + 1);
         let target = target.upcast::<Node>();
+
+        let pending_animation = animation.pending_script_animation(id);
+        let mut properties = PropertyDeclarationIdSet::default();
+        let mut always_in_effect = false;
+        if let Some(pending_animation) = &pending_animation {
+            for keyframe in &pending_animation.keyframes {
+                for property in keyframe.declarations.property_ids().iter() {
+                    properties.insert(property);
+                }
+            }
+            // With a fill mode of `both` the animation has an effect in all of its phases.
+            always_in_effect = pending_animation.fill_mode == AnimationFillMode::Both;
+        }
+
+        // <https://drafts.csswg.org/web-animations-1/#replacing-animations>
+        //
+        // The specification only removes finished animations on monotonic timelines,
+        // which never applies here, and that would let a page that calls `animate()`
+        // from an event handler grow the set of animations without bound. Animations
+        // on progress timelines are instead removed when they can no longer show: an
+        // earlier animation of the same target and timeline, all of whose properties are
+        // declared by this later one, is overridden whenever both are in effect, and
+        // this one is in effect whenever its timeline is active if it fills both ways.
+        let mut replaced = Vec::new();
+        if always_in_effect {
+            let timeline = animation.GetTimeline();
+            for script_animation in self.script_progress_animations.borrow().iter() {
+                if &*script_animation.target == target &&
+                    script_animation.animation.can_be_replaced() &&
+                    script_animation.animation.GetTimeline() == timeline &&
+                    properties.contains_all(&script_animation.properties)
+                {
+                    replaced.push((script_animation.id, script_animation.animation.as_rooted()));
+                }
+            }
+        }
+        for (replaced_id, replaced_animation) in replaced {
+            self.unregister_script_progress_animation(no_gc, replaced_id);
+            replaced_animation.mark_as_replaced();
+        }
+
         self.script_progress_animations
             .borrow_mut()
             .push(ScriptProgressAnimation {
                 id,
                 animation: Dom::from_ref(animation),
                 target: Dom::from_ref(target),
+                properties,
             });
         self.has_progress_timeline_animations.set(true);
-        self.queue_pending_script_animation(no_gc, id, animation, target);
+        if let Some(pending_animation) = pending_animation {
+            self.queue_pending_script_animation(no_gc, pending_animation, target);
+        }
         id
     }
 
@@ -181,13 +248,9 @@ impl AnimationManager {
     fn queue_pending_script_animation(
         &self,
         no_gc: &NoGC,
-        id: u64,
-        animation: &DomAnimation,
+        pending_animation: PendingScriptAnimation,
         target: &Node,
     ) {
-        let Some(pending_animation) = animation.pending_script_animation(id) else {
-            return;
-        };
         let opaque_node = target.to_opaque();
         self.sets
             .sets
@@ -240,6 +303,30 @@ impl AnimationManager {
         no_gc: &NoGC,
         changed_nodes: &mut Vec<DomRoot<Node>>,
     ) {
+        // Animations whose target is back in the document apply their effect again, and
+        // the ones that were collected or that stopped playing in the meantime are
+        // forgotten.
+        if !self.dormant_script_progress_animations.borrow().is_empty() {
+            let dormant =
+                std::mem::take(&mut *self.dormant_script_progress_animations.borrow_mut());
+            let mut still_dormant = Vec::with_capacity(dormant.len());
+            for weak_animation in dormant {
+                let Some(animation) = weak_animation.root() else {
+                    continue;
+                };
+                let Some(target) = animation.progress_timeline_target() else {
+                    continue;
+                };
+                if !target.is_connected() {
+                    still_dormant.push(weak_animation);
+                    continue;
+                }
+                let id = self.register_script_progress_animation(no_gc, &animation, &target);
+                animation.set_progress_animation_id(id);
+            }
+            *self.dormant_script_progress_animations.borrow_mut() = still_dormant;
+        }
+
         if self.script_progress_animations.borrow().is_empty() {
             return;
         }
@@ -257,16 +344,21 @@ impl AnimationManager {
             .collect();
 
         for (id, animation, target) in script_animations {
-            // An animation whose target left the document is dropped, so that it does not
-            // keep the target alive. Playing it again registers it again.
+            // An animation whose target left the document has no effect, and is only
+            // remembered weakly until the target returns, so that it does not keep the
+            // target alive.
             if !target.is_connected() {
                 self.unregister_script_progress_animation(no_gc, id);
                 animation.clear_progress_timeline_registration();
+                self.dormant_script_progress_animations
+                    .borrow_mut()
+                    .push(WeakRef::new(&*animation));
                 continue;
             }
 
             // This queries layout, so it is done without holding the lock on the sets.
             let sample = animation.sample_progress_timeline();
+            let is_rendered = target.is_being_rendered_or_delegates_rendering(None);
             let key = AnimationSetKey::new_for_non_pseudo(target.to_opaque());
             let mut needs_to_be_queued = false;
             {
@@ -292,13 +384,15 @@ impl AnimationManager {
                     // The style system canceled the animation, which it does when the
                     // target stops being rendered. Start it again once it is rendered.
                     None if !is_pending => {
-                        needs_to_be_queued = target.is_being_rendered_or_delegates_rendering(None);
+                        needs_to_be_queued = is_rendered;
                     },
                     None => {},
                 }
             }
-            if needs_to_be_queued {
-                self.queue_pending_script_animation(no_gc, id, &animation, &target);
+            if needs_to_be_queued &&
+                let Some(pending_animation) = animation.pending_script_animation(id)
+            {
+                self.queue_pending_script_animation(no_gc, pending_animation, &target);
                 changed_nodes.push(target);
             }
         }
@@ -308,6 +402,12 @@ impl AnimationManager {
     /// timeline, as of the most recent reflow.
     pub(crate) fn has_progress_timeline_animations(&self) -> bool {
         self.has_progress_timeline_animations.get()
+    }
+
+    /// Whether a reflow created or updated an animation that is driven by a scroll or
+    /// view progress timeline since the timelines were last sampled.
+    pub(crate) fn progress_timeline_animations_changed(&self) -> bool {
+        self.progress_timeline_animations_changed.get()
     }
 
     /// Sample the scroll and view progress timelines of all of the animations that are
@@ -324,6 +424,7 @@ impl AnimationManager {
         if !self.has_progress_timeline_animations.get() {
             return false;
         }
+        self.progress_timeline_animations_changed.set(false);
 
         // Evaluating a timeline queries layout, so that is done without holding the
         // lock on the animation sets.
@@ -598,6 +699,7 @@ impl AnimationManager {
         let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
         self.has_progress_timeline_animations.set(
             !self.script_progress_animations.borrow().is_empty() ||
+                !self.dormant_script_progress_animations.borrow().is_empty() ||
                 sets.values()
                     .any(|state| state.has_progress_timeline_animations()),
         );
@@ -838,6 +940,15 @@ impl AnimationManager {
             if animation.script_animation_id.is_some() {
                 continue;
             }
+            // An animation whose progress timeline was inactive was idle, and so has
+            // nothing to cancel.
+            if animation
+                .progress_timeline
+                .as_ref()
+                .is_some_and(|state| state.phase() == ProgressTimelinePhase::Idle)
+            {
+                continue;
+            }
             if animation.state == AnimationState::Canceled {
                 self.add_animation_event(
                     key,
@@ -860,6 +971,9 @@ impl AnimationManager {
         pipeline_id: PipelineId,
     ) {
         for animation in set.animations.iter_mut() {
+            if animation.is_new && animation.is_driven_by_progress_timeline() {
+                self.progress_timeline_animations_changed.set(true);
+            }
             animation.is_new = false;
         }
 

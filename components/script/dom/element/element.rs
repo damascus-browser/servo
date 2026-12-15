@@ -5234,6 +5234,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         keyframes: *mut JSObject,
         options: UnrestrictedDoubleOrKeyframeAnimationOptions,
     ) -> DomRoot<Animation> {
+        // Root the keyframes object before anything that can trigger a GC, which can move it.
+        rooted!(&in(cx) let keyframes = keyframes);
         let window = self.owner_window();
 
         // Step 1. Let target be the object on which this method was called.
@@ -5277,8 +5279,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 )
             },
         };
-        let effect =
-            KeyframeEffect::Constructor(cx, &window, None, Some(target), keyframes, parent_options);
+        let effect = KeyframeEffect::Constructor(
+            cx,
+            &window,
+            None,
+            Some(target),
+            keyframes.get(),
+            parent_options,
+        );
 
         // Step 4. Construct a new Animation object, animation, in the relevant Realm of target by using
         // the same procedure as the Animation() constructor, passing effect and timeline as arguments of

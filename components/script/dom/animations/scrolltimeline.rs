@@ -23,7 +23,7 @@ use crate::dom::bindings::codegen::Bindings::ScrollTimelineBinding::{
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::element::Element;
-use crate::dom::node::{Node, from_untrusted_node_address};
+use crate::dom::node::{Node, NodeTraits, from_untrusted_node_address};
 use crate::dom::types::{AnimationTimeline, ViewTimeline, Window};
 
 /// <https://drafts.csswg.org/scroll-animations-1/#scrolltimeline-interface>
@@ -63,8 +63,15 @@ impl ScrollTimeline {
         if let Some(view_timeline) = self.downcast::<ViewTimeline>() {
             return view_timeline.progress_timeline();
         }
+        // A timeline is evaluated against the layout of the document of its window. A
+        // source in another document is not part of that layout, so the timeline is
+        // inactive.
+        let source = self.source.as_deref()?;
+        if source.owner_document() != self.global().as_window().Document() {
+            return None;
+        }
         Some(ProgressTimeline {
-            source: ProgressTimelineSource::for_element(self.source.as_deref()?),
+            source: ProgressTimelineSource::for_element(source),
             axis: self.style_axis(),
             view: None,
         })
@@ -118,8 +125,8 @@ impl ScrollTimelineMethods<crate::DomTypeHolder> for ScrollTimeline {
         if !subject.is_connected() {
             return None;
         }
-        let window = self.global();
-        let window = window.as_window();
+        // The subject can be in another document, whose layout has the answer.
+        let window = subject.owner_window();
         match window.scroll_container_query(
             cx,
             Some(subject.upcast::<Node>()),

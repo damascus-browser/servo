@@ -20,11 +20,12 @@ use crate::dom::animations::progresstimeline::{
 use crate::dom::bindings::codegen::Bindings::ViewTimelineBinding::{
     ViewTimelineMethods, ViewTimelineOptions,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::cssnumericvalue::CSSNumericValue;
 use crate::dom::cssunitvalue::CSSUnitValue;
 use crate::dom::element::Element;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::types::{ScrollTimeline, Window};
 
 type InsetValue = GenericLengthPercentageOrAuto<LengthPercentage>;
@@ -50,7 +51,14 @@ impl ViewTimeline {
     }
 
     pub(crate) fn progress_timeline(&self) -> Option<ProgressTimeline> {
-        let subject = DomRoot::from_ref(self.subject.as_deref()?.upcast::<Node>());
+        // A timeline is evaluated against the layout of the document of its window. A
+        // subject in another document is not part of that layout, so the timeline is
+        // inactive.
+        let subject = self.subject.as_deref()?;
+        if subject.owner_document() != self.global().as_window().Document() {
+            return None;
+        }
+        let subject = DomRoot::from_ref(subject.upcast::<Node>());
         Some(ProgressTimeline {
             source: ProgressTimelineSource::NearestAncestor(subject.clone()),
             axis: self.scroll_timeline.style_axis(),

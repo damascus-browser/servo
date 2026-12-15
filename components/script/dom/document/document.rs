@@ -3592,8 +3592,15 @@ impl Document {
         // animations that have never been sampled. Sample again, and restyle a second
         // time if anything changed. This is only done once, so that an animation which
         // changes the layout it depends on cannot cause a loop.
-        if (has_progress_timeline_animations ||
-            self.animation_manager.has_progress_timeline_animations()) &&
+        //
+        // A reflow that did nothing and that neither created nor updated such an
+        // animation cannot have changed any of that, so the timelines are not sampled
+        // again after it.
+        let reflow_may_have_changed_timelines = !has_progress_timeline_animations ||
+            !reflow_phases.is_empty() ||
+            self.animation_manager.progress_timeline_animations_changed();
+        if reflow_may_have_changed_timelines &&
+            self.animation_manager.has_progress_timeline_animations() &&
             self.animation_manager
                 .sample_progress_timelines(cx.no_gc(), &self.window)
         {

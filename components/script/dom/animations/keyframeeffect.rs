@@ -214,6 +214,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         keyframes: *mut JSObject,
         options: UnrestrictedDoubleOrKeyframeEffectOptions,
     ) -> DomRoot<KeyframeEffect> {
+        // The keyframes object has to be rooted before anything that can trigger a GC, such
+        // as creating the effect, because a GC can move it.
+        rooted!(&in(cx) let keyframes = keyframes);
+
         // Step 1. Create a new KeyframeEffect object, effect.
         let effect = KeyframeEffect::new(cx, window);
 
@@ -282,7 +286,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
 
         // Step 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes()
         // passing keyframes as the input.
-        effect.SetKeyframes(cx, keyframes);
+        effect.set_keyframes(cx, keyframes.handle());
 
         effect
     }
@@ -391,6 +395,14 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-setkeyframes>
     fn SetKeyframes(&self, cx: &mut JSContext, keyframes: *mut JSObject) {
+        rooted!(&in(cx) let keyframes = keyframes);
+        self.set_keyframes(cx, keyframes.handle());
+    }
+}
+
+impl KeyframeEffect {
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-setkeyframes>
+    fn set_keyframes(&self, cx: &mut JSContext, keyframes: HandleObject) {
         // > This effect’s set of keyframes is replaced with the result of performing the procedure to
         // > process a keyframes argument. If that procedure throws an exception, this effect’s
         // > keyframes are not modified.
@@ -406,10 +418,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
 fn process_a_keyframes_argument(
     cx: &mut JSContext,
     document: &Document,
-    keyframes: *mut JSObject,
+    keyframes_object: HandleObject,
 ) -> Fallible<Vec<Keyframe>> {
     // Step 1. If object is null, return an empty sequence of keyframes.
-    if keyframes.is_null() {
+    if keyframes_object.is_null() {
         return Ok(Vec::new());
     }
 
@@ -418,8 +430,10 @@ fn process_a_keyframes_argument(
     // Step 3. Let method be the result of GetMethod(object, @@iterator).
     // Step 4. Check the completion record of method.
     // Step 5. Perform the steps corresponding to the first matching condition below:
-    let keyframes_object = keyframes;
-    rooted!(&in(cx) let iterable = ObjectValue(keyframes));
+    //
+    // Iterating can run script and trigger a GC that moves the object, so from here on
+    // it is only ever reached through a root.
+    rooted!(&in(cx) let iterable = ObjectValue(keyframes_object.get()));
     let mut keyframes = Vec::new();
     let result = for_of(cx, iterable.handle(), |cx, iterator_element| {
         // Step 5.3.4 Let nextItem be IteratorValue(next).
@@ -448,8 +462,7 @@ fn process_a_keyframes_argument(
         Ok(()) => Ok(keyframes),
         Err(ForOfIterationFailure::ValueIsNotIterable) => {
             // Step 5, Otherwise:
-            rooted!(&in(cx) let object = keyframes_object);
-            process_a_property_indexed_keyframe(cx, document, object.handle())
+            process_a_property_indexed_keyframe(cx, document, keyframes_object)
         },
         Err(ForOfIterationFailure::JSFailed) => Err(Error::JSFailed),
         Err(ForOfIterationFailure::Other(error)) => Err(error),
@@ -493,7 +506,7 @@ fn process_a_property_indexed_keyframe(
     // > allow lists flag set to true.
     let mut ids = IdVector::new(cx);
     if !GetPropertyKeys(cx, object, JSITER_OWNONLY, ids.handle_mut()) {
-        return Ok(Vec::new());
+        return Err(Error::JSFailed);
     }
 
     // > 2. For each member, m, in property-indexed keyframe, perform the following steps:

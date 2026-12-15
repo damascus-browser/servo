@@ -386,8 +386,12 @@ impl ProgressTimelineMeasurement {
                 geometry.scrollport_size.height,
             )
         };
-        let scroll_offset = f64::from(raw_scroll_offset.abs());
         let scroll_range = f64::from(scroll_range.max(0.));
+        // The scroll offset comes from the scroll tree and the scroll range from the
+        // fragment tree, which can be one frame apart and which round differently. An
+        // offset outside of the range would put an animation that covers the whole
+        // timeline into its before or after phase at the limits of the scroller.
+        let scroll_offset = f64::from(raw_scroll_offset.abs()).clamp(0., scroll_range);
         let scrollport_size = f64::from(scrollport_size);
 
         let Some(inset) = inset else {
@@ -539,10 +543,13 @@ impl ProgressTimelineMeasurement {
 
         ProgressTimelineSample::Active {
             progress,
-            // Scroll offsets are not always whole numbers, so allow for a small error
-            // when detecting the limits of the scroll range.
-            at_boundary: self.scroll_offset <= 0.01 ||
-                self.scroll_offset >= self.scroll_range - 0.01,
+            // <https://drafts.csswg.org/web-animations-2/#at-progress-timeline-boundary>
+            // The boundaries are the 0% and 100% positions of the timeline itself: the
+            // limits of the scroll range for a scroll progress timeline and the ends of
+            // the cover range for a view progress timeline. Scroll offsets are not always
+            // whole numbers, so allow for a small error.
+            at_boundary: self.scroll_offset <= self.start_offset + 0.01 ||
+                self.scroll_offset >= self.end_offset - 0.01,
         }
     }
 }
