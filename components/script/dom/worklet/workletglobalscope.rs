@@ -36,6 +36,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues};
 use crate::dom::bindings::utils::define_all_exposed_interfaces;
+use crate::dom::csp::Violation;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 #[cfg(feature = "testbinding")]
@@ -197,6 +198,21 @@ impl WorkletGlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>
     pub(crate) fn policy_container(&self) -> Arc<PolicyContainer> {
         self.policy_container.borrow().clone()
+    }
+
+    /// Report violations of the Content Security Policy that this global inherited. They
+    /// are handed to the document that created the worklet, which reports them as its
+    /// own: a worklet global has no event loop of its own to fire the events or to send
+    /// the reports from.
+    pub(crate) fn report_csp_violations(&self, violations: Vec<Violation>) {
+        if violations.is_empty() {
+            return;
+        }
+        let _ = self
+            .to_script_thread_sender
+            .send(MainThreadScriptMsg::Common(
+                CommonScriptMsg::ReportCspViolations(self.pipeline_id, violations),
+            ));
     }
 
     pub(crate) fn module_map(

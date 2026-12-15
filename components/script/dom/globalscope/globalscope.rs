@@ -3102,10 +3102,10 @@ impl GlobalScope {
 
     /// <https://www.w3.org/TR/CSP/#get-csp-of-object>
     pub(crate) fn call_on_csp_list<T, F: FnOnce(&Option<CspList>) -> T>(&self, f: F) -> T {
-        if self.is::<Window>() || self.is::<WorkerGlobalScope>() {
+        if self.is::<Window>() || self.is::<WorkerGlobalScope>() || self.is::<WorkletGlobalScope>()
+        {
             return f(&self.policy_container().as_ref().csp_list);
         }
-        // TODO: Worklet global scopes.
         f(&None)
     }
 

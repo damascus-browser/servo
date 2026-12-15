@@ -36,6 +36,7 @@ use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::security::cspviolationreporttask::CSPViolationReportTask;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::window::Window;
+use crate::dom::workletglobalscope::WorkletGlobalScope;
 use crate::tasks::task::TaskOnce;
 
 pub(crate) trait CspReporting {
@@ -513,6 +514,10 @@ impl GlobalCspReporting for GlobalScope {
         element: Option<&Element>,
         source_position: Option<SourcePosition>,
     ) {
+        // A worklet global hands its violations to the document that owns the worklet.
+        if let Some(worklet) = self.downcast::<WorkletGlobalScope>() {
+            return worklet.report_csp_violations(violations);
+        }
         // Step 3: Queue a task to run the following steps:
         for task in csp_violation_report_tasks(cx, self, violations, element, source_position) {
             self.task_manager()

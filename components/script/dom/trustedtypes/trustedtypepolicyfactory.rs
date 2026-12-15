@@ -257,7 +257,11 @@ impl TrustedTypePolicyFactory {
         sink: &str,
     ) -> Fallible<Option<DOMString>> {
         // Step 1: Let defaultPolicy be the value of global’s trusted type policy factory's default policy.
-        let global_policy_factory = global.trusted_types(cx);
+        // A global without a trusted type policy factory, such as a worklet, has no
+        // default policy.
+        let Some(global_policy_factory) = global.trusted_types(cx) else {
+            return Ok(None);
+        };
         let default_policy = match global_policy_factory.default_policy.get() {
             None => return Ok(None),
             Some(default_policy) => default_policy,
@@ -493,13 +497,15 @@ impl TrustedTypePolicyFactoryMethods<crate::DomTypeHolder> for TrustedTypePolicy
 }
 
 impl GlobalScope {
-    fn trusted_types(&self, cx: &mut JSContext) -> DomRoot<TrustedTypePolicyFactory> {
+    /// The trusted type policy factory of this global, which only windows and workers
+    /// have.
+    fn trusted_types(&self, cx: &mut JSContext) -> Option<DomRoot<TrustedTypePolicyFactory>> {
         if let Some(window) = self.downcast::<Window>() {
-            return window.TrustedTypes(cx);
+            return Some(window.TrustedTypes(cx));
         }
         if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
-            return worker.TrustedTypes(cx);
+            return Some(worker.TrustedTypes(cx));
         }
-        unreachable!();
+        None
     }
 }
