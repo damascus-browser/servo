@@ -318,40 +318,58 @@ impl JointSessionHistory {
     }
 
     /// Keep the navigation API state of the session history entries of the given browsing
-    /// context within [`MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT`], by dropping
-    /// the state of the entries that are farthest from the current one. Returns how many
-    /// entries lost their state: `getState()` of those returns `undefined` from now on, in
-    /// every document that has not read the state yet.
+    /// context within [`MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT`] for every
+    /// origin that has entries there, by dropping the state of the entries of that origin
+    /// that are farthest from the current one. The budget is per origin, so that a document
+    /// can neither push out the state of another origin, nor learn from the fate of its own
+    /// state how much the others keep. Returns how many entries lost their state:
+    /// `getState()` of those returns `undefined` from now on, in every document that has not
+    /// read the state yet.
     pub fn limit_navigation_api_state(&mut self, browsing_context_id: BrowsingContextId) -> usize {
         let Some((entries, _)) = self.navigation_entries_of_browsing_context(browsing_context_id)
         else {
             return 0;
         };
-        let mut with_state: Vec<(NavigationEntryHandle, usize, usize)> = entries
-            .iter()
-            .filter_map(|reachable| {
-                let size = reachable.entry.state.as_ref()?.len();
-                Some((reachable.handle, reachable.joint_delta.unsigned_abs(), size))
-            })
-            .collect();
-        let mut total: usize = with_state.iter().map(|&(_, _, size)| size).sum();
-        if total <= MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT {
-            return 0;
-        }
-        // Nearest first, so that the farthest are popped first.
-        with_state.sort_by_key(|&(_, distance, _)| distance);
-        let mut dropped = 0;
-        while total > MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT {
-            let Some((handle, _, size)) = with_state.pop() else {
-                break;
+        // The entries with state of each origin, with their distance from the current one
+        // and the size of their state.
+        let mut by_origin: Vec<(&ImmutableOrigin, Vec<(NavigationEntryHandle, usize, usize)>)> =
+            Vec::new();
+        for reachable in &entries {
+            let Some(state) = reachable.entry.state.as_ref() else {
+                continue;
             };
-            if let Some(entry) = self.navigation_entries.get_mut(&handle) {
+            let with_state = (
+                reachable.handle,
+                reachable.joint_delta.unsigned_abs(),
+                state.len(),
+            );
+            match by_origin
+                .iter_mut()
+                .find(|(origin, _)| **origin == reachable.entry.origin)
+            {
+                Some((_, entries)) => entries.push(with_state),
+                None => by_origin.push((&reachable.entry.origin, vec![with_state])),
+            }
+        }
+        let mut to_drop = Vec::new();
+        for (_, mut with_state) in by_origin {
+            let mut total: usize = with_state.iter().map(|&(_, _, size)| size).sum();
+            // Nearest first, so that the farthest are popped first.
+            with_state.sort_by_key(|&(_, distance, _)| distance);
+            while total > MAX_NAVIGATION_API_STATE_SIZE_PER_BROWSING_CONTEXT {
+                let Some((handle, _, size)) = with_state.pop() else {
+                    break;
+                };
+                to_drop.push(handle);
+                total -= size;
+            }
+        }
+        for handle in &to_drop {
+            if let Some(entry) = self.navigation_entries.get_mut(handle) {
                 entry.state = None;
             }
-            total -= size;
-            dropped += 1;
         }
-        dropped
+        to_drop.len()
     }
 
     pub fn history_length(&self) -> usize {
