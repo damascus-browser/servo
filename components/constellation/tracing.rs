@@ -185,6 +185,7 @@ mod from_script {
                 Self::GetNavigationApiEntryState(..) => target!("GetNavigationApiEntryState"),
                 Self::SetNavigationApiState(..) => target!("SetNavigationApiState"),
                 Self::TraverseNavigateEventResult(..) => target!("TraverseNavigateEventResult"),
+                Self::CancelTraversal(..) => target!("CancelTraversal"),
                 Self::RemoveIFrame(..) => target!("RemoveIFrame"),
                 Self::ScriptLoadedURLInIFrame(..) => target!("ScriptLoadedURLInIFrame"),
                 Self::ScriptNewIFrame(..) => target!("ScriptNewIFrame"),

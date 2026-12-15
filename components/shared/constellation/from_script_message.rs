@@ -848,6 +848,10 @@ pub enum ScriptToConstellationMessage {
     /// announced with `ScriptThreadMessage::FireTraverseNavigateEvent`: whether the
     /// traversal may proceed.
     TraverseNavigateEventResult(TraversalId, bool),
+    /// The cancelable `navigate` event of a traversal was canceled. The reply is whether
+    /// the traversal still waited for the event, and is canceled: it is not if it waited
+    /// too long and was applied, or is about to be.
+    CancelTraversal(TraversalId, GenericSender<bool>),
     /// Notification that this iframe should be removed.
     /// Returns a list of pipelines which were closed.
     RemoveIFrame(BrowsingContextId, GenericSender<Vec<PipelineId>>),

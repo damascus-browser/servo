@@ -1969,6 +1969,10 @@ where
                     proceed,
                 );
             },
+            ScriptToConstellationMessage::CancelTraversal(traversal_id, response_sender) => {
+                let canceled = self.handle_cancel_traversal(source_pipeline_id, traversal_id);
+                let _ = response_sender.send(canceled);
+            },
             ScriptToConstellationMessage::JointSessionHistoryLength(response_sender) => {
                 self.handle_joint_session_history_length(webview_id, response_sender);
             },
@@ -5640,6 +5644,42 @@ where
             return;
         };
         self.resume_session_history_traversal_request(awaiting.traversal_request, proceed);
+    }
+
+    /// The document that was firing the cancelable `navigate` event of a traversal says
+    /// that the event was canceled. Returns whether that cancels the traversal: it does
+    /// not if the traversal is no longer waiting for this document. The document then
+    /// carries on as if the event had not been canceled, so that what it tells the page
+    /// agrees with what happens to the session history.
+    fn handle_cancel_traversal(
+        &mut self,
+        source_pipeline_id: PipelineId,
+        traversal_id: TraversalId,
+    ) -> bool {
+        let Some(webview_id) = self
+            .pipelines
+            .get(&source_pipeline_id)
+            .map(|pipeline| pipeline.webview_id)
+        else {
+            return false;
+        };
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return false;
+        };
+        let now = Instant::now();
+        let Some(awaiting) =
+            webview
+                .history_traversal_awaiting_navigate_event
+                .take_if(|awaiting| {
+                    awaiting.traversal_request.id == traversal_id &&
+                        awaiting.pipeline_id == source_pipeline_id &&
+                        awaiting.deadline > now
+                })
+        else {
+            return false;
+        };
+        self.resume_session_history_traversal_request(awaiting.traversal_request, false);
+        true
     }
 
     /// Apply the traversals that have waited long enough for a `navigate` event: a document

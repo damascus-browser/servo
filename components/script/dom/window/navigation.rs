@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
+use embedder_traits::TraversalId;
 use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, UndefinedValue};
@@ -45,6 +46,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::weakref::WeakRef;
+use crate::dom::console::Console;
 use crate::dom::element::Element;
 use crate::dom::errorevent::ErrorEvent;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -121,6 +123,11 @@ pub(crate) struct Navigation {
     entries_initialized: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#ongoing-navigate-event>
     ongoing_navigate_event: MutNullableDom<NavigateEvent>,
+    /// The session history traversal that waits for the outcome of the `navigate` event
+    /// that is being fired, if there is one.
+    #[no_trace]
+    #[ignore_malloc_size_of = "an identifier"]
+    cancelable_traversal: DomRefCell<Option<TraversalId>>,
     /// <https://html.spec.whatwg.org/multipage/#ongoing-api-method-tracker>
     #[ignore_malloc_size_of = "Rc"]
     ongoing_api_method_tracker: DomRefCell<Option<Rc<NavigationApiMethodTracker>>>,
@@ -142,6 +149,7 @@ impl Navigation {
                 current_entry_index: Cell::new(None),
                 entries_initialized: Cell::new(false),
                 ongoing_navigate_event: Default::default(),
+                cancelable_traversal: Default::default(),
                 ongoing_api_method_tracker: Default::default(),
                 upcoming_traverse_api_method_trackers: Default::default(),
                 transition: Default::default(),
@@ -794,9 +802,66 @@ impl Navigation {
 
     /// <https://html.spec.whatwg.org/multipage/#fire-a-traverse-navigate-event>
     ///
-    /// `cancelable` is whether the traversal waits for the outcome of the event, which the
-    /// constellation decides: it knows whether this is the top-level traversable.
+    /// `cancelable_traversal` is the traversal, if it waits for the outcome of the event,
+    /// which the constellation decides: it knows whether this is the top-level traversable.
     pub(crate) fn fire_a_traverse_navigate_event(
+        &self,
+        cx: &mut JSContext,
+        destination_session_history_entry: NavigationApiEntry,
+        user_involvement: UserNavigationInvolvement,
+        cancelable_traversal: Option<&TraversalId>,
+    ) -> NavigateEventOutcome {
+        let cancelable = cancelable_traversal.is_some();
+        *self.cancelable_traversal.borrow_mut() = cancelable_traversal.cloned();
+        let outcome = self.fire_a_traverse_navigate_event_for_entry(
+            cx,
+            destination_session_history_entry,
+            user_involvement,
+            cancelable,
+        );
+        *self.cancelable_traversal.borrow_mut() = None;
+        outcome
+    }
+
+    /// Whether canceling the `navigate` event that is being fired cancels the navigation.
+    /// It always does, except for a traversal that waited too long for the event: the
+    /// constellation applies such a traversal anyway, so that a page cannot hold up the
+    /// session history. The page is then told what happens, and not what it asked for:
+    /// the event goes on as if it had not been canceled.
+    fn navigate_event_can_still_cancel(&self, cx: &mut JSContext) -> bool {
+        let Some(traversal_id) = self.cancelable_traversal.borrow_mut().take() else {
+            return true;
+        };
+        let global = self.global();
+        let Some((sender, receiver)) =
+            generic_channel::channel(global.time_profiler_chan().clone())
+        else {
+            return true;
+        };
+        if global
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::CancelTraversal(
+                traversal_id,
+                sender,
+            ))
+            .is_err()
+        {
+            return true;
+        }
+        let canceled = receiver.recv().unwrap_or(true);
+        if !canceled {
+            Console::internal_warn(
+                cx,
+                &global,
+                "The navigate event of a traversal was canceled too late: the traversal is \
+                 no longer waiting for it."
+                    .to_owned(),
+            );
+        }
+        canceled
+    }
+
+    fn fire_a_traverse_navigate_event_for_entry(
         &self,
         cx: &mut JSContext,
         destination_session_history_entry: NavigationApiEntry,
@@ -1041,7 +1106,7 @@ impl Navigation {
             .fire(cx, self.upcast::<EventTarget>());
 
         // Step 28. If dispatchResult is false:
-        if !dispatch_result {
+        if !dispatch_result && self.navigate_event_can_still_cancel(cx) {
             // Step 28.2. If event's abort controller's signal is not aborted, then abort
             // the ongoing navigation given navigation.
             if !signal.aborted() {

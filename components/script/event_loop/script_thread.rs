@@ -3280,7 +3280,7 @@ impl ScriptThread {
                 } else {
                     UserNavigationInvolvement::None
                 },
-                reply_to.is_some(),
+                reply_to.as_ref(),
             ),
             None => NavigateEventOutcome::Continue,
         };
